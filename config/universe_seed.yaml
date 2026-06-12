@@ -1,0 +1,50 @@
+# Seed universe (DESIGN.md section 3). Bootstraps the SQLite `universe` table;
+# after bootstrap, membership is managed via the app (section 3.1).
+# proxy_symbol: longer-history series used to fit regime models for young wrappers.
+
+assets:
+  # Broad equity
+  - {symbol: SPY,  category: broad_equity}
+  - {symbol: QQQ,  category: broad_equity}
+  - {symbol: IWM,  category: broad_equity}
+  - {symbol: EFA,  category: broad_equity}
+  - {symbol: EEM,  category: broad_equity}
+  # Defensive equity
+  - {symbol: XLP,  category: defensive_equity}
+  - {symbol: XLU,  category: defensive_equity}
+  - {symbol: XLV,  category: defensive_equity}
+  - {symbol: USMV, category: defensive_equity}
+  # Bonds
+  - {symbol: TLT,  category: bonds}
+  - {symbol: IEF,  category: bonds}
+  - {symbol: LQD,  category: bonds}
+  - {symbol: HYG,  category: bonds}
+  - {symbol: TIP,  category: bonds}
+  - {symbol: BIL,  category: cash}
+  # Alternatives
+  - {symbol: GLD,  category: alternatives}
+  - {symbol: VNQ,  category: alternatives}
+  - {symbol: DBC,  category: alternatives}
+  - {symbol: UUP,  category: alternatives}
+  # Inverse (unleveraged only — leveraged products are blocklisted)
+  - {symbol: SH,   category: inverse}
+  - {symbol: PSQ,  category: inverse}
+  # Individual stocks — current holdings
+  - {symbol: NVDA, category: stock}
+  - {symbol: AAPL, category: stock}
+  - {symbol: COST, category: stock}
+  - {symbol: PLTR, category: stock}
+  - {symbol: GS,   category: stock}
+  - {symbol: MS,   category: stock}
+  # Individual stocks — watchlist
+  - {symbol: V,    category: stock}
+  - {symbol: AXP,  category: stock}
+  - {symbol: XOM,  category: stock}
+  - {symbol: BAC,  category: stock}
+  # Individual stocks — diversifiers
+  - {symbol: MSFT, category: stock}
+  - {symbol: WMT,  category: stock}
+  - {symbol: JNJ,  category: stock}
+  - {symbol: BRK-B, category: stock}
+  # Optional bitcoin exposure — uncomment to include
+  # - {symbol: IBIT, category: crypto, proxy_symbol: BTC-USD}

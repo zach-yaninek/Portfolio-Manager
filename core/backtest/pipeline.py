@@ -1,0 +1,178 @@
+"""Causal regime-aware target weights for the backtest engine.
+
+Walk-forward discipline: jump models are refit at each refit boundary on data
+strictly before it, then run *online* inference until the next boundary — so
+every probability at date t uses parameters and data from t or earlier. The
+stitched probability paths are precomputed once; the per-rebalance work is
+just moment estimation and the max-Sharpe solve.
+
+Forecast layer: by default uses regime persistence (today's online
+probabilities as next week's forecast). Fitted GBT forecasters can replace
+this via `forecast_fn` once forecasters.ipynb artifacts exist.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import pandas as pd
+
+from core.config import StrategyConfig
+from core.estimates import (
+    mixture_moments,
+    regime_conditional_moments,
+    regime_corr_matrix,
+    regime_covariance,
+)
+from core.optimize import max_sharpe_long_only
+from core.regimes import AssetRegimeModel
+
+
+def stitched_online_probs(
+    returns: pd.Series,
+    refit_dates: pd.DatetimeIndex,
+    cfg: StrategyConfig,
+    min_history: int = 750,
+) -> pd.DataFrame:
+    """Causal regime-probability path under periodic refits."""
+    pieces = []
+    boundaries = list(refit_dates) + [returns.index[-1] + pd.Timedelta(days=1)]
+    for start, end in zip(boundaries[:-1], boundaries[1:]):
+        train = returns.loc[: start - pd.Timedelta(days=1)]
+        if len(train) < min_history:
+            continue
+        model = AssetRegimeModel(
+            jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives
+        ).fit(train)
+        probs = model.regime_probabilities(
+            returns.loc[: end - pd.Timedelta(days=1)], online=True
+        )
+        pieces.append(probs.loc[start:])
+    if not pieces:
+        raise ValueError("insufficient history before the first refit date")
+    return pd.concat(pieces)
+
+
+def precompute_regime_paths(
+    asset_returns: pd.DataFrame,
+    market_returns: pd.Series,
+    cfg: StrategyConfig,
+    refit_freq: str = "YS",
+    min_history: int = 750,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """(market_probs, asset_probs) — the expensive part of the pipeline.
+
+    Compute once and share across backtest parameter sweeps: regime paths
+    depend only on the jump-model settings, not on optimizer/engine knobs
+    (weight cap, no-trade band, trigger threshold, costs).
+    """
+    refit_dates = pd.date_range(
+        market_returns.index[0], market_returns.index[-1], freq=refit_freq
+    )
+    market_probs = stitched_online_probs(market_returns, refit_dates, cfg, min_history)
+    asset_probs = {
+        sym: stitched_online_probs(asset_returns[sym].dropna(), refit_dates, cfg, min_history)
+        for sym in asset_returns.columns
+        if asset_returns[sym].dropna().shape[0] >= min_history
+    }
+    return market_probs, asset_probs
+
+
+def make_regime_target_fn(
+    asset_returns: pd.DataFrame,
+    market_returns: pd.Series,
+    cfg: StrategyConfig,
+    refit_freq: str = "YS",
+    min_history: int = 750,
+    rf_daily: float = 0.0,
+    forecast_fn: Callable[[pd.Timestamp, pd.DataFrame], pd.Series] | None = None,
+    paths: tuple[pd.DataFrame, dict[str, pd.DataFrame]] | None = None,
+    estimates_cache: dict | None = None,
+) -> Callable[[pd.Timestamp], pd.Series | None]:
+    """Build target_fn for run_backtest.
+
+    forecast_fn(date, asset_probs_path) -> per-asset bear forecast overrides
+    the persistence default (plug fitted GBTs in here).
+    paths: precomputed regime paths (precompute_regime_paths) to skip refits.
+    estimates_cache: share a dict across target_fns to reuse per-date moment
+    estimates — valid only while estimation params (halflife, shrinkage,
+    forecast_fn) are held fixed; optimizer/engine knobs may vary freely.
+    """
+    if paths is None:
+        paths = precompute_regime_paths(asset_returns, market_returns, cfg, refit_freq, min_history)
+    market_probs, asset_probs = paths
+
+    cache = estimates_cache if estimates_cache is not None else {}
+
+    def estimates_at(date: pd.Timestamp) -> tuple[dict, dict, pd.DataFrame] | None:
+        if date in cache:
+            return cache[date]
+        mkt_path = market_probs.loc[:date]
+        if mkt_path.empty:
+            return None
+        mu, vol = {}, {}
+        for sym, probs in asset_probs.items():
+            path = probs.loc[:date]
+            if path.empty:
+                continue
+            ret_path = asset_returns[sym].dropna().loc[:date]
+            cond = regime_conditional_moments(
+                ret_path, path, cfg.ewma_halflife_days, cfg.mean_shrinkage
+            )
+            if forecast_fn is not None:
+                p_bear = forecast_fn(date, path)
+                p_now = pd.Series({"bull": 1 - p_bear[sym], "bear": p_bear[sym]})
+            else:
+                p_now = path.iloc[-1]  # persistence forecast
+            mu[sym], vol[sym] = mixture_moments(cond, p_now)
+        if not mu:
+            return None
+        symbols = list(mu)
+        dominant = mkt_path.iloc[-1].idxmax()
+        corr = regime_corr_matrix(
+            asset_returns[symbols].loc[:date],
+            mkt_path[dominant],
+            cfg.ewma_halflife_days,
+            cfg.corr_shrinkage,
+        )
+        cache[date] = (mu, vol, corr)
+        return cache[date]
+
+    def target_fn(date: pd.Timestamp) -> pd.Series | None:
+        est = estimates_at(date)
+        if est is None:
+            return None
+        mu, vol, corr = est
+        symbols = list(mu)
+        sigma = regime_covariance(corr, pd.Series(vol))
+        weights = max_sharpe_long_only(
+            pd.Series(mu).reindex(corr.index), sigma, rf_daily, cfg.max_weight
+        )
+        if weights is None:  # nothing clears rf -> cash sleeve
+            if cfg.cash_symbol in symbols:
+                return pd.Series({cfg.cash_symbol: 1.0})
+            return None
+        return weights
+
+    return target_fn
+
+
+def make_regime_trigger_fn(
+    market_probs: pd.DataFrame,
+    threshold: float = 0.7,
+    consecutive: int = 2,
+) -> Callable[[pd.Timestamp], bool]:
+    """Event trigger: market regime flip sustained `consecutive` closes above
+    `threshold` — fires only on the close where the condition first becomes true."""
+    state = market_probs.idxmax(axis=1)
+    confident = market_probs.max(axis=1) > threshold
+    prior = state.shift(consecutive)
+    sustained = confident & state.ne(prior) & prior.notna()
+    for k in range(1, consecutive):
+        sustained &= confident.shift(k, fill_value=False) & state.eq(state.shift(k))
+    fire = sustained & ~sustained.shift(1, fill_value=False)
+
+    def trigger_fn(date: pd.Timestamp) -> bool:
+        return bool(fire.get(date, False))
+
+    return trigger_fn

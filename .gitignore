@@ -1,0 +1,26 @@
+# Local data store (rebuilt via seed scripts — never committed)
+data/
+
+# Publisher PDFs — cited in README/DESIGN, not redistributed
+research-references/
+
+# Machine-local Claude Code settings
+.claude/settings.local.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

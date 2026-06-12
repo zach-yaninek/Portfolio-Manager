@@ -1,0 +1,410 @@
+"""Service layer: loads fitted artifacts and local data, serves analytics.
+
+The app never fits hyperparameters (DESIGN.md section 1): jump models and
+forecasters are joblib artifacts written by the notebooks (or the weekly
+refit job, with frozen settings). Everything here degrades gracefully when
+artifacts are missing — assets without models are reported, not invented.
+
+Results are memoized per price-cache state; refresh_prices() invalidates.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from core.config import (
+    LEDGER_PATH,
+    MODELS_DIR,
+    PRICES_PATH,
+    StrategyConfig,
+    load_strategy_config,
+    load_universe_seed,
+)
+from core.data import daily_returns, load_close_prices, risk_free_rate, update_price_cache
+from core.estimates import (
+    historical_var_cvar,
+    mixture_moments,
+    portfolio_mixture_var_cvar,
+    regime_conditional_moments,
+    regime_corr_matrix,
+    regime_covariance,
+)
+from core.execution import check_sell, pdt_status, recommend_tactic
+from core.forecasting import RegimeForecaster
+from core.optimize import max_sharpe_long_only, portfolio_stats, suggest_trades
+from core.portfolio import Ledger, market_value_weights
+from core.regimes import AssetRegimeModel
+
+TRADING_DAYS = 252
+VAR_LEVELS = (0.05, 0.01)
+VAR_HORIZONS = (1, 10)
+
+
+def _annualize(mu_daily: float, vol_daily: float, rf_daily: float = 0.0) -> dict:
+    mu = mu_daily * TRADING_DAYS
+    vol = vol_daily * np.sqrt(TRADING_DAYS)
+    sharpe = (mu_daily - rf_daily) / vol_daily * np.sqrt(TRADING_DAYS) if vol_daily > 0 else 0.0
+    return {"exp_return": mu, "volatility": vol, "sharpe": sharpe}
+
+
+class Services:
+    def __init__(self, cfg: StrategyConfig | None = None):
+        self.cfg = cfg or load_strategy_config()
+        self.ledger = Ledger(LEDGER_PATH)
+        if self.ledger.universe().empty:
+            self.ledger.seed_universe(load_universe_seed())
+        self._memo: dict = {}
+
+    # ------------------------------------------------------------------ data
+
+    def indicator_symbols(self) -> list[str]:
+        return [self.cfg.market_symbol, self.cfg.vix_symbol, self.cfg.risk_free_symbol]
+
+    def universe(self) -> pd.DataFrame:
+        return self.ledger.universe()
+
+    def model_symbols(self) -> list[str]:
+        """Universe members that are optimizer-eligible and have a CJM artifact."""
+        uni = self.universe()
+        active = uni[uni["status"] == "active"]["symbol"]
+        return [s for s in active if (MODELS_DIR / f"{s}_cjm.joblib").exists()]
+
+    def refresh_prices(self) -> None:
+        symbols = sorted(set(self.universe()["symbol"]) | set(self.indicator_symbols()))
+        proxies = self.universe()["proxy_symbol"].dropna().tolist()
+        update_price_cache(symbols + proxies, PRICES_PATH)
+        self._memo.clear()
+
+    def invalidate(self) -> None:
+        self._memo.clear()
+
+    def _cached(self, key: str, fn):
+        if key not in self._memo:
+            self._memo[key] = fn()
+        return self._memo[key]
+
+    def close_prices(self) -> pd.DataFrame:
+        return self._cached("close", lambda: load_close_prices(PRICES_PATH))
+
+    def returns(self) -> pd.DataFrame:
+        return self._cached("returns", lambda: daily_returns(self.close_prices()))
+
+    def rf_annual(self) -> float:
+        try:
+            return risk_free_rate(PRICES_PATH, self.cfg.risk_free_symbol)
+        except (KeyError, FileNotFoundError):
+            return 0.0
+
+    def rf_daily(self) -> float:
+        return (1 + self.rf_annual()) ** (1 / TRADING_DAYS) - 1
+
+    def _asset_series(self, symbol: str) -> pd.Series:
+        uni = self.universe().set_index("symbol")
+        proxy = uni.loc[symbol, "proxy_symbol"] if symbol in uni.index else None
+        return self.returns()[proxy or symbol].dropna()
+
+    # ---------------------------------------------------------------- regimes
+
+    def _market_probs(self) -> pd.DataFrame | None:
+        """Full online market regime-probability path (None without artifact)."""
+        def compute():
+            artifact = MODELS_DIR / "market_cjm.joblib"
+            if not artifact.exists():
+                return None
+            model = AssetRegimeModel.load(artifact)
+            ret = self.returns()[self.cfg.market_symbol].dropna()
+            return model.regime_probabilities(ret, online=True)
+        return self._cached("market_probs", compute)
+
+    def market_regime(self) -> dict | None:
+        probs = self._market_probs()
+        if probs is None:
+            return None
+        current = probs.iloc[-1]
+        history = probs.tail(252).round(4).copy()
+        history.index = history.index.strftime("%Y-%m-%d")
+        return {
+            "as_of": str(probs.index[-1].date()),
+            "regime": str(current.idxmax()),
+            "probabilities": current.round(4).to_dict(),
+            "history": history.rename_axis("date").reset_index().to_dict(orient="records"),
+        }
+
+    def asset_regimes(self) -> list[dict]:
+        def compute():
+            rows = []
+            for _, asset in self.universe().iterrows():
+                sym = asset["symbol"]
+                cjm_path = MODELS_DIR / f"{sym}_cjm.joblib"
+                row = {"symbol": sym, "category": asset["category"],
+                       "status": asset["status"], "p_bear": None, "p_bear_forecast": None,
+                       "forecast_source": None}
+                if cjm_path.exists() and asset["status"] != "retired":
+                    series = self._asset_series(sym)
+                    probs = AssetRegimeModel.load(cjm_path).regime_probabilities(
+                        series, online=True)
+                    row["p_bear"] = round(float(probs["bear"].iloc[-1]), 4)
+                    gbt_path = MODELS_DIR / f"{sym}_gbt.joblib"
+                    if gbt_path.exists():
+                        row["p_bear_forecast"] = self._gbt_forecast(sym, series, probs)
+                        row["forecast_source"] = "gbt"
+                    else:
+                        row["p_bear_forecast"] = row["p_bear"]
+                        row["forecast_source"] = "persistence"
+                rows.append(row)
+            return rows
+        return self._cached("asset_regimes", compute)
+
+    def _gbt_forecast(self, symbol: str, series: pd.Series, probs: pd.DataFrame) -> float | None:
+        from core.regimes import compute_features
+
+        try:
+            forecaster = RegimeForecaster.load(MODELS_DIR / f"{symbol}_gbt.joblib")
+            feats = compute_features(series, self.cfg.feature_halflives).join(probs)
+            covariates = self._market_covariates()
+            if covariates is not None:
+                feats = feats.join(covariates, how="inner")
+            latest = feats[forecaster.feature_names].dropna().tail(1)
+            if latest.empty:
+                return None
+            return round(float(forecaster.predict_bear_proba(latest).iloc[0]), 4)
+        except (KeyError, ValueError):
+            return None
+
+    def _market_covariates(self) -> pd.DataFrame | None:
+        def compute():
+            mkt_probs = self._market_probs()
+            if mkt_probs is None:
+                return None
+            close, rets = self.close_prices(), self.returns()
+            cols = {"mkt_p_bear": mkt_probs["bear"]}
+            if self.cfg.vix_symbol in close:
+                cols["vix"] = close[self.cfg.vix_symbol]
+                cols["vix_chg_5d"] = close[self.cfg.vix_symbol].diff(5)
+            if "^TNX" in close and self.cfg.risk_free_symbol in close:
+                cols["term_spread"] = close["^TNX"] - close[self.cfg.risk_free_symbol]
+            if "HYG" in rets and "LQD" in rets:
+                cols["credit_proxy"] = (rets["HYG"].rolling(21).sum()
+                                        - rets["LQD"].rolling(21).sum())
+            cols["spx_mom_63d"] = rets[self.cfg.market_symbol].rolling(63).sum()
+            return pd.DataFrame(cols)
+        return self._cached("covariates", compute)
+
+    # -------------------------------------------------------------- estimates
+
+    def estimates(self) -> dict | None:
+        """mu/sigma mixtures plus per-regime pieces for risk metrics."""
+        def compute():
+            symbols = self.model_symbols()
+            if not symbols:
+                return None
+            forecasts = {r["symbol"]: r for r in self.asset_regimes()}
+            mu, vol = {}, {}
+            regime_mu_rows: dict[str, dict] = {"bull": {}, "bear": {}}
+            regime_vol_rows: dict[str, dict] = {"bull": {}, "bear": {}}
+            for sym in symbols:
+                series = self._asset_series(sym)
+                model = AssetRegimeModel.load(MODELS_DIR / f"{sym}_cjm.joblib")
+                probs = model.regime_probabilities(series, online=False)
+                cond = regime_conditional_moments(
+                    series, probs, self.cfg.ewma_halflife_days, self.cfg.mean_shrinkage)
+                p_bear = forecasts[sym]["p_bear_forecast"]
+                if p_bear is None:
+                    p_bear = float(probs["bear"].iloc[-1])
+                p_now = pd.Series({"bull": 1 - p_bear, "bear": p_bear})
+                mu[sym], vol[sym] = mixture_moments(cond, p_now)
+                for regime in ("bull", "bear"):
+                    regime_mu_rows[regime][sym] = cond.loc[regime, "mu"]
+                    regime_vol_rows[regime][sym] = cond.loc[regime, "sigma"]
+
+            mkt_probs = self._market_probs()
+            mkt_probs_now = (mkt_probs.iloc[-1] if mkt_probs is not None
+                             else pd.Series({"bull": 1.0, "bear": 0.0}))
+            rets = self.returns()[symbols]
+
+            regime_corrs, regime_cov = {}, {}
+            for regime in ("bull", "bear"):
+                cond_probs = (mkt_probs[regime] if mkt_probs is not None
+                              else pd.Series(1.0, index=rets.index))
+                regime_corrs[regime] = regime_corr_matrix(
+                    rets, cond_probs, self.cfg.ewma_halflife_days, self.cfg.corr_shrinkage)
+                regime_cov[regime] = regime_covariance(
+                    regime_corrs[regime], pd.Series(regime_vol_rows[regime]))
+
+            dominant = str(mkt_probs_now.idxmax())
+            sigma = regime_covariance(regime_corrs[dominant], pd.Series(vol))
+            return {
+                "mu": pd.Series(mu),
+                "sigma": sigma,
+                "regime_asset_mu": pd.DataFrame(regime_mu_rows).T,
+                "regime_cov": regime_cov,
+                "market_probs_now": mkt_probs_now,
+            }
+        return self._cached("estimates", compute)
+
+    def optimal(self) -> dict | None:
+        def compute():
+            est = self.estimates()
+            if est is None:
+                return None
+            weights = max_sharpe_long_only(
+                est["mu"], est["sigma"], self.rf_daily(), self.cfg.max_weight)
+            if weights is None:
+                weights = pd.Series({self.cfg.cash_symbol: 1.0}).reindex(
+                    est["mu"].index, fill_value=0.0)
+            stats = portfolio_stats(weights, est["mu"], est["sigma"], self.rf_daily())
+            return {
+                "as_of": str(self.returns().index[-1].date()),
+                "weights": weights.round(6).to_dict(),
+                "top10": weights.sort_values(ascending=False).head(10).round(4).to_dict(),
+                "stats": _annualize(stats["mu"], stats["vol"], self.rf_daily()),
+            }
+        return self._cached("optimal", compute)
+
+    # -------------------------------------------------------------- portfolio
+
+    def latest_prices(self) -> pd.Series:
+        return self.close_prices().ffill().iloc[-1]
+
+    def current_weights(self, cash: float = 0.0) -> tuple[pd.Series, float]:
+        return market_value_weights(self.ledger.positions(), self.latest_prices(), cash)
+
+    def portfolio_summary(self, cash: float = 0.0) -> dict:
+        positions = self.ledger.positions()
+        prices = self.latest_prices()
+        holdings = []
+        for row in positions.itertuples(index=False):
+            price = float(prices.get(row.symbol, float("nan")))
+            holdings.append({
+                "symbol": row.symbol, "quantity": row.quantity, "avg_cost": row.avg_cost,
+                "price": price, "value": price * row.quantity,
+                "unrealized_pnl": (price - row.avg_cost) * row.quantity,
+            })
+        total_value = sum(h["value"] for h in holdings) + cash
+
+        stats = regime_stats = None
+        if holdings and total_value > 0:
+            weights, _ = self.current_weights(cash)
+            est = self.estimates()
+            if est is not None and not weights.reindex(est["mu"].index).fillna(0).empty:
+                w = weights.reindex(est["mu"].index).fillna(0.0)
+                if w.sum() > 0:
+                    s = portfolio_stats(w / w.sum(), est["mu"], est["sigma"], self.rf_daily())
+                    regime_stats = _annualize(s["mu"], s["vol"], self.rf_daily())
+            port_ret = self._portfolio_returns(weights)
+            if len(port_ret) > 60:
+                two_yr = port_ret.tail(2 * TRADING_DAYS)
+                stats = _annualize(two_yr.mean(), two_yr.std(), self.rf_daily())
+
+        realized = self.ledger.realized_pnl()
+        return {
+            "total_value": total_value,
+            "cash": cash,
+            "holdings": holdings,
+            "stats_regime_aware": regime_stats,
+            "stats_trailing_2y": stats,
+            "realized": {
+                "total": float(realized["pnl"].sum()) if len(realized) else 0.0,
+                "short_term": float(realized.loc[realized["term"] == "short", "pnl"].sum())
+                if len(realized) else 0.0,
+                "long_term": float(realized.loc[realized["term"] == "long", "pnl"].sum())
+                if len(realized) else 0.0,
+                "trades": realized.tail(50).to_dict(orient="records"),
+            },
+            "snapshots": self.ledger.snapshots().to_dict(orient="records"),
+        }
+
+    def _portfolio_returns(self, weights: pd.Series) -> pd.Series:
+        rets = self.returns().reindex(columns=weights.index).fillna(0.0)
+        return (rets @ weights.to_numpy()).dropna()
+
+    # ------------------------------------------------------------------- risk
+
+    def risk(self, cash: float = 0.0) -> dict | None:
+        est = self.estimates()
+        if est is None:
+            return None
+        out: dict = {"levels": [], "as_of": str(self.returns().index[-1].date())}
+
+        portfolios: dict[str, pd.Series] = {}
+        opt = self.optimal()
+        if opt:
+            portfolios["optimal"] = pd.Series(opt["weights"])
+        try:
+            current, _ = self.current_weights(cash)
+            if not current.empty:
+                portfolios["current"] = current / current.sum()
+        except ValueError:
+            pass
+
+        for alpha in VAR_LEVELS:
+            for horizon in VAR_HORIZONS:
+                row = {"alpha": alpha, "confidence": 1 - alpha, "horizon_days": horizon}
+                for name, weights in portfolios.items():
+                    w = weights.reindex(est["regime_asset_mu"].columns).fillna(0.0)
+                    if w.sum() <= 0:
+                        continue
+                    w = w / w.sum()
+                    mix = portfolio_mixture_var_cvar(
+                        w, est["regime_asset_mu"], est["regime_cov"],
+                        est["market_probs_now"], alpha, horizon)
+                    hist = historical_var_cvar(
+                        self._portfolio_returns(w), alpha, horizon_days=horizon)
+                    row[name] = {
+                        "var_mixture": round(mix["var"], 6),
+                        "cvar_mixture": round(mix["cvar"], 6),
+                        "var_historical": round(hist["var"], 6),
+                        "cvar_historical": round(hist["cvar"], 6),
+                    }
+                out["levels"].append(row)
+        return out
+
+    # -------------------------------------------------------------- execution
+
+    def suggestions(self, cash: float = 0.0) -> dict:
+        opt = self.optimal()
+        est = self.estimates()
+        as_of = str(pd.Timestamp.today().date())
+        status = pdt_status(self.ledger, as_of, self.cfg.pdt_day_trade_budget,
+                            self.cfg.pdt_window_business_days)
+        result = {
+            "pdt": {"used": status.used, "budget": status.budget,
+                    "remaining": status.remaining, "expirations": status.expirations},
+            "trades": [],
+        }
+        if opt is None or est is None:
+            return result
+        try:
+            current, _ = self.current_weights(cash)
+        except ValueError:
+            current = pd.Series(dtype=float)
+        prices = self.latest_prices()
+        total = float((self.ledger.positions().set_index("symbol")["quantity"]
+                       * prices).sum() or 0.0) + cash
+        if total <= 0:
+            return result
+        trades = suggest_trades(
+            current, pd.Series(opt["weights"]), total, est["mu"], est["sigma"],
+            self.rf_daily(), self.cfg.no_trade_band)
+        for sym, row in trades.iterrows():
+            qty = abs(row["dollars"]) / prices.get(sym, float("nan"))
+            check = ({"allowed": True, "is_day_trade": False, "reason": ""}
+                     if row["side"] == "buy"
+                     else check_sell(self.ledger, sym, qty, as_of,
+                                     self.cfg.pdt_day_trade_budget,
+                                     self.cfg.pdt_window_business_days))
+            result["trades"].append({
+                "symbol": sym, "side": row["side"],
+                "dollars": round(float(row["dollars"]), 2),
+                "quantity": round(float(qty), 6),
+                "current_weight": round(float(row["current_weight"]), 4),
+                "target_weight": round(float(row["target_weight"]), 4),
+                "marginal_sharpe": round(float(row["marginal_sharpe"]), 4),
+                "pdt": check,
+            })
+        return result
+
+    def tactic(self, spread_bps: float, urgent: bool, vol_spike: bool = False) -> dict:
+        now_et = pd.Timestamp.now(tz="America/New_York").time()
+        return recommend_tactic(spread_bps, urgent, now_et, vol_spike)

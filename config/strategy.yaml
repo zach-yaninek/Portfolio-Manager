@@ -1,0 +1,34 @@
+# Strategy parameters. Defaults mirror core/config.py:StrategyConfig.
+# The backtester sweeps regime_trigger_* — treat these values as priors, not constants.
+
+market_symbol: "^GSPC"
+vix_symbol: "^VIX"
+risk_free_symbol: "^IRX"
+
+# Regime models
+n_regimes: 2
+jump_penalty: 35.0            # default lambda; per-asset values come from notebook CV
+feature_halflives: [5, 21, 63]
+
+# Estimation (DESIGN.md section 4.3)
+ewma_halflife_days: 252       # recency weighting inside each regime
+mean_shrinkage: 0.25          # regime mean -> unconditional mean
+corr_shrinkage: 0.10          # correlation -> identity
+
+# Optimization — backtest-validated 2026-06-12 (scripts/backtest_sweeps.py,
+# ETF universe 2014-2026; see data/backtests/sweep_results.csv)
+max_weight: 0.30              # sweep peaked at 0.50, held to 0.30 for single-name risk
+no_trade_band: 0.02           # min |w_target - w_current| to surface a trade
+cash_symbol: "BIL"            # fallback sleeve when no asset clears the risk-free rate
+
+# Regime-change reoptimization trigger — n=2 smoothing tested worse than n=1;
+# trigger value is within noise of no-trigger (kept as cheap tail insurance)
+regime_trigger_threshold: 0.7
+regime_trigger_consecutive_closes: 1
+
+# PDT guard (DESIGN.md section 10)
+pdt_day_trade_budget: 3
+pdt_window_business_days: 5
+
+# Forecasting
+forecast_horizon_days: 5      # predict regime one week ahead
