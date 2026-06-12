@@ -33,8 +33,14 @@ class StrategyConfig:
     mean_shrinkage: float = 0.25
     corr_shrinkage: float = 0.10
 
-    max_weight: float = 0.20
-    no_trade_band: float = 0.01
+    objective: str = "max_sharpe"  # max_sharpe (tangency) | target_vol (frontier point)
+    target_vol_annual: float = 0.12  # risk budget when objective == target_vol
+    market_blend: float = 0.0      # static beta sleeve mixed into target weights
+    market_blend_symbol: str = "SPY"
+    max_weight: float = 0.30
+    no_trade_band: float = 0.02
+    trade_rule: str = "band"       # band | smart | smart_band (Li-Mulvey-Fabozzi 2026)
+    assumed_cost_bps: float = 5.0  # transaction-cost rate the smart rule charges
     cash_symbol: str = "BIL"
 
     regime_trigger_threshold: float = 0.7

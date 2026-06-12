@@ -24,6 +24,7 @@ from core.backtest import (
 )
 from core.config import DATA_DIR, PRICES_PATH, load_strategy_config, load_universe_seed
 from core.data import daily_returns, load_close_prices, update_price_cache
+from core.execution import make_smart_rule_fn
 
 DATA_START, BT_START, REFIT = "2008-01-01", "2014-01-01", "YS"
 RF_ANNUAL, COST_BPS = 0.025, 5.0
@@ -64,14 +65,20 @@ def main() -> None:
 
     def run(label, max_weight=cfg.max_weight, thr=cfg.regime_trigger_threshold,
             consec=cfg.regime_trigger_consecutive_closes, use_trigger=True,
-            band=cfg.no_trade_band, cost=COST_BPS):
+            band=cfg.no_trade_band, cost=COST_BPS,
+            objective=cfg.objective, tvol=cfg.target_vol_annual,
+            rule=cfg.trade_rule):
         t = time.time()
-        run_cfg = replace(cfg, max_weight=max_weight)
+        run_cfg = replace(cfg, max_weight=max_weight, objective=objective,
+                          target_vol_annual=tvol)
         target = make_regime_target_fn(rets, mkt, run_cfg, REFIT, rf_daily=rf_daily,
                                        paths=paths, estimates_cache=shared)
         trig = make_regime_trigger_fn(market_probs, thr, consec) if use_trigger else None
+        filt = (make_smart_rule_fn(shared, cfg.assumed_cost_bps, cfg.forecast_horizon_days)
+                if "smart" in rule else None)
         res = run_backtest(bt_rets, target, rebal, trigger_fn=trig,
-                           cost_bps=cost, no_trade_band=band)
+                           cost_bps=cost, no_trade_band=band if "band" in rule else 0.0,
+                           rebalance_filter=filt)
         row = {"label": label,
                **{k: round(v, 4) for k, v in res.metrics.items()},
                "triggered": int(res.rebalances["triggered"].sum())
@@ -99,6 +106,12 @@ def main() -> None:
     print("== cost sensitivity ==", flush=True)
     for cb in [0.0, 2.0, 10.0]:
         run(f"cost={cb}bps", cost=cb)
+    print("== objective: target-vol frontier ==", flush=True)
+    for tv in [0.08, 0.10, 0.12, 0.15]:
+        run(f"tvol={tv:.0%}", objective="target_vol", tvol=tv)
+    print("== trade rule ==", flush=True)
+    for rule in ["band", "smart", "smart_band"]:
+        run(f"rule={rule}", rule=rule)
 
     out = DATA_DIR / "backtests" / "sweep_results.csv"
     pd.DataFrame(results).to_csv(out, index=False)

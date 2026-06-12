@@ -44,6 +44,7 @@ def run_backtest(
     trigger_fn: Callable[[pd.Timestamp], bool] | None = None,
     cost_bps: float = 5.0,
     no_trade_band: float = 0.01,
+    rebalance_filter: Callable[[pd.Timestamp, pd.Series, pd.Series], bool] | None = None,
 ) -> BacktestResult:
     """Replay target_fn over returns.
 
@@ -53,6 +54,9 @@ def run_backtest(
     to keep current holdings.
     trigger_fn: evaluated on non-rebalance days; True forces a rebalance at
     that close (the event-driven regime trigger).
+    rebalance_filter: (date, current, target) -> bool; False skips the whole
+    rebalance (the smart trading rule's whether-to-trade decision). Applies
+    to triggered rebalances too — urgency doesn't suspend cost-awareness.
     """
     rebalance_set = set(rebalance_dates)
     weights = pd.Series(dtype=float)          # start in cash
@@ -91,6 +95,9 @@ def run_backtest(
 
             current = weights.reindex(target.index.union(weights.index)).fillna(0.0)
             desired = target.reindex(current.index).fillna(0.0)
+            if rebalance_filter is not None and not rebalance_filter(date, current, desired):
+                equity_path.append(equity)
+                continue
             delta = desired - current
             move = delta[delta.abs() >= no_trade_band]
             if not move.empty:

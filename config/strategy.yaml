@@ -17,8 +17,25 @@ corr_shrinkage: 0.10          # correlation -> identity
 
 # Optimization — backtest-validated 2026-06-12 (scripts/backtest_sweeps.py,
 # ETF universe 2014-2026; see data/backtests/sweep_results.csv)
+objective: max_sharpe         # max_sharpe (tangency) | target_vol (max return at a risk budget)
+target_vol_annual: 0.12       # annualized vol budget when objective: target_vol
+# Core-satellite operating point chosen 2026-06-12: 25% static SPY beta + 75%
+# tangency strategy. Backtest 2014-2026: 6.9% ret / 7.1% vol / Sharpe 0.97 /
+# maxDD -13.6% vs pure tangency 4.4% / 5.5% / 0.81 / -9.0%. The blend sleeve
+# is exempt from max_weight by design (beta, not a bet).
+market_blend: 0.25
+market_blend_symbol: SPY
 max_weight: 0.30              # sweep peaked at 0.50, held to 0.30 for single-name risk
 no_trade_band: 0.02           # min |w_target - w_current| to surface a trade
+
+# Execution decision layer: smart trading rule (Li-Mulvey-Fabozzi 2026) —
+# rebalance only when expected gain over the forecast horizon beats the cost
+# of the move. Validated 2026-06-12 vs static band: ret 6.9%->8.6%, Sharpe
+# 0.97->1.00, turnover 12.2x->4.8x; robust when realized costs double to
+# 10bps. Do NOT over-assume costs: a 10bps assumption suppressed good trades
+# and tested worse (6.5%/0.78).
+trade_rule: smart             # band | smart | smart_band
+assumed_cost_bps: 5.0
 cash_symbol: "BIL"            # fallback sleeve when no asset clears the risk-free rate
 
 # Regime-change reoptimization trigger — n=2 smoothing tested worse than n=1;

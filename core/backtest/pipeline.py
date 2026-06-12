@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+import numpy as np
 import pandas as pd
 
 from core.config import StrategyConfig
@@ -24,7 +25,7 @@ from core.estimates import (
     regime_corr_matrix,
     regime_covariance,
 )
-from core.optimize import max_sharpe_long_only
+from core.optimize import apply_market_blend, max_return_target_vol, max_sharpe_long_only
 from core.regimes import AssetRegimeModel
 
 
@@ -145,14 +146,18 @@ def make_regime_target_fn(
         mu, vol, corr = est
         symbols = list(mu)
         sigma = regime_covariance(corr, pd.Series(vol))
-        weights = max_sharpe_long_only(
-            pd.Series(mu).reindex(corr.index), sigma, rf_daily, cfg.max_weight
-        )
-        if weights is None:  # nothing clears rf -> cash sleeve
-            if cfg.cash_symbol in symbols:
-                return pd.Series({cfg.cash_symbol: 1.0})
-            return None
-        return weights
+        mu_ser = pd.Series(mu).reindex(corr.index)
+        if cfg.objective == "target_vol":
+            weights = max_return_target_vol(
+                mu_ser, sigma, cfg.target_vol_annual / np.sqrt(252), cfg.max_weight
+            )
+        else:
+            weights = max_sharpe_long_only(mu_ser, sigma, rf_daily, cfg.max_weight)
+            if weights is None:  # nothing clears rf -> cash sleeve
+                if cfg.cash_symbol not in symbols:
+                    return None
+                weights = pd.Series({cfg.cash_symbol: 1.0})
+        return apply_market_blend(weights, cfg.market_blend, cfg.market_blend_symbol)
 
     return target_fn
 

@@ -46,6 +46,24 @@ export default function Execution({ cash }) {
         )}
       </section>
 
+      {data.smart_rule && (
+        <section>
+          <h2>Smart trading rule</h2>
+          <span
+            className={`pill ${data.smart_rule.verdict === "rebalance" ? "buy" : "retired"}`}
+            style={{ fontSize: 14 }}
+          >
+            {data.smart_rule.verdict.toUpperCase()}
+          </span>
+          <div className="sub" style={{ marginTop: 8 }}>
+            expected gain {data.smart_rule.expected_gain_bps} bps over{" "}
+            {data.smart_rule.horizon_days} days vs cost {data.smart_rule.cost_bps} bps
+            {" → net "}{data.smart_rule.net_benefit_bps} bps
+            {!data.smart_rule.enabled && " (advisory — trade_rule is set to band)"}
+          </div>
+        </section>
+      )}
+
       <section>
         <h2>Suggested trades</h2>
         {data.trades.length === 0 ? (

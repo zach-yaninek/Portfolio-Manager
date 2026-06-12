@@ -30,9 +30,15 @@ from core.estimates import (
     regime_corr_matrix,
     regime_covariance,
 )
-from core.execution import check_sell, pdt_status, recommend_tactic
+from core.execution import check_sell, pdt_status, recommend_tactic, smart_trade_decision
 from core.forecasting import RegimeForecaster
-from core.optimize import max_sharpe_long_only, portfolio_stats, suggest_trades
+from core.optimize import (
+    apply_market_blend,
+    max_return_target_vol,
+    max_sharpe_long_only,
+    portfolio_stats,
+    suggest_trades,
+)
 from core.portfolio import Ledger, market_value_weights
 from core.regimes import AssetRegimeModel
 
@@ -248,11 +254,19 @@ class Services:
             est = self.estimates()
             if est is None:
                 return None
-            weights = max_sharpe_long_only(
-                est["mu"], est["sigma"], self.rf_daily(), self.cfg.max_weight)
+            if self.cfg.objective == "target_vol":
+                weights = max_return_target_vol(
+                    est["mu"], est["sigma"],
+                    self.cfg.target_vol_annual / np.sqrt(TRADING_DAYS),
+                    self.cfg.max_weight)
+            else:
+                weights = max_sharpe_long_only(
+                    est["mu"], est["sigma"], self.rf_daily(), self.cfg.max_weight)
             if weights is None:
                 weights = pd.Series({self.cfg.cash_symbol: 1.0}).reindex(
                     est["mu"].index, fill_value=0.0)
+            weights = apply_market_blend(
+                weights, self.cfg.market_blend, self.cfg.market_blend_symbol)
             stats = portfolio_stats(weights, est["mu"], est["sigma"], self.rf_daily())
             return {
                 "as_of": str(self.returns().index[-1].date()),
@@ -384,6 +398,18 @@ class Services:
                        * prices).sum() or 0.0) + cash
         if total <= 0:
             return result
+
+        decision = smart_trade_decision(
+            current, pd.Series(opt["weights"]), est["mu"],
+            self.cfg.assumed_cost_bps, self.cfg.forecast_horizon_days)
+        result["smart_rule"] = {
+            "enabled": "smart" in self.cfg.trade_rule,
+            "verdict": "rebalance" if decision["trade"] else "hold",
+            "expected_gain_bps": round(decision["expected_gain"] * 1e4, 1),
+            "cost_bps": round(decision["cost"] * 1e4, 1),
+            "net_benefit_bps": round(decision["net_benefit"] * 1e4, 1),
+            "horizon_days": decision["horizon_days"],
+        }
         trades = suggest_trades(
             current, pd.Series(opt["weights"]), total, est["mu"], est["sigma"],
             self.rf_daily(), self.cfg.no_trade_band)

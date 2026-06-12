@@ -1,5 +1,6 @@
-# Local data store (rebuilt via seed scripts — never committed)
-data/
+# Local data store (rebuilt via seed scripts — never committed).
+# Anchored to repo root: core/data is source code and must be tracked.
+/data/
 
 # Publisher PDFs — cited in README/DESIGN, not redistributed
 research-references/

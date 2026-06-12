@@ -51,6 +51,65 @@ def max_sharpe_long_only(
     return pd.Series(w, index=assets, name="weight")
 
 
+def max_return_target_vol(
+    mu: pd.Series,
+    sigma: pd.DataFrame,
+    vol_target: float,
+    max_weight: float | None = 0.30,
+) -> pd.Series:
+    """Efficient-frontier point: max expected return s.t. vol <= vol_target.
+
+    The higher-return alternative to the tangency portfolio: pick the risk
+    budget, take the most return the frontier offers there. vol_target is per
+    period of mu/sigma (daily in core; annual/sqrt(252) at call sites).
+
+    When even the minimum-variance portfolio exceeds the target (stressed
+    regimes inflate every vol), returns that min-variance portfolio — the
+    best-effort defensive stance. Always returns weights summing to 1.
+    """
+    assets = list(mu.index)
+    n = len(assets)
+    cov = sigma.loc[assets, assets].to_numpy()
+    w = cp.Variable(n, nonneg=True)
+    constraints = [cp.sum(w) == 1]
+    if max_weight is not None:
+        if max_weight * n < 1:
+            raise ValueError(f"max_weight={max_weight} infeasible for {n} assets")
+        constraints.append(w <= max_weight)
+    risk = cp.quad_form(w, cp.psd_wrap(cov))
+
+    problem = cp.Problem(cp.Maximize(mu.to_numpy() @ w),
+                         [*constraints, risk <= vol_target**2])
+    problem.solve(solver=cp.CLARABEL)
+    if w.value is None:  # target below the min-variance vol -> defensive fallback
+        problem = cp.Problem(cp.Minimize(risk), constraints)
+        problem.solve(solver=cp.CLARABEL)
+        if w.value is None:
+            raise RuntimeError(f"min-variance fallback failed: status={problem.status}")
+
+    out = np.maximum(w.value, 0.0)
+    out = out / out.sum()
+    out[out < 1e-6] = 0.0
+    out = out / out.sum()
+    return pd.Series(out, index=assets, name="weight")
+
+
+def apply_market_blend(
+    weights: pd.Series, blend: float, symbol: str = "SPY"
+) -> pd.Series:
+    """Core-satellite mix: w = (1-b)*strategy + b*market.
+
+    The market sleeve is static beta, deliberately exempt from the per-asset
+    cap (it's the market, not a bet) and held even when the strategy retreats
+    to cash — that constant-mix behavior is what the backtest validated.
+    """
+    if blend <= 0:
+        return weights
+    out = weights * (1 - blend)
+    out.loc[symbol] = out.get(symbol, 0.0) + blend
+    return out / out.sum()
+
+
 def portfolio_stats(
     weights: pd.Series, mu: pd.Series, sigma: pd.DataFrame, rf: float = 0.0
 ) -> dict[str, float]:

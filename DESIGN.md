@@ -13,7 +13,11 @@ portfolio optimization.
    forecasts*, Annals of Operations Research — the end-to-end pipeline: asset-specific
    JM regimes → gradient-boosted regime forecasts → regime-conditional return/covariance
    estimates → portfolio optimization.
-3. Reference implementation: [`jumpmodels`](https://github.com/Yizhan-Oliver-Shu/jump-models)
+3. Li, Mulvey & Fabozzi (2026), *Smart Trading Rule: A Modular Machine Learning
+   Framework for Portfolio Optimization with Transaction Costs*, Journal of Financial
+   Data Science — the **two-step execution layer**: optimize frictionless, then trade
+   only when expected gain beats transaction cost (`core/execution/smart_rule.py`).
+4. Reference implementation: [`jumpmodels`](https://github.com/Yizhan-Oliver-Shu/jump-models)
    (Shu's package; sklearn-style `JumpModel` / `ContinuousJumpModel` with built-in
    feature engineering and time-series CV utilities).
 
@@ -175,9 +179,20 @@ between-regime mean-dispersion term, not just the weighted average of Σ_k.
 
 ## 5. Optimization
 
-- **Objective:** long-only maximum Sharpe over the universe:
+- **Objective** (config-selectable): long-only maximum Sharpe over the universe:
   max (w′μ − r_f) / √(w′Σw), s.t. w ≥ 0, 1′w = 1 — solved via the standard convex
-  reformulation (min y′Σy s.t. y′(μ − r_f) = 1, y ≥ 0; w = y / 1′y).
+  reformulation (min y′Σy s.t. y′(μ − r_f) = 1, y ≥ 0; w = y / 1′y). Alternative
+  `target_vol` objective: max w′μ s.t. √(w′Σw) ≤ σ_target (frontier point at a chosen
+  risk budget; falls back to min-variance when the budget is unattainable). *Sweeps
+  showed the realized target-vol frontier bends backwards above ~8% vol — extra risk
+  budget buys estimation error, not return (classic error-maximization), so the
+  tangency objective stays the default.*
+- **Core-satellite blend:** final weights = (1−b)·strategy + b·market
+  (`market_blend`, default 25% SPY). The regime strategy de-risks in bears and is
+  therefore nearly uncorrelated with SPY when it matters; the blend dominated every
+  pure target-vol frontier point in backtest (2014–2026: 6.9% ret / Sharpe 0.97 /
+  −14.1% maxDD vs pure tangency 4.4% / 0.81 / −9.0%). The sleeve is exempt from the
+  per-asset cap (beta, not a bet) and is held even during cash fallbacks.
 - μ, Σ are the **regime-aware mixture estimates** using *forecast* regime probabilities
   (predictive, not just current state).
 - **Degenerate case:** if no asset clears r_f (deep-bear forecast), fall back to BIL/cash.
@@ -251,6 +266,25 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   with the date each one ages out; queued trades that *would* create a 4th day trade
   are blocked with an explanation (Section 10).
 - Fill logging → implementation-shortfall tracking vs arrival price.
+
+### Whether to trade: the smart trading rule
+
+Above the tactic level sits the **whether-to-trade decision** (Li–Mulvey–Fabozzi 2026):
+the optimizer's target is computed *frictionless*, then an independent cost–benefit rule
+executes the rebalance only when
+
+    û · (w* − w₋) × horizon  >  τ · ‖w* − w₋‖₁
+
+i.e., expected return gain over the holding horizon beats the proportional cost of the
+move. û = regime-mixture expected returns (a dedicated execution-layer return
+forecaster is the paper-faithful upgrade); τ = `assumed_cost_bps`; horizon = the
+forecast horizon (5 days for the weekly cadence — the paper's literal daily rule,
+horizon 1, almost never trades at weekly cadence and tested poorly). The rule is a
+pure execution layer: it never feeds back into the optimizer (the paper's modularity
+argument), it subsumes the static no-trade band, and it applies to regime-triggered
+trades too. Backtest (2014–2026, 25/75 blend): return 6.9%→8.6%, Sharpe 0.97→1.00,
+turnover 12.2×→4.8×/yr, and robust to realized costs doubling to 10 bps —
+while *over-assuming* costs (τ=10) suppressed good trades and tested worse.
 
 ### Execution tactics (answering the "what should these be" question)
 
@@ -368,3 +402,5 @@ subtle full-width banner tint rather than alarm-red UI.
 | Regime trigger | P > 0.7 for 2 closes as the default; threshold + window are config parameters swept by the backtester | 2026-06-10 |
 | Jump penalty λ | 35 (notebook CV); regime-quality diagnostics across all 35 assets healthy at the global value — per-asset λ deferred until an asset is flagged | 2026-06-12 |
 | Backtest-validated params | cap 0.30 (sweep peaked at 0.50; held back for single-name estimation risk), band 0.02, trigger 0.7 with n=1 (n=2 smoothing tested worse; trigger ≈ no-trigger in-sample, kept as tail insurance). ETF-universe sweep 2014–2026, persistence forecasts, 5 bps: Sharpe 0.76 / maxDD −9.4% vs SPY 0.82 / −33.7%, 60/40 0.90 / −21%. Turnover ~16×/yr → costs load-bearing (10 bps → Sharpe 0.51) | 2026-06-12 |
+| Operating point | **25% SPY core + 75% tangency satellite** (`market_blend: 0.25`), chosen over pure target-vol frontier points (which it dominated: target-vol ≥9% bought estimation error, not return) and over 50/50 (Zach preferred moderate drawdown). Pipeline-validated: 6.9% ret / 7.1% vol / Sharpe 0.97 / −14.1% maxDD / turnover 12.2×yr | 2026-06-12 |
+| Trade rule | **Smart trading rule** (Li–Mulvey–Fabozzi 2026) as default execution decision layer (`trade_rule: smart`, τ=5 bps, horizon 5d): 8.6% ret / Sharpe 1.00 / turnover 4.8×/yr vs band's 6.9% / 0.97 / 12.2×; survives 10 bps realized costs (8.3% / 0.97). Static band kept available; horizon-1 literal rule and τ=10 assumption both tested worse | 2026-06-12 |

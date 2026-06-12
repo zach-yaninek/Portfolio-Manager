@@ -7,6 +7,9 @@ long-only max-Sharpe optimization**, following:
 - Aydınhan, Kolm, Mulvey & Shu (2024), *Identifying patterns in financial markets:
   extending the statistical jump model for regime identification*
 - Shu, Yu & Mulvey (2025), *Dynamic asset allocation with asset-specific regime forecasts*
+- Li, Mulvey & Fabozzi (2026), *Smart Trading Rule: A Modular Machine Learning
+  Framework for Portfolio Optimization with Transaction Costs* — the cost-aware
+  whether-to-trade execution layer
 
 See [DESIGN.md](DESIGN.md) for the full architecture.
 
