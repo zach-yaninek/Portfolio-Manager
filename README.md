@@ -89,5 +89,7 @@ mkt = daily_returns(load_close_prices(PRICES_PATH, ["^GSPC"]))["^GSPC"].loc["200
 model = AssetRegimeModel(jump_penalty=50.0).fit(mkt)
 print(model.current_probabilities(mkt))  # today's bull/bear probabilities
 ```
+# Main Dashboard Screenshot
+<img width="1469" height="739" alt="Screenshot 2026-06-12 at 11 05 36 AM" src="https://github.com/user-attachments/assets/cf251821-0479-437f-ba5e-b91e857d279d" />
 
 *Not investment advice. Personal research project.*
