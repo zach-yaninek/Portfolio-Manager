@@ -1,6 +1,7 @@
 """FastAPI backend. Run: uvicorn app.main:app --reload
 
-PFM_SCHEDULER=1 enables the daily/weekly jobs (off by default in dev).
+The daily/weekly jobs run by default; set PFM_SCHEDULER=0 to disable them
+(e.g. dev servers that shouldn't surprise-fit or hit Yahoo).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ services = Services()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     scheduler = None
-    if os.environ.get("PFM_SCHEDULER") == "1":
+    if os.environ.get("PFM_SCHEDULER", "1") != "0":
         scheduler = make_scheduler(services)
         scheduler.start()
     yield
@@ -87,10 +88,15 @@ def health():
     }
 
 
+@app.get("/api/prices/status")
+def prices_status():
+    return services.prices_status()
+
+
 @app.post("/api/prices/refresh")
 def refresh_prices():
     services.refresh_prices()
-    return {"ok": True}
+    return services.prices_status()
 
 
 # -------------------------------------------------------------- portfolio

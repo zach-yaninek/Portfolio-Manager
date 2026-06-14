@@ -35,3 +35,13 @@ export const fmtPct = (x, digits = 1) =>
 
 export const fmtNum = (x, digits = 2) =>
   x == null || Number.isNaN(x) ? "—" : x.toFixed(digits);
+
+export const fmtDateTime = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? "—"
+    : d.toLocaleString("en-US", {
+        month: "short", day: "numeric",
+        hour: "numeric", minute: "2-digit",
+      });
+};
