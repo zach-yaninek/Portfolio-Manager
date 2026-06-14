@@ -5,7 +5,8 @@ updates lazily on the next request. Weekend: refit jump models with frozen
 hyperparameters and promote provisional assets that now have a model.
 Hyperparameter re-tuning stays in the notebooks, by design.
 
-Enable with PFM_SCHEDULER=1 (off by default so dev servers never surprise-fit).
+On by default; set PFM_SCHEDULER=0 to disable (e.g. dev servers that should
+never surprise-fit or hit Yahoo).
 """
 
 from __future__ import annotations

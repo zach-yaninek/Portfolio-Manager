@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { get } from "./api.js";
+import { get, post, fmtDateTime } from "./api.js";
 import Portfolio from "./pages/Portfolio.jsx";
 import Analytics from "./pages/Analytics.jsx";
 import Execution from "./pages/Execution.jsx";
@@ -10,10 +10,31 @@ export default function App() {
   const [page, setPage] = useState("Portfolio");
   const [cash, setCash] = useState(() => Number(localStorage.getItem("pfm.cash")) || 0);
   const [regimes, setRegimes] = useState(null);
+  const [status, setStatus] = useState(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState("");
+  const [dataVersion, setDataVersion] = useState(0);
+
+  const loadRegimes = () => get("/api/regimes").then(setRegimes).catch(() => setRegimes(null));
 
   useEffect(() => {
-    get("/api/regimes").then(setRegimes).catch(() => setRegimes(null));
+    loadRegimes();
+    get("/api/prices/status").then(setStatus).catch(() => setStatus(null));
   }, []);
+
+  const refreshPrices = async () => {
+    setRefreshing(true);
+    setRefreshError("");
+    try {
+      setStatus(await post("/api/prices/refresh", {}));
+      await loadRegimes();
+      setDataVersion((v) => v + 1); // remount the page so it re-fetches
+    } catch (err) {
+      setRefreshError(err.message);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const updateCash = (value) => {
     setCash(value);
@@ -40,6 +61,17 @@ export default function App() {
             </button>
           ))}
         </nav>
+        <div className="data-box">
+          <div className="data-meta">
+            <span>data through {status?.data_through ?? "—"}</span>
+            <span className="muted">
+              refreshed {status?.last_refreshed ? fmtDateTime(status.last_refreshed) : "—"}
+            </span>
+          </div>
+          <button className="refresh" onClick={refreshPrices} disabled={refreshing}>
+            {refreshing ? "Refreshing…" : "↻ Refresh"}
+          </button>
+        </div>
         <div className="cash-box">
           cash $
           <input
@@ -51,6 +83,8 @@ export default function App() {
           />
         </div>
       </header>
+
+      {refreshError && <div className="error">Refresh failed: {refreshError}</div>}
 
       {market && (
         <div className={`banner ${market.regime}`}>
@@ -64,7 +98,7 @@ export default function App() {
         </div>
       )}
 
-      <Page cash={cash} regimes={regimes} />
+      <Page key={dataVersion} cash={cash} regimes={regimes} />
     </div>
   );
 }

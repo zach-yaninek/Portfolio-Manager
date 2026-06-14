@@ -10,6 +10,8 @@ Results are memoized per price-cache state; refresh_prices() invalidates.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
 
@@ -81,6 +83,24 @@ class Services:
         proxies = self.universe()["proxy_symbol"].dropna().tolist()
         update_price_cache(symbols + proxies, PRICES_PATH)
         self._memo.clear()
+
+    def prices_status(self) -> dict:
+        """Cache freshness: latest bar date, last refresh wall-clock, symbol count.
+
+        ``last_refreshed`` is the parquet mtime — update_price_cache always
+        rewrites the file, so it marks the last completed refresh. ``data_through``
+        is the newest bar and lags refreshes over weekends/holidays.
+        """
+        if not PRICES_PATH.exists():
+            return {"data_through": None, "last_refreshed": None, "symbol_count": 0}
+        panel = pd.read_parquet(PRICES_PATH, columns=["date", "symbol"])
+        last_refreshed = datetime.fromtimestamp(
+            PRICES_PATH.stat().st_mtime, tz=timezone.utc).astimezone()
+        return {
+            "data_through": str(panel["date"].max().date()) if len(panel) else None,
+            "last_refreshed": last_refreshed.isoformat(timespec="seconds"),
+            "symbol_count": int(panel["symbol"].nunique()),
+        }
 
     def invalidate(self) -> None:
         self._memo.clear()

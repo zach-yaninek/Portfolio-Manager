@@ -47,7 +47,7 @@ pip install -e ".[notebooks]"
 python -m ipykernel install --user --name pfm --display-name "Python (portfolio-manager)"
 
 # backend
-uvicorn app.main:app --reload          # http://localhost:8000  (PFM_SCHEDULER=1 enables jobs)
+uvicorn app.main:app --reload          # http://localhost:8000  (jobs on by default; PFM_SCHEDULER=0 disables)
 
 # frontend
 cd frontend && npm install && npm run dev   # http://localhost:5173
