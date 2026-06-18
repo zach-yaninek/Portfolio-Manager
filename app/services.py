@@ -105,6 +105,34 @@ class Services:
     def invalidate(self) -> None:
         self._memo.clear()
 
+    def _latest_expected_close(self) -> pd.Timestamp:
+        """Most recent weekday whose close should be cached (tz-naive date).
+
+        Before 16:00 ET today's bar isn't published yet, so step back a day.
+        Ignores market holidays: on a holiday this points at that holiday
+        weekday, so is_stale() may report True and trigger one extra
+        refresh_prices() — idempotent and cheap, so no calendar dependency.
+        """
+        now = pd.Timestamp.now(tz="America/New_York")
+        day = now.tz_localize(None).normalize()
+        if now.hour < 16:
+            day -= pd.Timedelta(days=1)
+        while day.weekday() >= 5:  # Sat/Sun -> previous Friday
+            day -= pd.Timedelta(days=1)
+        return day
+
+    def is_stale(self) -> bool:
+        """True when the price cache lags the latest expected trading-day close."""
+        through = self.prices_status()["data_through"]
+        return through is None or pd.Timestamp(through) < self._latest_expected_close()
+
+    def refresh_if_stale(self) -> bool:
+        """Refresh only when the cache is behind; returns whether it refreshed."""
+        if self.is_stale():
+            self.refresh_prices()
+            return True
+        return False
+
     def _cached(self, key: str, fn):
         if key not in self._memo:
             self._memo[key] = fn()
