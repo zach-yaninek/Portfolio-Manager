@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import os
+import threading
 from contextlib import asynccontextmanager
 
 import pandas as pd
@@ -43,6 +44,12 @@ async def lifespan(_: FastAPI):
     if os.environ.get("PFM_SCHEDULER", "1") != "0":
         scheduler = make_scheduler(services)
         scheduler.start()
+        # The scheduler only fires while the app is running; a missed daily run
+        # (4:35pm ET) is never replayed. Pull fresh data on startup when the
+        # cache is behind, in the background so a slow Yahoo call can't block
+        # readiness. Same PFM_SCHEDULER gate: dev servers shouldn't hit Yahoo.
+        threading.Thread(target=services.refresh_if_stale,
+                         name="startup-refresh", daemon=True).start()
     yield
     if scheduler:
         scheduler.shutdown(wait=False)
