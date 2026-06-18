@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { fmtNum, fmtPct, get, post } from "../api.js";
+import { fmtDateTime, fmtNum, fmtPct, get, post } from "../api.js";
 
 const CONF = (a) => `${((1 - a) * 100).toFixed(0)}%`;
 
@@ -80,6 +80,9 @@ export default function Analytics({ cash, regimes }) {
                 exp. return {fmtPct(optimal.stats.exp_return)} · vol{" "}
                 {fmtPct(optimal.stats.volatility)} · Sharpe {fmtNum(optimal.stats.sharpe)} ·
                 as of {optimal.as_of}
+              </div>
+              <div className="sub" style={{ marginBottom: 12 }}>
+                computed {optimal.computed_at ? fmtDateTime(optimal.computed_at) : "—"}
               </div>
               <table>
                 <tbody>

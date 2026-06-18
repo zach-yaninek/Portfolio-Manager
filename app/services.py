@@ -290,6 +290,7 @@ class Services:
             stats = portfolio_stats(weights, est["mu"], est["sigma"], self.rf_daily())
             return {
                 "as_of": str(self.returns().index[-1].date()),
+                "computed_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
                 "weights": weights.round(6).to_dict(),
                 "top10": weights.sort_values(ascending=False).head(10).round(4).to_dict(),
                 "stats": _annualize(stats["mu"], stats["vol"], self.rf_daily()),
