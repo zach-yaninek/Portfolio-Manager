@@ -35,7 +35,7 @@ def main() -> None:
 
     market = rets[cfg.market_symbol].dropna()
     AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-        .fit(market).save(MODELS_DIR / "market_cjm.joblib")
+        .fit(market, cfg.train_start).save(MODELS_DIR / "market_cjm.joblib")
     print(f"market ({cfg.market_symbol}): fitted on {len(market)} obs")
 
     for asset in assets:
@@ -45,7 +45,7 @@ def main() -> None:
             print(f"{sym}: skipped ({len(series)} obs < {MIN_HISTORY_DAYS})")
             continue
         AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-            .fit(series).save(MODELS_DIR / f"{sym}_cjm.joblib")
+            .fit(series, cfg.train_start).save(MODELS_DIR / f"{sym}_cjm.joblib")
         print(f"{sym}: fitted on {len(series)} obs")
 
 

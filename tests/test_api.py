@@ -1,0 +1,105 @@
+"""HTTP surface added for zero-touch use: settings, fills, alerts, dashboard."""
+
+import pytest
+from asgi import ASGIClient
+
+import app.main as main
+import app.state as state_mod
+from core.portfolio import Ledger
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    ledger = Ledger(":memory:")
+    monkeypatch.setattr(main.services, "ledger", ledger)
+    monkeypatch.setattr(main.services, "_memo", {})
+    monkeypatch.setattr(state_mod, "STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(state_mod, "LOCK_PATH", tmp_path / ".lock")
+    # no lifespan events: the scheduler never starts in tests
+    yield ASGIClient(main.app)
+    ledger.close()
+
+
+def test_settings_roundtrip(client):
+    assert client.get("/api/settings").json()["cash"] == 0.0
+    res = client.put("/api/settings", json={"cash": 1234.5, "email_checkin": False})
+    body = res.json()
+    assert body["cash"] == 1234.5 and body["email_checkin"] is False
+    assert body["email_enabled"] is True
+    assert client.put("/api/settings", json={"cash": -1}).status_code == 422
+
+
+def test_record_executed_orders_sells_first_and_moves_cash(client):
+    main.services.ledger.record_trade("TLT", "buy", 10, 90.0, "2026-11-02")
+    client.put("/api/settings", json={"cash": 100.0})
+    res = client.post("/api/trades/executed", json={
+        "executed_at": "2026-11-10",
+        # buy listed first on purpose: needs the sell's proceeds
+        "trades": [{"symbol": "SPY", "side": "buy", "quantity": 1.0, "price": 700.0},
+                   {"symbol": "TLT", "side": "sell", "quantity": 10.0, "price": 91.0}],
+    })
+    assert res.status_code == 200, res.text
+    assert res.json() == {"recorded": 2, "cash": pytest.approx(100 + 910 - 700)}
+    pos = main.services.ledger.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == {"SPY": 1.0}
+
+
+def test_record_executed_rejects_oversell_but_keeps_earlier_fills(client):
+    main.services.ledger.record_trade("TLT", "buy", 1, 90.0, "2026-11-02")
+    res = client.post("/api/trades/executed", json={
+        "trades": [{"symbol": "TLT", "side": "sell", "quantity": 1.0, "price": 91.0},
+                   {"symbol": "IEF", "side": "sell", "quantity": 5.0, "price": 95.0}]})
+    assert res.status_code == 422 and "recorded 1 of 2" in res.json()["detail"]
+    assert main.services.cash() == pytest.approx(91.0)
+
+
+def test_alerts_status_shape(client, monkeypatch):
+    monkeypatch.setattr(main.notify, "config_summary", lambda: {"configured": False})
+    state_mod.save_state({"last_processed_session": "2026-11-27",
+                          "last_report": {"session": "2026-11-27", "kind": "hold"}})
+    body = client.get("/api/alerts/status").json()
+    assert body["email"] == {"configured": False}
+    assert body["last_processed_session"] == "2026-11-27"
+    assert body["last_report"]["kind"] == "hold"
+    assert body["prefs"]["email_enabled"] is True
+
+
+def test_alert_test_requires_configuration(client, monkeypatch):
+    monkeypatch.setattr(main.notify, "configured", lambda: False)
+    assert client.post("/api/alerts/test").status_code == 409
+
+
+def test_dashboard_served_from_same_origin(client):
+    res = client.get("/")
+    assert res.status_code == 200
+    if main.FRONTEND_DIST.exists():
+        assert '<div id="root">' in res.text
+    else:
+        assert "pfm build" in res.text
+    # API routes still win over the static mount
+    assert client.get("/api/settings").headers["content-type"].startswith("application/json")
+
+
+def test_sync_holdings_endpoint(client, monkeypatch):
+    import pandas as pd
+    monkeypatch.setattr(main.services, "latest_prices",
+                        lambda: pd.Series({"SPY": 700.0, "BIL": 91.5}))
+    res = client.post("/api/holdings/sync", json={"holdings": {"SPY": 2, "BIL": 10},
+                                                  "cash": 250})
+    assert res.status_code == 200, res.text
+    assert {a["symbol"] for a in res.json()["adjustments"]} == {"SPY", "BIL"}
+    assert res.json()["cash"] == 250
+
+
+def test_foreign_origins_and_hosts_are_refused(client):
+    # a web page the user happens to visit can't drive the local service
+    evil = client.post("/api/jobs/daily", headers={"origin": "https://evil.example"})
+    assert evil.status_code == 403
+    rebind = client.get("/api/settings", headers={"host": "evil.example:8000"})
+    assert rebind.status_code == 403
+    # the dashboard itself (same origin) and CLI calls (no Origin) still work
+    ok = client.put("/api/settings", json={"cash": 1.0},
+                    headers={"origin": "http://localhost:8000"})
+    assert ok.status_code == 200
+    assert client.put("/api/settings", json={"cash": 2.0}).status_code == 200
+

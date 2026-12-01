@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { get, post, fmtDateTime } from "./api.js";
+import { get, post, put, fmtDateTime } from "./api.js";
 import Portfolio from "./pages/Portfolio.jsx";
 import Analytics from "./pages/Analytics.jsx";
 import Execution from "./pages/Execution.jsx";
@@ -8,7 +8,8 @@ const PAGES = { Portfolio, Analytics, Execution };
 
 export default function App() {
   const [page, setPage] = useState("Portfolio");
-  const [cash, setCash] = useState(() => Number(localStorage.getItem("pfm.cash")) || 0);
+  // cash lives server-side so the background alert job sizes trades with it
+  const [cash, setCash] = useState(0);
   const [regimes, setRegimes] = useState(null);
   const [status, setStatus] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -20,6 +21,18 @@ export default function App() {
   useEffect(() => {
     loadRegimes();
     get("/api/prices/status").then(setStatus).catch(() => setStatus(null));
+    get("/api/settings")
+      .then((s) => {
+        // one-time migration of the old browser-only cash value
+        const legacy = Number(localStorage.getItem("pfm.cash")) || 0;
+        if (!s.cash && legacy > 0) {
+          put("/api/settings", { cash: legacy }).then((r) => setCash(r.cash)).catch(() => {});
+        } else {
+          setCash(s.cash);
+        }
+        localStorage.removeItem("pfm.cash");
+      })
+      .catch(() => {});
   }, []);
 
   const refreshPrices = async () => {
@@ -36,10 +49,11 @@ export default function App() {
     }
   };
 
-  const updateCash = (value) => {
-    setCash(value);
-    localStorage.setItem("pfm.cash", String(value));
-  };
+  const updateCash = (value) => setCash(value);
+  const saveCash = () =>
+    put("/api/settings", { cash: Math.max(Number(cash) || 0, 0) })
+      .then((r) => { setCash(r.cash); setDataVersion((v) => v + 1); })
+      .catch(() => {});
 
   const market = regimes?.market;
   const Page = PAGES[page];
@@ -79,7 +93,9 @@ export default function App() {
             value={cash}
             min="0"
             step="0.01"
-            onChange={(e) => updateCash(Number(e.target.value))}
+            onChange={(e) => updateCash(e.target.value)}
+            onBlur={saveCash}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
           />
         </div>
       </header>
@@ -98,7 +114,8 @@ export default function App() {
         </div>
       )}
 
-      <Page key={dataVersion} cash={cash} regimes={regimes} />
+      <Page key={dataVersion} cash={Number(cash) || 0} regimes={regimes}
+        onCashChange={(c) => { setCash(c); setDataVersion((v) => v + 1); }} />
     </div>
   );
 }

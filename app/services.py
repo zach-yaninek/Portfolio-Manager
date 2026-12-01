@@ -6,6 +6,12 @@ refit job, with frozen settings). Everything here degrades gracefully when
 artifacts are missing — assets without models are reported, not invented.
 
 Results are memoized per price-cache state; refresh_prices() invalidates.
+
+Live/backtest parity: estimates() deliberately mirrors
+core.backtest.pipeline — online (causal) regime paths, the same conditioning
+and shrinkage knobs, and the persistence forecast unless config says
+``forecast_source: gbt``. Anything the backtest didn't validate stays
+informational (e.g. GBT forecasts are still shown, not traded on).
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
+from core.calendar import latest_completed_session
 from core.config import (
     LEDGER_PATH,
     MODELS_DIR,
@@ -73,15 +80,22 @@ class Services:
         return self.ledger.universe()
 
     def model_symbols(self) -> list[str]:
-        """Universe members that are optimizer-eligible and have a CJM artifact."""
-        uni = self.universe()
-        active = uni[uni["status"] == "active"]["symbol"]
-        return [s for s in active if (MODELS_DIR / f"{s}_cjm.joblib").exists()]
+        """Universe members that are optimizer-eligible and have a CJM artifact.
 
-    def refresh_prices(self) -> None:
-        symbols = sorted(set(self.universe()["symbol"]) | set(self.indicator_symbols()))
+        Categories in ``cfg.exclude_categories`` (default config: single
+        stocks, which added no out-of-sample edge — DESIGN.md section 12) stay
+        in the universe for analytics but are not optimized over.
+        """
+        uni = self.universe()
+        eligible = uni[(uni["status"] == "active")
+                       & ~uni["category"].isin(self.cfg.exclude_categories)]["symbol"]
+        return [s for s in eligible if (MODELS_DIR / f"{s}_cjm.joblib").exists()]
+
+    def refresh_prices(self, extra: list[str] | None = None) -> None:
+        held = set(self.ledger.positions()["symbol"]) | set(extra or [])
+        symbols = sorted(set(self.universe()["symbol"]) | set(self.indicator_symbols()) | held)
         proxies = self.universe()["proxy_symbol"].dropna().tolist()
-        update_price_cache(symbols + proxies, PRICES_PATH)
+        update_price_cache(sorted(set(symbols + proxies)), PRICES_PATH)
         self._memo.clear()
 
     def prices_status(self) -> dict:
@@ -96,8 +110,12 @@ class Services:
         panel = pd.read_parquet(PRICES_PATH, columns=["date", "symbol"])
         last_refreshed = datetime.fromtimestamp(
             PRICES_PATH.stat().st_mtime, tz=timezone.utc).astimezone()
+        through = None
+        if len(panel):
+            last_bar = panel["date"].max()
+            through = min(last_bar, pd.Timestamp(latest_completed_session()))
         return {
-            "data_through": str(panel["date"].max().date()) if len(panel) else None,
+            "data_through": str(through.date()) if through is not None else None,
             "last_refreshed": last_refreshed.isoformat(timespec="seconds"),
             "symbol_count": int(panel["symbol"].nunique()),
         }
@@ -106,20 +124,12 @@ class Services:
         self._memo.clear()
 
     def _latest_expected_close(self) -> pd.Timestamp:
-        """Most recent weekday whose close should be cached (tz-naive date).
+        """Most recent session whose close should be cached (tz-naive date).
 
-        Before 16:00 ET today's bar isn't published yet, so step back a day.
-        Ignores market holidays: on a holiday this points at that holiday
-        weekday, so is_stale() may report True and trigger one extra
-        refresh_prices() — idempotent and cheap, so no calendar dependency.
+        Calendar-aware (NYSE holidays) and 16:35 ET-cutoff, the same
+        definition the alert job and close_prices() use.
         """
-        now = pd.Timestamp.now(tz="America/New_York")
-        day = now.tz_localize(None).normalize()
-        if now.hour < 16:
-            day -= pd.Timedelta(days=1)
-        while day.weekday() >= 5:  # Sat/Sun -> previous Friday
-            day -= pd.Timedelta(days=1)
-        return day
+        return pd.Timestamp(latest_completed_session())
 
     def is_stale(self) -> bool:
         """True when the price cache lags the latest expected trading-day close."""
@@ -139,7 +149,23 @@ class Services:
         return self._memo[key]
 
     def close_prices(self) -> pd.DataFrame:
-        return self._cached("close", lambda: load_close_prices(PRICES_PATH))
+        """Closes through the latest *completed* session only.
+
+        During market hours Yahoo returns today's partial bar; a daily-close
+        model fed that bar would flip regimes and targets on intraday noise
+        (and the alert job would treat a half-day as a session). Partial
+        rows stay in the parquet cache and are overwritten by the next refresh.
+        Rows are also restricted to the market symbol's trading days.
+        """
+        def compute():
+            close = load_close_prices(PRICES_PATH)
+            close = close.loc[: pd.Timestamp(latest_completed_session())]
+            # exchange calendar only: a weekend-trading proxy (BTC-USD for IBIT)
+            # then gets Friday->Monday returns, exactly like the ETF it stands for
+            if self.cfg.market_symbol in close:
+                close = close[close[self.cfg.market_symbol].notna()]
+            return close
+        return self._cached("close", compute)
 
     def returns(self) -> pd.DataFrame:
         return self._cached("returns", lambda: daily_returns(self.close_prices()))
@@ -152,6 +178,18 @@ class Services:
 
     def rf_daily(self) -> float:
         return (1 + self.rf_annual()) ** (1 / TRADING_DAYS) - 1
+
+    def cash(self) -> float:
+        """Cash balance persisted in the ledger (shared by browser and jobs)."""
+        return self.ledger.cash
+
+    def latest_session(self) -> pd.Timestamp | None:
+        """Date of the newest market bar in the cache."""
+        rets = self.returns()
+        if self.cfg.market_symbol not in rets:
+            return None
+        series = rets[self.cfg.market_symbol].dropna()
+        return series.index[-1] if len(series) else None
 
     def _asset_series(self, symbol: str) -> pd.Series:
         uni = self.universe().set_index("symbol")
@@ -185,23 +223,36 @@ class Services:
             "history": history.rename_axis("date").reset_index().to_dict(orient="records"),
         }
 
+    def _asset_probs(self, symbol: str) -> pd.DataFrame | None:
+        """Online (causal) regime-probability path for one asset — the same
+        kind of path the backtest conditions on. None without an artifact."""
+        def compute():
+            cjm_path = MODELS_DIR / f"{symbol}_cjm.joblib"
+            if not cjm_path.exists():
+                return None
+            series = self._asset_series(symbol)
+            return AssetRegimeModel.load(cjm_path).regime_probabilities(series, online=True)
+        return self._cached(f"asset_probs:{symbol}", compute)
+
     def asset_regimes(self) -> list[dict]:
         def compute():
             rows = []
             for _, asset in self.universe().iterrows():
                 sym = asset["symbol"]
-                cjm_path = MODELS_DIR / f"{sym}_cjm.joblib"
                 row = {"symbol": sym, "category": asset["category"],
-                       "status": asset["status"], "p_bear": None, "p_bear_forecast": None,
+                       "status": asset["status"], "p_bear": None, "p_bear_prev": None,
+                       "p_bear_forecast": None, "p_bear_gbt": None,
                        "forecast_source": None}
-                if cjm_path.exists() and asset["status"] != "retired":
-                    series = self._asset_series(sym)
-                    probs = AssetRegimeModel.load(cjm_path).regime_probabilities(
-                        series, online=True)
+                probs = self._asset_probs(sym) if asset["status"] != "retired" else None
+                if probs is not None and len(probs):
                     row["p_bear"] = round(float(probs["bear"].iloc[-1]), 4)
-                    gbt_path = MODELS_DIR / f"{sym}_gbt.joblib"
-                    if gbt_path.exists():
-                        row["p_bear_forecast"] = self._gbt_forecast(sym, series, probs)
+                    if len(probs) > 1:
+                        row["p_bear_prev"] = round(float(probs["bear"].iloc[-2]), 4)
+                    if (MODELS_DIR / f"{sym}_gbt.joblib").exists():
+                        row["p_bear_gbt"] = self._gbt_forecast(
+                            sym, self._asset_series(sym), probs)
+                    if self.cfg.forecast_source == "gbt" and row["p_bear_gbt"] is not None:
+                        row["p_bear_forecast"] = row["p_bear_gbt"]
                         row["forecast_source"] = "gbt"
                     else:
                         row["p_bear_forecast"] = row["p_bear"]
@@ -259,10 +310,13 @@ class Services:
             regime_vol_rows: dict[str, dict] = {"bull": {}, "bear": {}}
             for sym in symbols:
                 series = self._asset_series(sym)
-                model = AssetRegimeModel.load(MODELS_DIR / f"{sym}_cjm.joblib")
-                probs = model.regime_probabilities(series, online=False)
+                # online path, as in the backtest: a smoothed (hindsight) path
+                # puts every crash day in "bear" and overstates the bull/bear
+                # mean spread ~7x vs what the backtest validated
+                probs = self._asset_probs(sym)
                 cond = regime_conditional_moments(
-                    series, probs, self.cfg.ewma_halflife_days, self.cfg.mean_shrinkage)
+                    series, probs, self.cfg.ewma_halflife_days, self.cfg.mean_shrinkage,
+                    self.cfg.mean_halflife_days, self.cfg.regime_lag_days)
                 p_bear = forecasts[sym]["p_bear_forecast"]
                 if p_bear is None:
                     p_bear = float(probs["bear"].iloc[-1])
@@ -279,7 +333,8 @@ class Services:
 
             regime_corrs, regime_cov = {}, {}
             for regime in ("bull", "bear"):
-                cond_probs = (mkt_probs[regime] if mkt_probs is not None
+                cond_probs = (mkt_probs[regime].shift(self.cfg.regime_lag_days)
+                              if mkt_probs is not None
                               else pd.Series(1.0, index=rets.index))
                 regime_corrs[regime] = regime_corr_matrix(
                     rets, cond_probs, self.cfg.ewma_halflife_days, self.cfg.corr_shrinkage)
@@ -330,10 +385,12 @@ class Services:
     def latest_prices(self) -> pd.Series:
         return self.close_prices().ffill().iloc[-1]
 
-    def current_weights(self, cash: float = 0.0) -> tuple[pd.Series, float]:
+    def current_weights(self, cash: float | None = None) -> tuple[pd.Series, float]:
+        cash = self.cash() if cash is None else cash
         return market_value_weights(self.ledger.positions(), self.latest_prices(), cash)
 
-    def portfolio_summary(self, cash: float = 0.0) -> dict:
+    def portfolio_summary(self, cash: float | None = None) -> dict:
+        cash = self.cash() if cash is None else cash
         positions = self.ledger.positions()
         prices = self.latest_prices()
         holdings = []
@@ -384,7 +441,8 @@ class Services:
 
     # ------------------------------------------------------------------- risk
 
-    def risk(self, cash: float = 0.0) -> dict | None:
+    def risk(self, cash: float | None = None) -> dict | None:
+        cash = self.cash() if cash is None else cash
         est = self.estimates()
         if est is None:
             return None
@@ -425,7 +483,15 @@ class Services:
 
     # -------------------------------------------------------------- execution
 
-    def suggestions(self, cash: float = 0.0) -> dict:
+    def suggestions(self, cash: float | None = None) -> dict:
+        """Trades that move the strategy sleeve to target, under the configured
+        trade rule — the same whether-to-trade logic the backtest replays.
+
+        The strategy sleeve = cash + holdings in the model universe. Holdings
+        outside it (no fitted model) are reported as ``unmanaged`` and never
+        traded or used to fund buys.
+        """
+        cash = self.cash() if cash is None else cash
         opt = self.optimal()
         est = self.estimates()
         as_of = str(pd.Timestamp.today().date())
@@ -434,48 +500,71 @@ class Services:
         result = {
             "pdt": {"used": status.used, "budget": status.budget,
                     "remaining": status.remaining, "expirations": status.expirations},
+            "trade_rule": self.cfg.trade_rule,
+            "action": "hold",
             "trades": [],
+            "unmanaged": [],
+            "capital": 0.0,
+            "cash": cash,
         }
         if opt is None or est is None:
             return result
-        try:
-            current, _ = self.current_weights(cash)
-        except ValueError:
-            current = pd.Series(dtype=float)
+
         prices = self.latest_prices()
-        total = float((self.ledger.positions().set_index("symbol")["quantity"]
-                       * prices).sum() or 0.0) + cash
-        if total <= 0:
+        qty = self.ledger.positions().set_index("symbol")["quantity"]
+        values = qty * prices.reindex(qty.index)
+        managed = set(est["mu"].index)
+        for sym, value in values.items():
+            if sym not in managed:
+                result["unmanaged"].append({
+                    "symbol": sym, "quantity": float(qty[sym]),
+                    "value": None if pd.isna(value) else round(float(value), 2)})
+        sleeve = values[values.index.isin(managed)].dropna()
+        capital = float(sleeve.sum()) + cash
+        result["capital"] = round(capital, 2)
+        if capital <= 0:
             return result
 
+        current = (sleeve / capital).rename("weight")
+        target = pd.Series(opt["weights"])
         decision = smart_trade_decision(
-            current, pd.Series(opt["weights"]), est["mu"],
-            self.cfg.assumed_cost_bps, self.cfg.forecast_horizon_days)
+            current, target, est["mu"], self.cfg.assumed_cost_bps,
+            self.cfg.forecast_horizon_days)
+        smart = "smart" in self.cfg.trade_rule
         result["smart_rule"] = {
-            "enabled": "smart" in self.cfg.trade_rule,
+            "enabled": smart,
             "verdict": "rebalance" if decision["trade"] else "hold",
             "expected_gain_bps": round(decision["expected_gain"] * 1e4, 1),
             "cost_bps": round(decision["cost"] * 1e4, 1),
             "net_benefit_bps": round(decision["net_benefit"] * 1e4, 1),
             "horizon_days": decision["horizon_days"],
         }
-        trades = suggest_trades(
-            current, pd.Series(opt["weights"]), total, est["mu"], est["sigma"],
-            self.rf_daily(), self.cfg.no_trade_band)
+        band = self.cfg.no_trade_band if "band" in self.cfg.trade_rule else 0.0
+        trades = suggest_trades(current, target, capital, est["mu"], est["sigma"],
+                                self.rf_daily(), band)
+        trades = trades[trades["dollars"].abs() >= self.cfg.min_trade_dollars]
+        rebalance = (decision["trade"] if smart else True) and not trades.empty
+        result["action"] = "rebalance" if rebalance else "hold"
+
+        # sells first: on a cash account the proceeds fund the buys
+        trades = trades.assign(_sell=trades["side"] == "sell").sort_values(
+            ["_sell", "priority"], ascending=[False, False])
         for sym, row in trades.iterrows():
-            qty = abs(row["dollars"]) / prices.get(sym, float("nan"))
+            qty_trade = abs(row["dollars"]) / prices.get(sym, float("nan"))
             check = ({"allowed": True, "is_day_trade": False, "reason": ""}
                      if row["side"] == "buy"
-                     else check_sell(self.ledger, sym, qty, as_of,
+                     else check_sell(self.ledger, sym, qty_trade, as_of,
                                      self.cfg.pdt_day_trade_budget,
                                      self.cfg.pdt_window_business_days))
             result["trades"].append({
                 "symbol": sym, "side": row["side"],
                 "dollars": round(float(row["dollars"]), 2),
-                "quantity": round(float(qty), 6),
+                "quantity": round(float(qty_trade), 6),
+                "price": round(float(prices.get(sym, float("nan"))), 4),
                 "current_weight": round(float(row["current_weight"]), 4),
                 "target_weight": round(float(row["target_weight"]), 4),
                 "marginal_sharpe": round(float(row["marginal_sharpe"]), 4),
+                "actionable": rebalance,
                 "pdt": check,
             })
         return result

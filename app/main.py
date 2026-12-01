@@ -1,7 +1,12 @@
-"""FastAPI backend. Run: uvicorn app.main:app --reload
+"""FastAPI backend + the built dashboard, in one process.
 
-The daily/weekly jobs run by default; set PFM_SCHEDULER=0 to disable them
-(e.g. dev servers that shouldn't surprise-fit or hit Yahoo).
+Run: ``pfm serve`` (or ``uvicorn app.main:app``) and open http://localhost:8000.
+When ``frontend/dist`` exists (``pfm build``) the React app is served from
+the same origin, so no separate ``npm run dev`` is needed; the Vite dev server
+still works for frontend development (it proxies /api here).
+
+The daily/weekly jobs and email alerts run by default; set PFM_SCHEDULER=0 to
+disable them (e.g. dev servers that shouldn't surprise-fit or hit Yahoo).
 """
 
 from __future__ import annotations
@@ -10,20 +15,26 @@ import io
 import os
 import threading
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app import notify
+from app.jobs import alert_prefs, catch_up, make_scheduler, run_daily, run_weekly_refit
+from app.services import Services
+from app.state import load_state
 from core import __version__
-from core.config import MODELS_DIR
+from core.config import MODELS_DIR, PROJECT_ROOT
 from core.data import fetch_history
+from core.portfolio import robinhood
 from core.regimes import AssetRegimeModel
 
-from app.jobs import make_scheduler
-from app.services import Services
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -39,17 +50,19 @@ services = Services()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app_: FastAPI):
     scheduler = None
+    app_.state.scheduler = None
     if os.environ.get("PFM_SCHEDULER", "1") != "0":
         scheduler = make_scheduler(services)
         scheduler.start()
-        # The scheduler only fires while the app is running; a missed daily run
-        # (4:35pm ET) is never replayed. Pull fresh data on startup when the
-        # cache is behind, in the background so a slow Yahoo call can't block
-        # readiness. Same PFM_SCHEDULER gate: dev servers shouldn't hit Yahoo.
-        threading.Thread(target=services.refresh_if_stale,
-                         name="startup-refresh", daemon=True).start()
+        app_.state.scheduler = scheduler
+        # Cron fires are never replayed after the app was closed or the Mac
+        # slept, so catch up at startup: refresh + alert for any completed
+        # session not yet processed. Background thread so a slow Yahoo call
+        # can't block readiness. Same PFM_SCHEDULER gate.
+        threading.Thread(target=catch_up, args=(services,),
+                         name="startup-catch-up", daemon=True).start()
     yield
     if scheduler:
         scheduler.shutdown(wait=False)
@@ -63,6 +76,26 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# The service runs permanently in the background, reachable by any web page the
+# user visits. Refuse (a) foreign Host headers — DNS-rebinding pages reading
+# local data — and (b) state-changing requests from foreign origins (CSRF: a
+# page firing POST /api/jobs/daily or /api/holdings/sync). CLI/curl requests
+# carry no Origin and pass. PFM_ALLOWED_HOSTS widens (a) for LAN serving.
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"} | {
+    h.strip() for h in os.environ.get("PFM_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+
+@app.middleware("http")
+async def local_only(request, call_next):
+    host = urlsplit(f"//{request.headers.get('host', '')}").hostname
+    if host and host not in LOCAL_HOSTS:
+        return JSONResponse({"detail": f"host {host!r} not allowed"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).hostname not in LOCAL_HOSTS:
+            return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+    return await call_next(request)
 
 
 class TradeIn(BaseModel):
@@ -81,6 +114,32 @@ class AssetIn(BaseModel):
 
 class StatusIn(BaseModel):
     status: str = Field(pattern="^(active|provisional|retired|insufficient-history)$")
+
+
+class SettingsIn(BaseModel):
+    cash: float | None = Field(default=None, ge=0)
+    email_enabled: bool | None = None
+    email_checkin: bool | None = None
+    email_regime_changes: bool | None = None
+    auto_record_fills: bool | None = None
+
+
+class ExecutedTrade(BaseModel):
+    symbol: str
+    side: str = Field(pattern="^(buy|sell)$")
+    quantity: float = Field(gt=0)
+    price: float = Field(gt=0)
+
+
+class ExecutedIn(BaseModel):
+    trades: list[ExecutedTrade]
+    executed_at: str | None = None
+    adjust_cash: bool = True
+
+
+class SyncIn(BaseModel):
+    holdings: dict[str, float]          # complete brokerage snapshot: symbol -> shares
+    cash: float | None = Field(default=None, ge=0)
 
 
 @app.get("/api/health")
@@ -110,7 +169,7 @@ def refresh_prices():
 
 
 @app.get("/api/portfolio")
-def portfolio(cash: float = 0.0):
+def portfolio(cash: float | None = None):
     return services.portfolio_summary(cash)
 
 
@@ -128,6 +187,20 @@ def record_trade(trade: TradeIn):
 @app.post("/api/trades/import")
 async def import_trades(file: UploadFile):
     raw = await file.read()
+    if robinhood.looks_like_activity_csv(raw):
+        # Robinhood's activity export is the record for the dates it covers:
+        # app-recorded trades in that range (manual, suggested, auto, sync)
+        # are replaced, so overlapping re-imports never double count
+        try:
+            trades, summary = robinhood.parse_activity(raw)
+            if trades.empty:
+                raise ValueError("no Buy/Sell rows found in the file")
+            res = services.ledger.replace_trades(trades, summary["start"], summary["end"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        services.invalidate()
+        return {"format": "robinhood", "imported": res["added"], "replaced": res["replaced"],
+                **summary}
     try:
         frame = (pd.read_csv(io.BytesIO(raw)) if (file.filename or "").endswith(".csv")
                  else pd.read_excel(io.BytesIO(raw)))
@@ -154,7 +227,7 @@ def optimal():
 
 
 @app.get("/api/risk")
-def risk(cash: float = 0.0):
+def risk(cash: float | None = None):
     result = services.risk(cash)
     if result is None:
         raise HTTPException(409, "no fitted models — run the notebooks or weekly refit")
@@ -191,8 +264,136 @@ def download_covariance():
 
 
 @app.get("/api/suggestions")
-def suggestions(cash: float = 0.0):
+def suggestions(cash: float | None = None):
     return services.suggestions(cash)
+
+
+@app.post("/api/trades/executed")
+def record_executed(body: ExecutedIn):
+    """Record fills of suggested trades in one go (sells first so FIFO and the
+    open-position check see the right state) and move cash accordingly."""
+    when = body.executed_at or str(pd.Timestamp.now(tz="America/New_York").date())
+    ordered = sorted(body.trades, key=lambda t: t.side != "sell")
+    cash = services.cash()
+    ids = []
+    try:
+        for t in ordered:
+            ids.append(services.ledger.record_trade(
+                t.symbol, t.side, t.quantity, t.price, when, source="suggestion"))
+            cash += t.quantity * t.price * (1 if t.side == "sell" else -1)
+    except ValueError as exc:
+        raise HTTPException(422, f"recorded {len(ids)} of {len(ordered)}: {exc}") from exc
+    finally:
+        if body.adjust_cash and ids:
+            services.ledger.set_cash(max(cash, 0.0))
+        services.invalidate()
+    return {"recorded": len(ids), "cash": services.cash()}
+
+
+@app.post("/api/holdings/sync")
+def sync_holdings(body: SyncIn):
+    """Make the ledger match a brokerage snapshot (e.g. the Robinhood app):
+    records buy/sell adjustments at the latest close, then sets cash."""
+    today = str(pd.Timestamp.now(tz="America/New_York").date())
+    prices = services.latest_prices()
+    wanted = {s.upper() for s in body.holdings}
+    missing = sorted(s for s in wanted if pd.isna(prices.get(s)))
+    if missing:  # new symbols: pull their prices first
+        services.refresh_prices(extra=missing)
+        prices = services.latest_prices()
+    try:
+        made = services.ledger.sync_positions(
+            body.holdings, {k: float(v) for k, v in prices.dropna().items()}, today)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if body.cash is not None:
+        services.ledger.set_cash(body.cash)
+    services.invalidate()
+    return {"adjustments": made, "cash": services.cash()}
+
+
+# ------------------------------------------------------- settings & alerts
+
+
+def _settings() -> dict:
+    prefs = alert_prefs(services)
+    return {"cash": services.cash(), **prefs,
+            "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1"}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _settings()
+
+
+@app.put("/api/settings")
+def put_settings(body: SettingsIn):
+    if body.cash is not None:
+        services.ledger.set_cash(body.cash)
+    for key in ("email_enabled", "email_checkin", "email_regime_changes", "auto_record_fills"):
+        value = getattr(body, key)
+        if value is not None:
+            services.ledger.set_setting(key, "1" if value else "0")
+    services.invalidate()
+    return _settings()
+
+
+def _next_runs() -> dict:
+    scheduler = getattr(app.state, "scheduler", None)
+    if scheduler is None:
+        return {}
+    return {job.id: (job.next_run_time.isoformat(timespec="minutes")
+                     if job.next_run_time else None)
+            for job in scheduler.get_jobs()}
+
+
+@app.get("/api/alerts/status")
+def alerts_status():
+    state = load_state()
+    report = state.get("last_report") or {}
+    return {
+        "email": notify.config_summary(),
+        "prefs": alert_prefs(services),
+        "scheduler_running": getattr(app.state, "scheduler", None) is not None,
+        "next_runs": _next_runs(),
+        "last_processed_session": state.get("last_processed_session"),
+        "last_email": state.get("last_email"),
+        "pending_email": bool(state.get("pending_email")),
+        "last_error": state.get("last_error"),
+        "last_refit_at": state.get("last_refit_at"),
+        "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
+        "last_auto_record": state.get("last_auto_record"),
+        "last_report": {k: report.get(k) for k in
+                        ("session", "kind", "action", "market", "generated_at")}
+        if report else None,
+    }
+
+
+@app.post("/api/alerts/test")
+def alerts_test():
+    if not notify.configured():
+        raise HTTPException(409, "email alerts are not configured — run `pfm email setup`")
+    try:
+        notify.send_email("[PFM] Test alert",
+                          "Email alerts from your portfolio manager are working.")
+    except Exception as exc:
+        raise HTTPException(502, f"send failed: {exc}") from exc
+    return {"sent": True, **notify.config_summary()}
+
+
+@app.get("/api/signals/latest")
+def latest_signal():
+    return load_state().get("last_report")
+
+
+@app.post("/api/jobs/daily")
+def job_daily(force: bool = False, send: bool = True):
+    return run_daily(services, force=force, send=send)
+
+
+@app.post("/api/jobs/refit")
+def job_refit():
+    return run_weekly_refit(services, force=True)
 
 
 @app.get("/api/tactic")
@@ -234,7 +435,7 @@ def add_asset(asset: AssetIn):
     series = services._asset_series(sym)
     AssetRegimeModel(jump_penalty=services.cfg.jump_penalty,
                      halflives=services.cfg.feature_halflives) \
-        .fit(series).save(MODELS_DIR / f"{sym}_cjm.joblib")
+        .fit(series, services.cfg.train_start).save(MODELS_DIR / f"{sym}_cjm.joblib")
     warn = "under 10y of history — bear-regime estimates will be noisy" \
         if n_obs < 10 * 252 else None
     return {"symbol": sym, "status": "provisional", "observations": n_obs,
@@ -249,3 +450,16 @@ def set_status(symbol: str, body: StatusIn):
         raise HTTPException(409, str(exc)) from exc
     services.invalidate()
     return {"symbol": symbol.upper(), "status": body.status}
+
+
+# ---------------------------------------------------------------- frontend
+# Mounted last so every /api route above takes precedence.
+
+if FRONTEND_DIST.exists():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
+else:
+    @app.get("/", response_class=HTMLResponse)
+    def frontend_missing():
+        return ("<h3>Dashboard not built yet</h3><p>Run <code>pfm build</code> "
+                "(needs Node.js), then reload. The API is up: "
+                "<a href='/docs'>/docs</a>.</p>")
