@@ -8,6 +8,7 @@
     pfm refit              refit the jump models now
     pfm email setup|test   configure / verify email alerts
     pfm service install|uninstall|status|restart|logs   macOS login service (launchd)
+    pfm app install|uninstall   clickable ~/Applications/Portfolio Manager.app (macOS)
     pfm build              build the React dashboard (needs Node.js)
 
 ``pfm daily``/``refit`` delegate to the running service when there is one, so
@@ -345,6 +346,19 @@ def cmd_service(args) -> None:
               "login service is macOS-only; use `pfm serve`")
 
 
+def cmd_app(args) -> None:
+    from app import macapp
+
+    if platform.system() != "Darwin":
+        sys.exit("The clickable app is macOS-only; elsewhere bookmark " + URL)
+    if args.action == "uninstall":
+        print("Removed." if macapp.uninstall_app() else "Not installed.")
+        return
+    dest = macapp.install_app()
+    print(f"Created {dest} — open it from Spotlight or Launchpad, or drag it to the Dock. "
+          "It starts the app if needed and opens the dashboard.")
+
+
 def cmd_install(args) -> None:
     """One-time setup. Safe to rerun (e.g. after `git pull`)."""
     from app import notify
@@ -357,6 +371,9 @@ def cmd_install(args) -> None:
             email_setup()
     if platform.system() == "Darwin" and not args.no_service:
         service_install()
+        from app import macapp
+        dest = macapp.install_app()
+        print(f"App icon: {dest} — drag it to the Dock to open the dashboard in one click.")
         webbrowser.open(URL)
     else:
         print(f"Start the app with `pfm serve`, then open {URL}.")
@@ -397,6 +414,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("service", help="macOS login service (launchd)")
     p.add_argument("action", choices=["install", "uninstall", "status", "restart", "logs"])
     p.set_defaults(func=cmd_service)
+
+    p = sub.add_parser("app", help="clickable macOS app in ~/Applications")
+    p.add_argument("action", choices=["install", "uninstall"])
+    p.set_defaults(func=cmd_app)
 
     sub.add_parser("build", help="build the React dashboard").set_defaults(func=cmd_build)
 

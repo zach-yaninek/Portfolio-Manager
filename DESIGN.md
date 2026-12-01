@@ -603,7 +603,16 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
 - **Login service.** `pfm service install` writes a LaunchAgent
   (`~/Library/LaunchAgents/com.portfolio-manager.server.plist`): starts at login,
   restarts on crash. `scripts/install.sh` → `pfm install` does venv, deps, model
-  bootstrap, dashboard build, email setup and service install in one step.
+  bootstrap, dashboard build, email setup, service install and the app below in
+  one step.
+- **Clickable app.** `pfm app install` generates `~/Applications/Portfolio
+  Manager.app` (`app/macapp.py`): its launcher checks `/api/health`, kickstarts the
+  login service — or starts `pfm serve` detached if the service isn't installed —
+  waits for health, then opens the dashboard (an alert if it can't). The bundle is
+  generated rather than committed because it bakes in this checkout's absolute
+  paths. Icon: `app/assets/icon.svg`, rendered at 16–1024 px and packed into
+  `AppIcon.icns` by `build_icns` (PNG entries); the dashboard ships the same icon as
+  favicon, apple-touch-icon and web-app manifest, so Safari's *Add to Dock* matches.
 - **Completed sessions only.** `Services.close_prices()` cuts the panel at the
   latest *completed* NYSE session (`core/calendar.py`: holidays incl. Good Friday and
   observance rules, 16:35 ET cutoff). Yahoo's intraday partial bar never reaches the

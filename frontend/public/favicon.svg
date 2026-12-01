@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2a2f"/>
+      <stop offset="1" stop-color="#111113"/>
+    </linearGradient>
+    <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#00C805" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#00C805" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <!-- macOS Big Sur+ grid: 824x824 body centred on a 1024 canvas -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="185.5" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="2"/>
+  <path d="M212 640 L330 548 L440 596 L530 704 L622 560 L712 470 L812 318 L812 800 L212 800 Z" fill="url(#area)"/>
+  <polyline points="212,640 330,548 440,596" fill="none" stroke="#00C805" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="440,596 530,704 622,560" fill="none" stroke="#FF5000" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="622,560 712,470 812,318" fill="none" stroke="#00C805" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="812" cy="318" r="64" fill="#00C805" fill-opacity="0.22"/>
+  <circle cx="812" cy="318" r="38" fill="#00C805"/>
+</svg>

@@ -24,13 +24,16 @@ One-time setup on your Mac (from the repo root):
 It creates the Python environment, fits models if none exist, builds the dashboard,
 asks for your email settings (Gmail + an [App Password](https://myaccount.google.com/apppasswords)
 works best; the password goes into the macOS Keychain), installs a **login service**,
-and opens **http://localhost:8000**. Safe to rerun after `git pull`.
+creates a **Portfolio Manager app** in `~/Applications`, and opens
+**http://localhost:8000**. Safe to rerun after `git pull`.
 
 After that:
 
 - The app runs in the background whenever you're logged in and restarts itself if it
-  crashes. Bookmark http://localhost:8000 (Safari: *File → Add to Dock* gives it an
-  app icon).
+  crashes. To open the dashboard, click **Portfolio Manager** — drag it from
+  `~/Applications` to your Dock, or find it with Spotlight/Launchpad. It starts the
+  app if it isn't running, then opens http://localhost:8000. (Moved the repo? Rerun
+  `pfm app install`.)
 - After each close (4:35 pm ET) it refreshes prices and runs the strategy. When the
   strategy says to trade — on its decision day or a market-regime trigger, filtered by
   the smart trading rule — you get an **email with the exact orders** (sells first,
@@ -54,7 +57,8 @@ After that:
   while the app keeps retrying.
 
 Handy commands (all optional): `pfm status` · `pfm email test` · `pfm daily --show`
-(recompute and print the latest signal) · `pfm service logs` · `pfm service uninstall`.
+(recompute and print the latest signal) · `pfm service logs` · `pfm app install` ·
+`pfm service uninstall`.
 
 ## Status
 
