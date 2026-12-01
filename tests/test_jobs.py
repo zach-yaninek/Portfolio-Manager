@@ -129,18 +129,28 @@ def test_weekly_refit_due_logic(outbox, monkeypatch):
     calls = []
     monkeypatch.setattr(jobs, "weekly_refit", lambda services: calls.append(1))
     svc = FakeServices(regime_path(["bull"] * 10))
+    key = jobs.model_settings_key(svc.cfg)
     sat = et("2026-11-14 08:00")
-    state_mod.save_state({"last_refit_at": (sat - timedelta(days=3)).isoformat()})
+    state_mod.save_state({"last_refit_at": (sat - timedelta(days=3)).isoformat(),
+                          "model_settings": key})
     assert jobs.run_weekly_refit(svc, now=sat)["status"] == "up_to_date"
-    state_mod.save_state({"last_refit_at": (sat - timedelta(days=7)).isoformat()})
+    state_mod.save_state({"last_refit_at": (sat - timedelta(days=7)).isoformat(),
+                          "model_settings": key})
     assert jobs.run_weekly_refit(svc, now=sat)["status"] == "refit"
     # weekday: wait for the weekend unless overdue
     tue = et("2026-11-17 12:00")
-    state_mod.save_state({"last_refit_at": (tue - timedelta(days=7)).isoformat()})
+    state_mod.save_state({"last_refit_at": (tue - timedelta(days=7)).isoformat(),
+                          "model_settings": key})
     assert jobs.run_weekly_refit(svc, now=tue)["status"] == "waiting_for_weekend"
-    state_mod.save_state({"last_refit_at": (tue - timedelta(days=9)).isoformat()})
+    state_mod.save_state({"last_refit_at": (tue - timedelta(days=9)).isoformat(),
+                          "model_settings": key})
     assert jobs.run_weekly_refit(svc, now=tue)["status"] == "refit"
-    assert len(calls) == 2
+    # changed model settings (e.g. a new train_start) -> refit right away, any day
+    state_mod.save_state({"last_refit_at": (tue - timedelta(days=1)).isoformat(),
+                          "model_settings": "lambda=50.0|old"})
+    assert jobs.run_weekly_refit(svc, now=tue)["status"] == "refit"
+    assert load_state()["model_settings"] == key
+    assert len(calls) == 3
 
 
 def test_forced_recompute_keeps_the_sessions_decision_context(outbox):

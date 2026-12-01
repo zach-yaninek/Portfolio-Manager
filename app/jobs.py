@@ -27,7 +27,6 @@ import logging
 from datetime import date, datetime, timedelta
 
 import pandas as pd
-
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -279,14 +278,22 @@ def _last_refit(state: dict) -> datetime | None:
     return None
 
 
+def model_settings_key(cfg) -> str:
+    """Settings baked into fitted jump models; a change makes them stale."""
+    return f"lambda={cfg.jump_penalty}|halflives={list(cfg.feature_halflives)}|" \
+           f"train_start={cfg.train_start}"
+
+
 def run_weekly_refit(services: Services, *, force: bool = False,
                      now: datetime | None = None, send: bool = True) -> dict:
-    """Refit when due: weekly, preferring weekends; overdue after 8 days."""
+    """Refit when due: weekly, preferring weekends; overdue after 8 days; and
+    immediately when the model settings in config changed since the last fit."""
     now = _now(now)
     with job_lock():
         state = load_state()
         last = _last_refit(state)
-        if not force and last is not None:
+        stale_settings = state.get("model_settings") != model_settings_key(services.cfg)
+        if not force and last is not None and not stale_settings:
             age = now - last
             if age < timedelta(days=6, hours=12):
                 return {"status": "up_to_date", "last_refit_at": _iso(last)}
@@ -300,6 +307,7 @@ def run_weekly_refit(services: Services, *, force: bool = False,
             save_state(state)
             return {"status": "error", "error": str(exc)}
         state["last_refit_at"] = _iso(now)
+        state["model_settings"] = model_settings_key(services.cfg)
         save_state(state)
         return {"status": "refit", "at": state["last_refit_at"]}
 

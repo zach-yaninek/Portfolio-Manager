@@ -211,7 +211,7 @@ Separate **inference** (cheap, daily) from **refitting** (weekly) from **re-tuni
 | Task | Cadence | Where |
 |---|---|---|
 | Update regime probabilities & forecasts with latest prices | Daily, after close | App scheduled job |
-| Reoptimize weights | **Weekly (weekend run → live Monday)** | App scheduled job |
+| Reoptimize weights | **Weekly (weekend run → live Monday)** — monthly since 2026-12 (`rebalance_frequency`, section 12.7) | App scheduled job |
 | Event-driven reoptimization | When the market or a held asset's forecast regime flips with smoothed probability > 0.7 for 2 consecutive closes | App scheduled job |
 
 The trigger's threshold (0.7) and smoothing window (2 closes) are config parameters
@@ -404,3 +404,245 @@ subtle full-width banner tint rather than alarm-red UI.
 | Backtest-validated params | cap 0.30 (sweep peaked at 0.50; held back for single-name estimation risk), band 0.02, trigger 0.7 with n=1 (n=2 smoothing tested worse; trigger ≈ no-trigger in-sample, kept as tail insurance). ETF-universe sweep 2014–2026, persistence forecasts, 5 bps: Sharpe 0.76 / maxDD −9.4% vs SPY 0.82 / −33.7%, 60/40 0.90 / −21%. Turnover ~16×/yr → costs load-bearing (10 bps → Sharpe 0.51) | 2026-06-12 |
 | Operating point | **25% SPY core + 75% tangency satellite** (`market_blend: 0.25`), chosen over pure target-vol frontier points (which it dominated: target-vol ≥9% bought estimation error, not return) and over 50/50 (Zach preferred moderate drawdown). Pipeline-validated: 6.9% ret / 7.1% vol / Sharpe 0.97 / −14.1% maxDD / turnover 12.2×yr | 2026-06-12 |
 | Trade rule | **Smart trading rule** (Li–Mulvey–Fabozzi 2026) as default execution decision layer (`trade_rule: smart`, τ=5 bps, horizon 5d): 8.6% ret / Sharpe 1.00 / turnover 4.8×/yr vs band's 6.9% / 0.97 / 12.2×; survives 10 bps realized costs (8.3% / 0.97). Static band kept available; horizon-1 literal rule and τ=10 assumption both tested worse | 2026-06-12 |
+| Live/backtest parity | Live estimates on online (not smoothed) regime paths, persistence forecasts (GBT lost walk-forward: 0.71 vs 0.80), configured trade rule, completed sessions only, models fit from `train_start: 2008-01-01` like the backtests (section 12.1) | 2026-12-01 |
+| Universe | Single stocks excluded from optimization (`exclude_categories: [stock]`): 2013's top-15 added no edge ex-ante (0.80 → 0.80); the hindsight list's 1.00 was selection bias. ETF additions tested worse (section 12.2) | 2026-12-01 |
+| Operating point v2 | **Monthly decisions, smart-rule horizon 21d, smart_band 1%, cap 0.40** — beats the 2026-06 configuration in all four training windows (excess Sharpe 0.56→0.74, 0.60→0.69, 0.76→0.81, 0.58→0.65) and over 2007–2026 (0.50→0.62, maxDD −23%→−20% vs 60/40 0.62 / −31%); ~6 trade days/yr (section 12.7) | 2026-12-01 |
+| Expectations | Value = drawdown control, not beating 60/40 on return; single-backtest Sharpe gaps <0.1 are noise (section 12.6) | 2026-12-01 |
+| Operations | Unattended: login service, after-close email alerts, sleep catch-up, Robinhood CSV import / auto-record for the ledger (section 13) | 2026-12-01 |
+
+## 12. Strategy review (2026-12-01)
+
+Walk-forward backtests through the production pipeline, reproducible with
+`python scripts/strategy_review.py` (to within ~0.02 Sharpe: the script aligns
+every series to the exchange calendar, the exploratory runs used each panel's own
+dates). Two conventions changed from section 11 and
+apply to every number here: **fills land one session after the signal close**
+(what an after-close email acted on the next day achieves — lag 0 was an
+idealization), and **Sharpe is in excess of T-bills** (section 11's "Sharpe" was
+return ÷ vol). 12.2–12.5 deduct BIL's realized return; 12.6 deducts the 13-week
+T-bill yield (^IRX), which runs a little higher — the same 2014–2026 run reads 0.80
+against BIL and 0.76 against ^IRX, so compare within a table, not across. On those
+terms the 2026-06 operating point reads 8.4% / Sharpe 0.80 / maxDD −16.3% over
+2014–2026 (SPY 0.72, 60/40 0.73).
+
+### 12.1 The live app was not running the strategy that was backtested — fixed
+
+| | Backtest (validated) | Live app before | Now |
+|---|---|---|---|
+| Regime path for μ/σ estimation | online (causal) | **smoothed** (hindsight): bull−bear mean spread +48%/yr vs +6%/yr | online |
+| Regime forecast | persistence | GBT, never walk-forward validated | persistence (GBT shown, not traded — 12.4) |
+| Universe | 21 ETFs | 35 incl. 14 single stocks | stocks excluded (12.2) |
+| Whether to trade | trade rule; smart = all deltas | smart verdict advisory, 2% band always | trade rule as configured |
+| Model fitting window | from 2008 | each series' full history (S&P from 1927) | `train_start` shared (12.6) |
+| Bars | daily closes | intraday partial bar during market hours | completed sessions only |
+
+Also fixed: with a weekend-trading symbol cached (BTC-USD, the documented IBIT
+proxy) every Monday return was NaN under pandas 3 (`daily_returns` now works per
+series); yfinance's threaded downloader silently dropped symbols on transient
+errors (now retried); holdings outside the model universe inflated trade sizing
+(now an explicit "outside the strategy" sleeve).
+
+### 12.2 Asset universe — keep the 21 ETFs, stop optimizing single stocks
+
+2014–2026, next-day fills:
+
+| Universe | CAGR | Sharpe | maxDD |
+|---|---|---|---|
+| **21 ETFs (current)** | 8.4% | **0.80** | −16.3% |
+| − inverse (SH, PSQ) | 8.7% | 0.77 | −17.8% |
+| + 6 sector ETFs | 8.0% | 0.73 | −16.0% |
+| − inverse + sectors + factor ETFs | 9.5% | 0.80 | −18.2% |
+| − inverse + sectors + bond ETFs | 8.3% | 0.73 | −16.5% |
+| + 2013's 15 largest US stocks (ex-ante) | 8.6% | 0.80 | −15.5% |
+| + today's 14 holdings/watchlist (hindsight) | 11.4% | 1.00 | −18.5% |
+
+More ETFs only add estimation noise. Single stocks picked *without* hindsight
+add nothing (0.80 → 0.80 at a 25% average stock weight); the hindsight list's
+1.00 is selection bias — equal-weighting today's 14 names returned 23.2%/yr over
+2014–2026 vs 14.5% for 2013's actual top 15. Decision: `exclude_categories:
+[stock]`; held stock positions stay as an outside sleeve that is never auto-sold
+(tax lots are yours to time).
+
+### 12.3 Estimation & mid/long-term allocation
+
+The regime-conditional mean depends heavily on how a day's return is credited:
+
+| Conditioning | Used by | Bull − bear spread (avg ETF) |
+|---|---|---|
+| same-day online probability | backtest | +6.4%/yr |
+| previous-day probability (predictive) | — | −22.4%/yr |
+| smoothed (hindsight) probability | old live app | +48.0%/yr |
+
+Predictively, bear labels are followed by *rebounds* — regimes carry their
+information mostly through risk (vol, correlation) and the crash-day crediting of
+the same-day estimator, which acts as causal de-risking. Every robustification
+tested worse in-sample (2014–2026): shrinkage 0.5/0.75/1.0 → 0.72/0.58/0.64,
+lagged conditioning → 0.74, mean halflife 3–10y → 0.67–0.68. Kept as is.
+
+The SPY blend is a risk dial, not an edge (Sharpe 0.80–0.81 for blends of
+25–50%); kept at 25%. The per-asset cap is the one allocation parameter that
+improved everywhere it was tested — see 12.7.
+
+### 12.4 Regime modeling
+
+- **GBT forecasts lose to persistence, walk-forward.** Retrained each year on data
+  available at the time with the `forecasters.ipynb` recipe (online labels at t+5,
+  market covariates), they score 7.7% / Sharpe 0.71 / −17.6% vs persistence's
+  8.4% / 0.80 / −16.3% (2014–2026). They differ from persistence by >0.25 in P(bear)
+  on 15% of days, and the disagreement costs. Their 0.93–0.99 holdout AUCs mostly
+  measure regime *persistence* (feature importance is dominated by today's bull/bear
+  probability). Decision: `forecast_source: persistence`; GBT stays visible in
+  Analytics. The paper-faithful upgrade — labels from in-sample (hindsight) jump-model
+  fits at t+1, so the classifier learns to anticipate switches the online filter
+  only confirms late — is the right next experiment, not the current recipe.
+- **Smoothing P(bear)** with an EWM (halflife 5) cut turnover 35% at equal Sharpe
+  (0.81), but halflife 10 fell to 0.68 — too parameter-sensitive to adopt.
+- **Jump penalty λ:** the notebook's 35 holds up in the full pipeline (2014–2026:
+  λ=20 → 0.76, **35 → 0.80**, 50 → 0.72, 75 → 0.76 — non-monotonic, i.e. noise
+  around a flat optimum); unchanged. Adding a 126-day feature halflife to
+  5/21/63 tested worse (0.67).
+- **Training window:** the largest sensitivity found — see 12.6.
+
+### 12.5 Execution
+
+- **Fill timing barely matters:** fill at the signal close 0.81 / next session 0.80 /
+  2 sessions late 0.80 / 3 late 0.76 (2014–2026). An after-close email is fine.
+- **Decision cadence:** monthly matches weekly on Sharpe (0.80 vs 0.80) with less
+  drawdown (−14.4% vs −16.3%) and less than half the trading days (4.7 vs 8.6/yr);
+  over 2007–2026 0.52 vs 0.50.
+- **Band:** with weekly decisions a 1% band was noise-level in 2014–2026 (0.83) but
+  worse over 2007–2026 (0.45 vs 0.50); with monthly decisions it is neutral (0.52 vs
+  0.52) and cuts orders per rebalance from 10.7 to 8.3.
+- **Regime trigger:** neutral on Sharpe in every test (no trigger 0.82 vs 0.80);
+  kept as tail insurance between monthly decisions.
+- **Costs:** robust — 10 bps realized 0.77, 20 bps 0.72.
+- Orders are listed sells-first with dollars and shares; dust below
+  `min_trade_dollars` is dropped.
+
+### 12.6 Robustness and honest expectations
+
+**Training window — the largest hidden degree of freedom.** Same strategy, same
+2014–2026 test; only the jump models' fitting start differs:
+
+| Models trained from | Current config | Final package (12.7) |
+|---|---|---|
+| 2003 | 0.56 (6.5% / −16.2%) | **0.74** (7.9% / −13.9%) |
+| 2005 | 0.60 (7.0% / −18.9%) | **0.69** (7.6% / −13.5%) |
+| 2008 | 0.76 (8.4% / −16.3%) | **0.81** (8.7% / −15.2%) |
+| 2010 | 0.58 (6.8% / −16.8%) | **0.65** (7.2% / −14.2%) |
+
+(Sharpe in excess of T-bills; CAGR / maxDD.) All earlier research trained from
+2008 — the best of these windows — while the live refit used full history, closest
+to the weaker early starts. `train_start: 2008-01-01` now pins live to the validated
+window (principled reason: the first year nearly every universe ETF exists, with a
+full bear market inside), but the spread is a warning: about 0.2 of the 2014–2026
+Sharpe is a property of that choice. The final package improves on the current
+configuration in **every** window, which is what makes it worth adopting.
+
+**2007–2026, including the GFC** (models trained from 2003; SHY as cash before
+BIL existed):
+
+| | 2007–2013 | 2014–2026 | 2007–2026 |
+|---|---|---|---|
+| Current config | 4.3% / 0.44 / −23% | 6.3% / 0.54 / −15% | 5.5% / 0.50 / −23% |
+| Final package | 5.3% / 0.54 / −20% | 7.5% / 0.66 / −20% | **6.7% / 0.62 / −20%** |
+| 60/40 SPY/IEF | 7.0% / 0.52 / −31% | 8.9% / 0.70 / −21% | 8.2% / 0.62 / −31% |
+| SPY | 6.1% / 0.33 / −55% | 13.2% / 0.70 / −34% | 10.6% / 0.53 / −55% |
+
+**What to expect.** The robust value of this strategy is **drawdown control**: about
+a third less than 60/40 and well under half of SPY's, at a risk-adjusted return
+roughly level with 60/40 over the long window — not a higher raw return. Path
+dependence is large: the same strategy filled one day earlier or later moved
+2007–2013 CAGR by ±1%/yr ("rebalance timing luck"), so Sharpe differences under
+~0.1 in any single backtest are noise; only changes that win across windows (as in
+12.7) deserve adoption.
+
+### 12.7 Decisions
+
+Adopted in `config/strategy.yaml` (tested as a package across all four training
+windows and 2007–2026):
+
+| Setting | Before | Now | Why |
+|---|---|---|---|
+| `exclude_categories` | — (35 incl. stocks) | `[stock]` | no ex-ante edge; selection bias (12.2) |
+| `rebalance_frequency` | weekly | **monthly** | equal/better Sharpe, smaller drawdowns, ~half the trade days (12.5) |
+| `forecast_horizon_days` | 5 | **21** | smart-rule horizon = holding period; best in every window |
+| `max_weight` | 0.30 | **0.40** | better in every window; single-name concern gone |
+| `trade_rule` / `no_trade_band` | smart / 0.02 | **smart_band / 0.01** | drops dust orders; neutral at monthly cadence |
+| `train_start` | live: full history | **2008-01-01** | live = validated window (12.6) |
+| `forecast_source` | GBT if artifacts exist | **persistence** | GBT lost walk-forward (12.4) |
+| `regime_trigger_enabled` | (always on) | on | Sharpe-neutral; insurance between monthly decisions |
+
+Unchanged on evidence: λ=35, feature halflives, estimation knobs (12.3), the 25%
+SPY blend (a risk dial; Zach's moderate-drawdown preference stands), τ=5 bps.
+
+Not pursued: more ETFs (12.2); probability smoothing (parameter-sensitive);
+intraday/pre-close alerts (next-session fills cost ~0.1%/yr, 12.5). Worth trying
+next: paper-faithful GBT labels (12.4); a rolling rather than anchored training
+window, to see whether the 2008 advantage is about *recency* rather than luck.
+
+## 13. Unattended operation & email alerts
+
+*Added 2026-12-01.* The app was only useful while someone remembered to start two
+processes (uvicorn + Vite) and opened a browser. It now runs itself:
+
+```
+ login ──► launchd LaunchAgent (KeepAlive) ──► pfm serve ── one process, port 8000
+                                                 │  FastAPI API + built React app
+                                                 │  APScheduler (America/New_York)
+                                                 │    16:35 Mon–Fri  daily job
+                                                 │    Sat 08:00      weekly refit
+                                                 │    every 20 min   catch-up (+ once at startup)
+                                                 ▼
+          run_daily: refresh ─► SignalReport ─► email (SMTP) ─► data/state.json
+```
+
+- **One process, one URL.** The backend serves `frontend/dist` (built by
+  `pfm build`), so the dashboard is http://localhost:8000 whenever the Mac is on.
+  Vite stays for frontend development only.
+- **Login service.** `pfm service install` writes a LaunchAgent
+  (`~/Library/LaunchAgents/com.portfolio-manager.server.plist`): starts at login,
+  restarts on crash. `scripts/install.sh` → `pfm install` does venv, deps, model
+  bootstrap, dashboard build, email setup and service install in one step.
+- **Completed sessions only.** `Services.close_prices()` cuts the panel at the
+  latest *completed* NYSE session (`core/calendar.py`: holidays incl. Good Friday and
+  observance rules, 16:35 ET cutoff). Yahoo's intraday partial bar never reaches the
+  models, so regimes/targets can't flicker during market hours.
+- **Decision schedule = backtest schedule.** A report is a *decision* the first time
+  a session in a new period (`rebalance_frequency`: ISO week or month) is
+  processed — the live twin of `rebalance_dates()`. Missed sessions (Mac asleep)
+  don't skip a decision; the next processed session makes it. The market-regime
+  trigger is checked over every session since the last processed one, so a flip on
+  a day the Mac slept through is still caught. Whether to trade is the configured
+  trade rule (smart rule ± band), exactly as `run_backtest` applies it.
+- **Idempotent, sleep-proof jobs.** `run_daily` processes each session at most once
+  (state file + inter-process `flock`), so the cron fire, the catch-up timer, app
+  startup and a manual `pfm daily` can't double-alert. A laptop asleep at 16:35 gets
+  the alert within 20 minutes of waking — typically before the next open.
+- **Alert policy.** Email when trades are due (decision day or regime trigger, and the
+  trade rule says the gain beats the cost) with the exact orders (sells first, dollars
+  and shares, PDT notes, execution timing); one check-in per period when nothing is
+  due (toggle); a note on market regime changes (toggle). Failures (Yahoo, refit)
+  email at most once a day while retrying; an email that fails to send is retried
+  for two days.
+- **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
+  the password goes to the macOS Keychain (`pfm-smtp`) when available. Nothing
+  personal is in the repo — it's public.
+- **Closing the loop.** Trade sizes come from the ledger, so keeping it right must
+  be cheap. Four paths, from zero effort to exact:
+  *auto-record* (opt-in; `auto_record_fills`) books each alert's trades at the next
+  session's close as source `auto`, standing down if anything was recorded after the
+  alert; *Record as executed* books the suggested fills (editable) and moves cash;
+  the **Robinhood account-activity CSV import** (`core/portfolio/robinhood.py`) books
+  real fills and is the record for its date range — `Ledger.replace_trades` deletes
+  every trade dated in the range (manual, suggested, auto, sync, earlier imports),
+  inserts the file's trades and rebuilds lots/realized P&L by FIFO replay, atomically
+  (a file that sells shares the earlier history lacks changes nothing) — so
+  provisional rows are superseded and overlapping re-imports never double count;
+  *Sync with brokerage* reconciles positions to typed-in share counts (adjustments
+  tagged `sync`). Cash moved server-side (`settings` table) so the background job
+  sizes trades with it.
+
+Not done, deliberately: a cloud runner (GitHub Actions) would also cover a Mac
+that's off for days, but this repo is public — Actions logs and any holdings
+needed to size trades would have to live outside it. Revisit with a private repo.

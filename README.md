@@ -13,6 +13,49 @@ long-only max-Sharpe optimization**, following:
 
 See [DESIGN.md](DESIGN.md) for the full architecture.
 
+## Daily use — no terminal required
+
+One-time setup on your Mac (from the repo root):
+
+```bash
+./scripts/install.sh
+```
+
+It creates the Python environment, fits models if none exist, builds the dashboard,
+asks for your email settings (Gmail + an [App Password](https://myaccount.google.com/apppasswords)
+works best; the password goes into the macOS Keychain), installs a **login service**,
+and opens **http://localhost:8000**. Safe to rerun after `git pull`.
+
+After that:
+
+- The app runs in the background whenever you're logged in and restarts itself if it
+  crashes. Bookmark http://localhost:8000 (Safari: *File → Add to Dock* gives it an
+  app icon).
+- After each close (4:35 pm ET) it refreshes prices and runs the strategy. When the
+  strategy says to trade — on its decision day or a market-regime trigger, filtered by
+  the smart trading rule — you get an **email with the exact orders** (sells first,
+  dollar amounts and share counts). Quiet periods send one short check-in per decision
+  period (toggle in the dashboard). If the Mac was asleep at the close, the alert
+  arrives within ~20 minutes of waking.
+- Trade the next session. Trade sizes in alerts come from the holdings the app has on
+  record, so keep them current — pick whichever is least effort:
+  - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The
+    app books each alert's trades at the next session's close, and stands down
+    automatically if you recorded fills yourself.
+  - **One click:** Execution → adjust to your actual fills → **Record as executed**
+    (cash updates automatically).
+  - **Exact, in bulk:** Robinhood → Account → Reports and statements → Reports →
+    *Account activity* CSV → import it on the Portfolio page. Real fill prices; it becomes
+    the record for its date range (replacing app-recorded or auto-booked trades there), so
+    re-importing overlapping ranges never double counts. Monthly is plenty.
+  - **Quick fix:** Portfolio → **Sync with brokerage…** → type the share counts and cash
+    your Robinhood app shows.
+- If something breaks (Yahoo down, a failed refit), you get one email a day about it
+  while the app keeps retrying.
+
+Handy commands (all optional): `pfm status` · `pfm email test` · `pfm daily --show`
+(recompute and print the latest signal) · `pfm service logs` · `pfm service uninstall`.
+
 ## Status
 
 - [x] `core/` library: data layer (yfinance → parquet), FIFO trade ledger with PDT
@@ -26,30 +69,36 @@ See [DESIGN.md](DESIGN.md) for the full architecture.
       trade suggestions with PDT guard, GUI-managed universe, Excel downloads,
       daily/weekly scheduled jobs)
 - [x] React frontend (`frontend/`: Portfolio, Analytics, Execution pages,
-      Robinhood-minimal aesthetic)
+      Robinhood-minimal aesthetic), served by the backend from the same port
+- [x] Unattended operation: email alerts on trade signals, NYSE-calendar-aware daily
+      job with sleep catch-up, `pfm` CLI, macOS login service (DESIGN.md section 13)
+- [x] Strategy review 2026-12 (DESIGN.md section 12): live/backtest parity fixes,
+      universe/cadence/cap changes, honest long-window results —
+      reproduce with `python scripts/strategy_review.py`
 
-## Setup
+## Development setup
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev,app]"
-pytest
+pytest -m "not slow"        # fast suite; plain `pytest` includes model-fitting tests
 
 # fit model artifacts (full CV workflow lives in notebooks/)
 python scripts/fit_models.py
 
 # walk-forward parameter sweeps (CLI twin of notebooks/backtest.ipynb)
 python scripts/backtest_sweeps.py
+python scripts/strategy_review.py      # the 2026-12 review's experiments (DESIGN.md 12)
 
 # one-time: register the venv as a Jupyter kernel for the notebooks
 pip install -e ".[notebooks]"
 python -m ipykernel install --user --name pfm --display-name "Python (portfolio-manager)"
 
-# backend
-uvicorn app.main:app --reload          # http://localhost:8000  (jobs on by default; PFM_SCHEDULER=0 disables)
+# app: API + built dashboard + scheduler on one port
+pfm build && pfm serve                  # http://localhost:8000  (--no-scheduler: no jobs/alerts)
 
-# frontend
+# frontend hot-reload while developing (proxies /api to :8000)
 cd frontend && npm install && npm run dev   # http://localhost:5173
 ```
 

@@ -54,8 +54,9 @@ def test_outputs_reflect_latest_bar_only_after_invalidation(monkeypatch, tmp_pat
     monkeypatch.setattr(svc, "MODELS_DIR", models)
     monkeypatch.setattr(svc, "PRICES_PATH", cache)
     monkeypatch.setattr(svc, "LEDGER_PATH", ":memory:")
+    # a category the optimizer trades (config excludes single stocks)
     monkeypatch.setattr(svc, "load_universe_seed",
-                        lambda: [{"symbol": s, "category": "stock"} for s in ASSETS])
+                        lambda: [{"symbol": s, "category": "broad_equity"} for s in ASSETS])
 
     _synthetic_panel().to_parquet(cache)
     s = Services()
