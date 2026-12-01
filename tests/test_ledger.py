@@ -108,3 +108,79 @@ def test_import_trades_orders_by_execution_time(ledger):
     ])
     assert ledger.import_trades(frame) == 2
     assert ledger.realized_pnl().iloc[0]["pnl"] == pytest.approx(10.0)
+
+
+def test_settings_and_cash(tmp_path):
+    led = Ledger(tmp_path / "nested" / "ledger.sqlite")   # parent dir created
+    assert led.cash == 0.0 and led.get_setting("x", "d") == "d"
+    led.set_cash(1500.25)
+    led.set_setting("email_enabled", "0")
+    led.close()
+    again = Ledger(tmp_path / "nested" / "ledger.sqlite")
+    assert again.cash == 1500.25 and again.get_setting("email_enabled") == "0"
+    with pytest.raises(ValueError):
+        again.set_cash(-1)
+    assert again.last_trade_date() is None
+    again.record_trade("SPY", "buy", 1, 700.0, "2026-11-30")
+    assert again.last_trade_date() == "2026-11-30"
+    again.close()
+
+
+def test_sync_positions_matches_brokerage_snapshot():
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 2, 600.0, "2026-01-02")
+    led.record_trade("TLT", "buy", 10, 90.0, "2026-01-02")
+    prices = {"SPY": 700.0, "TLT": 80.0, "GLD": 300.0}
+    made = led.sync_positions({"spy": 3.5, "GLD": 1}, prices, "2026-12-01")
+    # TLT omitted -> sold; sells booked first
+    assert [m["side"] for m in made][0] == "sell"
+    pos = led.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == {"SPY": 3.5, "GLD": 1.0}
+    assert set(led.realized_pnl()["symbol"]) == {"TLT"}
+    assert led.sync_positions({"SPY": 3.5, "GLD": 1}, prices, "2026-12-01") == []  # idempotent
+    with pytest.raises(ValueError, match="no price"):
+        led.sync_positions({"SPY": 3.5, "GLD": 1, "XYZ": 1}, prices, "2026-12-01")
+    led.close()
+
+
+def test_rejected_sell_leaves_no_orphan_row():
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 600.0, "2026-01-02")
+    with pytest.raises(ValueError, match="exceeds open position"):
+        led.record_trade("SPY", "sell", 5, 610.0, "2026-01-05")
+    led.set_cash(1.0)  # a later commit must not persist the rejected row
+    n = led._conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+    assert n == 1
+    led.close()
+
+
+def test_replace_trades_range_and_replay():
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 2, 500.0, "2026-01-02")             # before range: kept
+    led.record_trade("SPY", "buy", 1, 600.0, "2026-03-02", "suggestion")  # approximate fill
+    led.record_trade("TLT", "buy", 5, 90.0, "2026-03-03", "auto")
+    real = pd.DataFrame({
+        "symbol": ["SPY", "TLT", "SPY"], "side": ["buy", "buy", "sell"],
+        "quantity": [1.02, 5.0, 2.0], "price": [598.7, 89.9, 640.0],
+        "executed_at": ["2026-03-02", "2026-03-03", "2026-03-20"]})
+    res = led.replace_trades(real, "2026-03-01", "2026-03-31")
+    assert res == {"replaced": 2, "added": 3}
+    pos = led.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == pytest.approx({"SPY": 1.02, "TLT": 5.0})
+    realized = led.realized_pnl()
+    assert realized["pnl"].sum() == pytest.approx(2 * (640.0 - 500.0))  # FIFO: Jan lots
+    # re-importing the same file is a no-op on positions
+    led.replace_trades(real, "2026-03-01", "2026-03-31")
+    assert led.positions().set_index("symbol")["quantity"].to_dict() == pytest.approx(pos)
+    led.close()
+
+
+def test_replace_trades_is_atomic_when_history_is_short():
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 500.0, "2026-01-02")
+    bad = pd.DataFrame({"symbol": ["SPY"], "side": ["sell"], "quantity": [3.0],
+                        "price": [600.0], "executed_at": ["2026-03-02"]})
+    with pytest.raises(ValueError, match="exceeds open position"):
+        led.replace_trades(bad, "2026-03-01", "2026-03-31")
+    assert led.positions().set_index("symbol")["quantity"].to_dict() == {"SPY": 1.0}
+    led.close()

@@ -6,6 +6,8 @@ Tables (DESIGN.md section 7):
   realized  — closed lots with P&L and short/long-term tax tagging
   snapshots — daily portfolio value for the equity curve
   universe  — membership + status for the GUI-managed universe (section 3.1)
+  settings  — small key/value store (cash balance, alert preferences) so
+              unattended jobs see the same state as the browser
 
 Quantities are REAL throughout: Robinhood positions are fractional shares.
 """
@@ -69,6 +71,11 @@ CREATE TABLE IF NOT EXISTS universe (
     last_fit_at TEXT,
     notes TEXT
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -80,9 +87,13 @@ class DayTrade:
 
 class Ledger:
     def __init__(self, path: Path | str = ":memory:"):
+        if str(path) != ":memory:":
+            # fresh clones have no data/ yet (it's gitignored)
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False: FastAPI runs sync endpoints on a threadpool;
-        # sqlite serializes writes internally and our write volume is tiny
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        # sqlite serializes writes internally and our write volume is tiny.
+        # timeout: the background scheduler and a CLI run may write at once.
+        self._conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
@@ -105,32 +116,93 @@ class Ledger:
 
         Sells beyond the open position are rejected (no shorting in v1).
         """
-        symbol = symbol.upper()
-        if side == "sell":
-            open_qty = self.position_quantity(symbol)
-            if quantity > open_qty + _QTY_EPS:
-                raise ValueError(
-                    f"sell of {quantity} {symbol} exceeds open position of {open_qty}"
-                )
+        try:
+            trade_id = self._insert_trade(symbol, side, quantity, price, executed_at, source)
+        except Exception:
+            self._conn.rollback()  # drop the half-applied insert
+            raise
+        self._conn.commit()
+        return trade_id
 
+    def _insert_trade(self, symbol, side, quantity, price, executed_at, source) -> int:
+        """record_trade without the commit (lets callers batch atomically)."""
+        symbol = symbol.upper()
         cur = self._conn.execute(
             "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (symbol, side, quantity, price, executed_at, source),
         )
-        trade_id = cur.lastrowid
+        self._apply_fifo(cur.lastrowid, symbol, side, quantity, price, executed_at)
+        return cur.lastrowid
 
-        if side == "buy":
+    def _apply_fifo(self, trade_id, symbol, side, quantity, price, executed_at) -> None:
+        if side == "sell":
+            open_qty = self.position_quantity(symbol)
+            if quantity > open_qty + _QTY_EPS:
+                raise ValueError(
+                    f"sell of {quantity} {symbol} on {str(executed_at)[:10]} exceeds "
+                    f"open position of {open_qty}"
+                )
+            self._consume_lots_fifo(symbol, quantity, price, executed_at)
+        else:
             self._conn.execute(
                 "INSERT INTO lots (trade_id, symbol, quantity_open, quantity_remaining,"
                 " price, opened_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (trade_id, symbol, quantity, quantity, price, executed_at),
             )
-        else:
-            self._consume_lots_fifo(symbol, quantity, price, executed_at)
 
+    def replace_trades(self, frame: pd.DataFrame, start: str, end: str,
+                       source: str = "robinhood") -> dict:
+        """Make ``frame`` the record for trades dated ``start``..``end``.
+
+        Every ledger trade in that date range (whatever recorded it: manual
+        entry, Record-as-executed, auto-record, sync, an earlier import) is
+        replaced by the frame's rows, then lots and realized P&L are rebuilt
+        by replaying the whole history FIFO. Atomic: if the replay fails (the
+        file sells shares the earlier history doesn't have) nothing changes.
+        """
+        required = {"symbol", "side", "quantity", "price", "executed_at"}
+        missing = required - set(frame.columns)
+        if missing:
+            raise ValueError(f"missing columns: {sorted(missing)}")
+        try:
+            removed = self._conn.execute(
+                "DELETE FROM trades WHERE date(executed_at) BETWEEN date(?) AND date(?)",
+                (start, end)).rowcount
+            for row in frame.itertuples(index=False):
+                self._conn.execute(
+                    "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (str(row.symbol).upper(), row.side, float(row.quantity),
+                     float(row.price), str(row.executed_at), source))
+            self._replay()
+        except Exception:
+            self._conn.rollback()
+            raise
         self._conn.commit()
-        return trade_id
+        return {"replaced": removed, "added": len(frame)}
+
+    def rebuild(self) -> None:
+        """Recompute lots and realized P&L from the trades table."""
+        try:
+            self._replay()
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+
+    def _replay(self) -> None:
+        self._conn.execute("DELETE FROM lots")
+        self._conn.execute("DELETE FROM realized")
+        rows = self._conn.execute(
+            "SELECT id, symbol, side, quantity, price, executed_at FROM trades"
+            # within a day buys first: FIFO then can't go short, and a sell
+            # still consumes the oldest lots (same result as true intraday order)
+            " ORDER BY date(executed_at), CASE side WHEN 'buy' THEN 0 ELSE 1 END, id"
+        ).fetchall()
+        for r in rows:
+            self._apply_fifo(r["id"], r["symbol"], r["side"], r["quantity"], r["price"],
+                             r["executed_at"])
 
     def _consume_lots_fifo(
         self, symbol: str, quantity: float, price: float, closed_at: str
@@ -166,6 +238,41 @@ class Ledger:
                 (take, lot["id"]),
             )
             remaining -= take
+
+    def sync_positions(
+        self, targets: dict[str, float], prices: dict[str, float], executed_at: str
+    ) -> list[dict]:
+        """Record adjustment trades so positions match a brokerage snapshot.
+
+        targets: the complete set of positions (symbol -> shares); held symbols
+        missing from it are treated as 0 (sold). Adjustments are booked at
+        ``prices`` with source='sync' — fill prices of the unrecorded real
+        trades are unknown, so realized P&L on synced sells is approximate.
+        Sells are recorded before buys. Returns the adjustments made.
+        """
+        current = self.positions().set_index("symbol")["quantity"].to_dict()
+        wanted = {s.upper(): float(q) for s, q in targets.items()}
+        if any(q < 0 for q in wanted.values()):
+            raise ValueError("share counts cannot be negative")
+        deltas = {s: wanted.get(s, 0.0) - current.get(s, 0.0)
+                  for s in set(current) | set(wanted)}
+        deltas = {s: d for s, d in deltas.items() if abs(d) > 1e-6}
+        missing = [s for s in deltas if not prices.get(s) or prices[s] <= 0]
+        if missing:
+            raise ValueError(f"no price for {sorted(missing)}")
+        made = []
+        try:  # all adjustments or none
+            for sym, delta in sorted(deltas.items(), key=lambda kv: kv[1] > 0):
+                side = "buy" if delta > 0 else "sell"
+                qty = min(abs(delta), current.get(sym, 0.0)) if side == "sell" else delta
+                self._insert_trade(sym, side, qty, float(prices[sym]), executed_at, "sync")
+                made.append({"symbol": sym, "side": side, "quantity": qty,
+                             "price": float(prices[sym])})
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+        return made
 
     def import_trades(self, frame: pd.DataFrame, source: str = "csv") -> int:
         """Bulk import from a DataFrame with columns symbol, side, quantity, price,
@@ -305,6 +412,40 @@ class Ledger:
         return pd.read_sql_query(
             "SELECT date, total_value, cash FROM snapshots ORDER BY date", self._conn
         )
+
+    def has_trades_after(self, day: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM trades WHERE date(executed_at) > date(?) LIMIT 1", (day,)
+        ).fetchone()
+        return row is not None
+
+    def last_trade_date(self) -> str | None:
+        row = self._conn.execute("SELECT MAX(date(executed_at)) AS d FROM trades").fetchone()
+        return row["d"]
+
+    # --------------------------------------------------------------- settings
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+            " updated_at = datetime('now')",
+            (key, str(value)),
+        )
+        self._conn.commit()
+
+    @property
+    def cash(self) -> float:
+        return float(self.get_setting("cash", "0") or 0.0)
+
+    def set_cash(self, value: float) -> None:
+        if value < 0:
+            raise ValueError("cash cannot be negative")
+        self.set_setting("cash", repr(float(value)))
 
 
 def _to_date(value: str) -> pd.Timestamp:

@@ -16,16 +16,14 @@ import yfinance as yf
 FIELDS = ["open", "high", "low", "close", "volume"]
 
 
-def fetch_history(symbols: list[str], start: str | None = None) -> pd.DataFrame:
-    """Download adjusted daily OHLCV for symbols, returned long-format."""
-    # yfinance defaults to 1 month when start is omitted; new symbols need it all
-    span = {"start": start} if start else {"period": "max"}
+def _download(symbols: list[str], threads: bool, span: dict) -> pd.DataFrame:
+    """One yfinance call, reshaped long-format; failed symbols simply have no rows."""
     raw = yf.download(
         symbols,
         auto_adjust=True,
         group_by="ticker",
         progress=False,
-        threads=True,
+        threads=threads,
         **span,
     )
     if raw is None or raw.empty:
@@ -38,11 +36,35 @@ def fetch_history(symbols: list[str], start: str | None = None) -> pd.DataFrame:
         sub = raw[symbol].copy()
         sub.columns = [c.lower() for c in sub.columns]
         sub = sub[[c for c in FIELDS if c in sub.columns]].dropna(subset=["close"])
+        if sub.empty:
+            continue
         sub["symbol"] = symbol
         frames.append(sub.rename_axis("date").reset_index())
+    if not frames:
+        return pd.DataFrame(columns=["date", "symbol", *FIELDS])
     out = pd.concat(frames, ignore_index=True)
     out["date"] = pd.to_datetime(out["date"]).dt.tz_localize(None).dt.normalize()
     return out[["date", "symbol", *FIELDS]]
+
+
+def fetch_history(symbols: list[str], start: str | None = None) -> pd.DataFrame:
+    """Download adjusted daily OHLCV for symbols, returned long-format.
+
+    yfinance's threaded downloader intermittently fails individual symbols
+    (e.g. "database is locked" on its own tz cache) and reports them only as
+    all-NaN columns. Those symbols are retried sequentially so a transient
+    error can't silently drop a series from the cache.
+    """
+    # yfinance defaults to 1 month when start is omitted; new symbols need it all
+    span = {"start": start} if start else {"period": "max"}
+    out = _download(symbols, threads=True, span=span)
+    for _ in range(2):
+        missing = sorted(set(symbols) - set(out["symbol"]))
+        if not missing:
+            break
+        out = pd.concat([out, _download(missing, threads=False, span=span)],
+                        ignore_index=True)
+    return out
 
 
 def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
@@ -91,7 +113,17 @@ def load_close_prices(cache_path: Path, symbols: list[str] | None = None) -> pd.
 
 
 def daily_returns(close: pd.DataFrame) -> pd.DataFrame:
-    return close.pct_change().iloc[1:]
+    """Close-to-close returns, each column over its *own* trading calendar.
+
+    The wide panel's index is the union of every symbol's dates, so a symbol
+    that trades on weekends (BTC-USD, the IBIT proxy) adds Sat/Sun rows on
+    which equities are NaN. A plain ``close.pct_change()`` then yields NaN for
+    every Monday (pandas >= 3 no longer forward-fills), silently dropping ~20%
+    of equity returns. Computing per column on its non-NaN closes gives the
+    correct Friday->Monday return instead.
+    """
+    out = close.apply(lambda s: s.dropna().pct_change())
+    return out.reindex(close.index).iloc[1:]
 
 
 def risk_free_rate(cache_path: Path, symbol: str = "^IRX") -> float:

@@ -99,3 +99,47 @@ def test_pipeline_end_to_end_on_synthetic_regimes():
     bull_w = res.weights.loc["2022-07":]
     assert not bear2_w.empty and not bull_w.empty
     assert bear2_w["EQ"].mean() < bull_w["EQ"].mean()
+
+
+def test_execution_lag_delays_the_fill_by_one_session():
+    rets = pd.DataFrame({"A": [0.01] * 10, "B": [0.0] * 10}, index=IDX[:10])
+    target = pd.Series({"A": 1.0})
+    now = run_backtest(rets, lambda d: target, IDX[:1], cost_bps=0.0, execution_lag_days=0)
+    lag = run_backtest(rets, lambda d: target, IDX[:1], cost_bps=0.0, execution_lag_days=1)
+    # filled at the signal close: earns days 2..10; one session late: days 3..10
+    assert now.equity.iloc[-1] == pytest.approx(1.01 ** 9)
+    assert lag.equity.iloc[-1] == pytest.approx(1.01 ** 8)
+    row = lag.rebalances.iloc[0]
+    assert row["date"] == IDX[1] and row["signal_date"] == IDX[0]
+    assert row["n_orders"] == 1
+
+
+def test_newer_signal_replaces_a_pending_order():
+    rets = pd.DataFrame({"A": [0.0] * 10, "B": [0.0] * 10}, index=IDX[:10])
+    targets = iter([pd.Series({"A": 1.0}), pd.Series({"B": 1.0})])
+    res = run_backtest(rets, lambda d: next(targets), IDX[[0, 1]], cost_bps=0.0,
+                       no_trade_band=0.0, execution_lag_days=2)
+    # the day-0 order (due day 2) is superseded by the day-1 signal (due day 3)
+    assert list(res.rebalances["signal_date"]) == [IDX[1]]
+    assert res.weights.iloc[-1].get("B") == pytest.approx(1.0)
+
+
+def test_excess_sharpe_uses_risk_free():
+    rng = np.random.default_rng(0)
+    rets = pd.DataFrame({"A": rng.normal(0.0004, 0.01, 60)}, index=IDX)
+    target = pd.Series({"A": 1.0})
+    plain = run_backtest(rets, lambda d: target, IDX[:1], cost_bps=0.0)
+    with_rf = run_backtest(rets, lambda d: target, IDX[:1], cost_bps=0.0, risk_free=0.0002)
+    assert with_rf.metrics["sharpe_excess"] < plain.metrics["sharpe_excess"]
+
+
+def test_monthly_rebalance_dates():
+    from core.backtest import monthly_rebalance_dates, rebalance_dates
+    index = pd.bdate_range("2026-01-01", "2026-03-31")
+    index = index[index != "2026-01-01"]  # New Year's Day
+    dates = monthly_rebalance_dates(index)
+    assert list(dates) == [pd.Timestamp("2026-01-02"), pd.Timestamp("2026-02-02"),
+                           pd.Timestamp("2026-03-02")]
+    assert rebalance_dates(index, "monthly").equals(dates)
+    with pytest.raises(ValueError):
+        rebalance_dates(index, "daily")
