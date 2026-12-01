@@ -610,9 +610,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   login service — or starts `pfm serve` detached if the service isn't installed —
   waits for health, then opens the dashboard (an alert if it can't). The bundle is
   generated rather than committed because it bakes in this checkout's absolute
-  paths. Icon: `app/assets/icon.svg`, rendered at 16–1024 px and packed into
-  `AppIcon.icns` by `build_icns` (PNG entries); the dashboard ships the same icon as
-  favicon, apple-touch-icon and web-app manifest, so Safari's *Add to Dock* matches.
+  paths. Icon: Brownian motion — TeX's Computer Modern $B_t$ above a sample path
+  (`scripts/make_icon.py`: matplotlib mathtext outlines, so no font dependency →
+  SVG and 16–1024 px PNGs → `AppIcon.icns` via `build_icns`); the dashboard ships it
+  as favicon, apple-touch-icon and web-app manifest, so Safari's *Add to Dock* matches.
 - **Completed sessions only.** `Services.close_prices()` cuts the panel at the
   latest *completed* NYSE session (`core/calendar.py`: holidays incl. Good Friday and
   observance rules, 16:35 ET cutoff). Yahoo's intraday partial bar never reaches the
