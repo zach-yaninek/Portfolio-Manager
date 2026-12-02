@@ -1,4 +1,5 @@
-"""Render the app icon: Brownian motion — LaTeX's $B_t$ over a sample path.
+"""Render the app icon: a stock price — LaTeX's $S_t$ over a geometric Brownian
+motion sample path, S_t = S_0 exp((mu - sigma^2/2) t + sigma B_t).
 
 The glyphs are Computer Modern (TeX's typeface) outlines from matplotlib's
 mathtext, so the icon carries no font dependency. Writes:
@@ -31,7 +32,8 @@ U = 1024                      # design grid (macOS icon template)
 PAPER_TOP, PAPER_BOTTOM = np.array([1.0, 1.0, 1.0]), np.array([0.925, 0.925, 0.905])
 INK = "#111113"
 GREEN = "#00C805"
-SEED = 21                     # first seed whose path dips below its start, then ends at its high
+MU, SIGMA = 0.5, 0.4          # drift and volatility over the unit horizon: a stock that grows
+SEED = 58                     # dips ~20% below its start, then rallies to end at its high
 
 matplotlib.rcParams["svg.hashsalt"] = "portfolio-manager-icon"
 
@@ -47,9 +49,15 @@ def brownian(n: int = 900, seed: int = SEED) -> tuple[np.ndarray, np.ndarray]:
     return np.linspace(0.0, 1.0, n), w
 
 
+def stock_price(n: int = 900, seed: int = SEED) -> tuple[np.ndarray, np.ndarray]:
+    """Geometric Brownian motion with S_0 = 1: the textbook stock-price model."""
+    t, b = brownian(n, seed)
+    return t, np.exp((MU - SIGMA**2 / 2) * t + SIGMA * b)
+
+
 def glyph_path(width: float, center: tuple[float, float]):
-    """$B_t$ in Computer Modern, scaled to `width` units and centred."""
-    raw = TextPath((0, 0), r"$B_t$", size=1, prop=FontProperties(math_fontfamily="cm"))
+    """$S_t$ in Computer Modern, scaled to `width` units and centred."""
+    raw = TextPath((0, 0), r"$S_t$", size=1, prop=FontProperties(math_fontfamily="cm"))
     ext = raw.get_extents()
     scale = width / ext.width
     cx, cy = center
@@ -87,10 +95,11 @@ def draw(full_bleed: bool = False, small: bool = False):
 
     margin = 0.12 * side
     if not small:
-        # the symbol's sample path, underneath it: one continuous Brownian line
-        t, w = brownian()
+        # the symbol's sample path, underneath it: one continuous price line
+        t, price = stock_price()
         xs = x0 + margin + t * (side - 2 * margin)
-        ys = y0 + side * 0.25 + w / (np.abs(w).max() or 1) * side * 0.105
+        band = (price - price.min()) / (np.ptp(price) or 1)
+        ys = y0 + side * (0.145 + 0.21 * band)
         ax.plot(xs, ys, color=GREEN, lw=pt(10), solid_joinstyle="round",
                 solid_capstyle="round", zorder=2, clip_path=body)
         ax.plot([xs[-1]], [ys[-1]], "o", color=GREEN, ms=pt(34), zorder=2.5,

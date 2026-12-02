@@ -625,8 +625,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   login service — or starts `pfm serve` detached if the service isn't installed —
   waits for health, then opens the dashboard (an alert if it can't). The bundle is
   generated rather than committed because it bakes in this checkout's absolute
-  paths. Icon: Brownian motion — TeX's Computer Modern $B_t$ above a sample path
-  (`scripts/make_icon.py`: matplotlib mathtext outlines, so no font dependency →
+  paths. Icon: a stock price — TeX's Computer Modern $S_t$ above a geometric Brownian
+  motion sample path (`scripts/make_icon.py`: matplotlib mathtext outlines, so no font dependency →
   SVG and 16–1024 px PNGs → `AppIcon.icns` via `build_icns`); the dashboard ships it
   as favicon, apple-touch-icon and web-app manifest, so Safari's *Add to Dock* matches.
 - **Final closes only.** Every downloaded price row is stamped with its fetch time,
