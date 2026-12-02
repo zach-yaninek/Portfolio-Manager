@@ -335,8 +335,9 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   provider dropped aside, never a run of sessions) — or the old coherent series is
   kept and the download retried: a short or gappy provider response can't erase
   years. Meanwhile the symbol gets no new closes, so a decision that needs it
-  waits while the provider still has that session's bar (it is never mistaken for
-  a halted symbol), and the problem email says why. A provider whose history
+  waits as long as the provider keeps printing it (one short or failed download
+  doesn't release it; a symbol the provider stopped printing for the halted rule's
+  whole window falls back to that rule), and the problem email says why. A provider whose history
   really changed keeps serving the identical history (same start, same runs of
   missing sessions), extended by each new session: once it has for a day and added
   a session since, it is accepted (logged), if that drops at most 2% of the cached
@@ -765,8 +766,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   same day as the latest trade simply appends, unless that day's trades carry later
   times). Trade dates are stored in ISO form, whatever a file or form used: ISO,
   YYYYMMDD, a US date (a spreadsheet's 2/20/2026 or 2-20-26 is Feb 20) or one with
-  a month name and a year; a day-first, dotted or year-less date is refused rather
-  than guessed. So every date comparison and replay puts them in the right order.
+  a month name and a year; a day-first, dotted or year-less date (even one with a
+  time) is refused rather than guessed. So every date comparison and replay puts them in the right order.
   Rows stored before dates were normalized are read as the old code read them, and
   while any remains, every fill is placed by a replay that dates lots in ISO.
   Those orders stay on the page after quieter closes until they're recorded or a

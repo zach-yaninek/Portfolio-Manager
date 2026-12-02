@@ -111,6 +111,16 @@ _COMPACT = re.compile(r"(\d{4})(\d{2})(\d{2})$")
 _US_DATE = re.compile(r"(\d{1,2})([/-])(\d{1,2})\2(\d{4}|\d{2})(?:[ T,]+(\S.*))?$")
 _MONTH_NAME = re.compile(r"[A-Za-z]{3}")
 _NUMBER = re.compile(r"\d+")
+_CLOCK = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp]\.?[Mm]\.?)?"
+                    r"|\b\d{1,2}\s*[AaPp]\.?[Mm]\.?(?![A-Za-z])")
+
+
+def _names_a_year(text: str) -> bool:
+    """Does a month-name date carry a year — not just a day and a time? A
+    4-digit year (1900-2099), or a day and a two-digit year (20-Feb-26)."""
+    numbers = _NUMBER.findall(_CLOCK.sub(" ", text))
+    return (any(len(n) == 4 and 1900 <= int(n) <= 2099 for n in numbers)
+            or (len(numbers) == 2 and all(len(n) <= 2 for n in numbers)))
 
 
 def _full_year(year: str) -> int:
@@ -128,7 +138,7 @@ def _iso_when(value) -> str:
     (2/20/2026, 2-20-26, optionally with a time, "2/20/2026, 3:30 PM"); or one
     with a month name and a year (Feb 20, 2026; 20-Feb-26). Anything else is
     refused rather than guessed: a day-first date (20/02/2026), a year-less
-    one (2/20, Feb 20), a dotted one (05.02.2026)."""
+    one (2/20, Feb 20, Mar 3 10:00 AM), a dotted one (05.02.2026)."""
     if isinstance(value, (datetime, date)):   # pd.Timestamp too: nothing to guess
         ts = pd.Timestamp(value)
     else:
@@ -144,15 +154,13 @@ def _iso_when(value) -> str:
                 ts = pd.Timestamp(year=_full_year(year), month=int(month), day=int(day))
                 if clock:
                     ts = pd.Timestamp(f"{ts.date().isoformat()} {clock}")
-            elif _MONTH_NAME.search(text) and (
-                    any(len(n) == 4 for n in _NUMBER.findall(text))
-                    or len(_NUMBER.findall(text)) >= 2):   # a day and a year
+            elif _MONTH_NAME.search(text) and _names_a_year(text):
                 ts = pd.Timestamp(text)
         except (ValueError, TypeError, OverflowError):
             ts = pd.NaT
         if pd.isna(ts):
             raise ValueError(f"unreadable date {text!r} (use YYYY-MM-DD or M/D/YYYY)")
-    if pd.isna(ts):
+    if pd.isna(ts) or not 1900 <= ts.year <= 2099:   # a parser's year 1 is no trade date
         raise ValueError(f"unreadable date {value!r}")
     if ts.tzinfo is not None:  # the date as written (a picker's UTC midnight stays that day)
         ts = ts.tz_localize(None)

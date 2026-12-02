@@ -95,5 +95,7 @@ def test_a_symbol_whose_history_is_refused_keeps_holding_the_decision(monkeypatc
     assert s.missing_closes(idx[-1]) == ["TLT"]                        # held back by us
     assert "starts 2010-01-04" in s.refused_histories()["TLT"]
     assert "delete" in s.stuck_prices()["TLT"]
+    memory.write_text(json.dumps({"TLT": {**entry, "last": idx[-2].date().isoformat()}}))
+    assert s.missing_closes(idx[-1]) == ["TLT"]       # one short download: still held
     memory.write_text(json.dumps({"TLT": {**entry, "last": "2026-11-03"}}))
-    assert s.missing_closes(idx[-1]) == []                             # delisted: halted
+    assert s.missing_closes(idx[-1]) == []            # silent all window (delisted): halted

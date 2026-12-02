@@ -282,12 +282,14 @@ class Services:
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
         refused = refused_histories(PRICES_PATH)
-        day = session.date().isoformat()
+        window = recent.index[0].date().isoformat() if len(recent) else ""
         missing = []
         for sym in sorted(self.decision_symbols()):
-            # refused while the provider still has this session's bar: quiet
-            # because of us, not halted (a delisted one falls back to the rule)
-            held_back = str((refused.get(sym) or {}).get("last", "")) >= day
+            # refused while the provider still prints it: quiet because of us,
+            # not halted. One glitchy refresh (a short or failed download)
+            # doesn't release it; a provider silent through the halted rule's
+            # whole window (delisted) falls back to that rule
+            held_back = sym in refused and str(refused[sym].get("last", "")) >= window
             if sym not in recent or held_back:
                 today = recent[sym].get(session) if sym in recent else None
                 if today is None or pd.isna(today):

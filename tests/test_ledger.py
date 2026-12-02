@@ -431,7 +431,8 @@ def test_dates_people_write_are_read(written, stored):
     led.close()
 
 
-@pytest.mark.parametrize("written", ["20/02/2026", "2/20", "05.02.2026", "Feb 20", "someday"])
+@pytest.mark.parametrize("written", ["20/02/2026", "2/20", "05.02.2026", "Feb 20", "someday",
+                                     "Mar 3 10:00 AM", "Feb 20 9am", "Mar 3 0945"])
 def test_dates_that_would_be_guesses_are_refused(written):
     """Verification of review round 5 (second pass): a day-first date was read
     month-first or swapped, and a year-less one became year 1 or this year."""
@@ -443,6 +444,7 @@ def test_dates_that_would_be_guesses_are_refused(written):
 
 @pytest.mark.parametrize("written, stored", [
     ("2/20/2026, 3:30 PM", "2026-02-20T15:30:00"), ("2-20-2026", "2026-02-20"),
+    ("Feb 20, 2026 10:00 AM", "2026-02-20T10:00:00"),
     ("20260220", "2026-02-20"), ("20-Feb-26", "2026-02-20"), ("2/20/99", "1999-02-20")])
 def test_more_unambiguous_dates_are_read(written, stored):
     """Verification of review round 5 (third pass): a US date with a comma
