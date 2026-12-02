@@ -1,5 +1,6 @@
 """HTTP surface added for zero-touch use: settings, fills, alerts, dashboard."""
 
+import pandas as pd
 import pytest
 from asgi import ASGIClient
 
@@ -231,3 +232,23 @@ def test_the_version_handed_to_the_form_predates_its_recorded_status(client, mon
         "expected_version": body["ledger_version"]})
     assert again.status_code == 409
     assert main.services.ledger.position_quantity("SPY") == 1
+
+
+def test_a_fill_recorded_during_a_sync_keeps_its_cash(client, monkeypatch):
+    """Review (P2): the sync set the snapshot's cash in a second write after
+    the positions, so a $100 TLT buy recorded in between lost its debit
+    ($900 instead of $800)."""
+    led = main.services.ledger
+    led.set_cash(1000.0)
+    monkeypatch.setattr(main.services, "latest_prices",
+                        lambda: pd.Series({"SPY": 50.0, "TLT": 100.0}))
+    real = led.sync_positions
+
+    def then_a_fill(*a, **k):
+        made = real(*a, **k)
+        led.record_trades([("TLT", "buy", 1, 100.0, "2026-11-10")], cash_delta=-100.0)
+        return made
+    monkeypatch.setattr(led, "sync_positions", then_a_fill)
+    res = client.post("/api/holdings/sync", json={"holdings": {"SPY": 2}, "cash": 900.0})
+    assert res.status_code == 200
+    assert led.cash == pytest.approx(800.0) and led.position_quantity("TLT") == 1

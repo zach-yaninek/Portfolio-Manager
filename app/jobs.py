@@ -92,7 +92,7 @@ def _priority(message: dict) -> int:
     check-in or regime note."""
     if message.get("fills") or message.get("kind") in ("rebalance", "urgent"):
         return 3
-    return 2 if message.get("kind") == "error" else 1
+    return 2 if message.get("kind") in ("error", "reconcile") else 1
 
 
 def _supersedes(new: dict, queued: dict) -> bool:
@@ -281,6 +281,8 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
         # booking it (a locked database, say) loses nothing — the run retries
         info = _book_fills(services, state, pending, session, queue)
         _remember(state, done, info)        # at once: a later batch's error can't lose it
+        if _holdings_unknown(info):
+            _hold_for_reconciliation(services, state, info)
         if info.get("waiting"):             # kept: the missing close may still come
             break
         if queue:                           # settled: the next alert's fills move up
@@ -313,6 +315,63 @@ def _carried(state: dict, keys) -> None:
 def _left_to_you(outcome: dict) -> bool:
     """A batch auto-record didn't book, which you may have to enter yourself."""
     return bool(outcome.get("skipped")) and outcome["skipped"] != "auto-record is off"
+
+
+def _holdings_unknown(info: dict) -> bool:
+    """Auto-record gave up on a batch you may or may not have traded (its
+    close never came, it couldn't be booked) — not one entered by hand, nor
+    one dropped because auto-record was switched off."""
+    return bool(info.get("skipped")) and info["skipped"] not in (
+        "fills were recorded by hand", "auto-record is off")
+
+
+def _hold_for_reconciliation(services: Services, state: dict, info: dict) -> None:
+    """No new orders until the holdings are known again: any fill recorded
+    since (trades_version moves), a brokerage sync or your word that you
+    didn't trade (holdings_confirmations moves) ends it."""
+    hold = state.setdefault("needs_reconciliation", {"alerts": [], "reasons": {}})
+    hold["alerts"] = sorted({*hold["alerts"], info["alert_session"]})
+    hold["reasons"][info["alert_session"]] = info["skipped"]
+    hold["version"] = services.ledger.trades_version()
+    hold["confirmations"] = services.ledger.holdings_confirmations()
+    hold.pop("notified", None)          # something new to tell you
+    # the reconciliation notice says it; the report note would repeat it
+    left = [o for o in state.get("auto_record_unreported", [])
+            if o["alert_session"] != info["alert_session"]]
+    if left:
+        state["auto_record_unreported"] = left
+    else:
+        state.pop("auto_record_unreported", None)
+
+
+def _reconciled(services: Services, state: dict) -> bool:
+    hold = state.get("needs_reconciliation")
+    if not hold:
+        return True
+    if (services.ledger.trades_version() != hold["version"]
+            or services.ledger.holdings_confirmations() > hold["confirmations"]):
+        state.pop("needs_reconciliation")
+        return True
+    return False
+
+
+def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
+    """The one email saying why orders stopped and what restarts them."""
+    hold = state["needs_reconciliation"]
+    if hold.get("notified") or not may_send:
+        return
+    alerts = " and ".join(hold["alerts"])
+    why = "; ".join(f"{a}: {r}" for a, r in sorted(hold["reasons"].items()))
+    subject = f"[PFM] Action needed: the {alerts} alert's trades"
+    text = (f"Auto-record couldn't book the trades of the {alerts} alert ({why}).\n\n"
+            "Until your holdings are known again, no new orders are sent: they would "
+            "repeat trades you may already have made. On the Execution page, record the "
+            "fills you made (Record as executed), sync with your brokerage, or - if you "
+            "didn't trade - press \"I didn't make those trades\". A Robinhood import works "
+            "too.")
+    sent = _send_or_queue(state, subject, text, None, now, "reconcile")
+    if sent or (state.get("pending_email") or {}).get("subject") == subject:
+        hold["notified"] = True
 
 
 def _remember(state: dict, done: list, info: dict) -> None:
@@ -562,6 +621,18 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 return {"status": "awaiting_fills", "session": session,
                         "alert_session": waiting["alert_session"],
                         "waiting": waiting["waiting"]}
+            if not _reconciled(services, state):
+                # auto-record gave up on fills you may have made: orders sized
+                # now would repeat them. Wait until the holdings are known
+                hold = state["needs_reconciliation"]
+                _tell_to_reconcile(state, clock(), may_send)
+                _closing_data_overdue(
+                    state, expected, now, may_send,
+                    f"no new orders until the {' and '.join(hold['alerts'])} alert's fills "
+                    "are reconciled: record them, sync with your brokerage, or confirm you "
+                    "didn't trade (Execution page)", what="auto-record")
+                return {"status": "awaiting_reconciliation", "session": session,
+                        "alerts": hold["alerts"]}
         # what "recorded since this alert" is measured from: read before the
         # report is computed, so a trade entered meanwhile counts as after it
         version = services.ledger.trades_version()

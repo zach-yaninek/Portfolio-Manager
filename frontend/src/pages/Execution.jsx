@@ -8,6 +8,8 @@ const RECOMPUTE_MSG = {
   incomplete_closes: (r) => `Waiting for final closes: ${(r.missing ?? []).join(", ")}.`,
   awaiting_fills: (r) => `Waiting for auto-record to book the ${r.alert_session} alert's ` +
     `fills (${r.waiting}); the signal follows once they're in.`,
+  awaiting_reconciliation: (r) => `No new orders until the ${(r.alerts ?? []).join(" and ")} ` +
+    "alert's fills are reconciled (see Alerts).",
   models_not_ready: (r) => "Regime models are still being fitted" +
     (r.missing?.length ? ` (${r.missing.join(", ")})` : "") + "; try again in a few minutes.",
   error: (r) => `Failed: ${r.error}`,
@@ -124,6 +126,18 @@ function Alerts({ onRecomputed }) {
           assume I trade each alert (auto-record fills at the next close)
         </label>
       </div>
+      {status.needs_reconciliation && (
+        <div className="sub" style={{ marginTop: 8 }}>
+          No new orders until the {status.needs_reconciliation.alerts.join(" and ")} alert's
+          fills are reconciled: auto-record couldn't book them. Record the fills you made,
+          sync with your brokerage, or{" "}
+          <button className="ghost" disabled={busy}
+            onClick={() => act(() => post("/api/holdings/confirm", {}),
+              () => { onRecomputed?.(); return "Noted: orders resume with the next run."; })}>
+            I didn't make those trades
+          </button>
+        </div>
+      )}
       {(status.auto_record_log ?? [])
         // a batch still waiting means nothing once auto-record is switched off
         .filter((r) => status.auto_record_fills || !r.waiting)

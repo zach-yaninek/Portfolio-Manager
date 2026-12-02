@@ -292,10 +292,11 @@ class Services:
             # doesn't release it; a provider silent through the halted rule's
             # whole window (delisted) falls back to that rule
             held_back = sym in refused and str(refused[sym].get("last", "")) >= window
-            if sym not in recent or held_back:
-                today = recent[sym].get(session) if sym in recent else None
-                if today is None or pd.isna(today):
-                    missing.append(sym)
+            if held_back:   # its cached prices, this session's included, are disputed
+                missing.append(sym)
+                continue
+            if sym not in recent:
+                missing.append(sym)
                 continue
             col = recent[sym]
             today = col.get(session)

@@ -307,7 +307,8 @@ def record_executed(body: ExecutedIn):
 @app.post("/api/holdings/sync")
 def sync_holdings(body: SyncIn):
     """Make the ledger match a brokerage snapshot (e.g. the Robinhood app):
-    records buy/sell adjustments at the latest close, then sets cash."""
+    records buy/sell adjustments at the latest close and sets cash, in one
+    transaction (a fill recorded meanwhile can't be overwritten)."""
     today = str(pd.Timestamp.now(tz="America/New_York").date())
     prices = services.latest_prices()
     wanted = {s.upper() for s in body.holdings}
@@ -317,11 +318,10 @@ def sync_holdings(body: SyncIn):
         prices = services.latest_prices()
     try:
         made = services.ledger.sync_positions(
-            body.holdings, {k: float(v) for k, v in prices.dropna().items()}, today)
+            body.holdings, {k: float(v) for k, v in prices.dropna().items()}, today,
+            cash=body.cash)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    if body.cash is not None:
-        services.ledger.set_cash(body.cash)
     services.invalidate()
     return {"adjustments": made, "cash": services.cash()}
 
@@ -380,6 +380,8 @@ def alerts_status():
         "last_refit_at": state.get("last_refit_at"),
         "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
         "last_auto_record": state.get("last_auto_record"),
+        # an alert's fills couldn't be booked: no new orders until reconciled
+        "needs_reconciliation": state.get("needs_reconciliation"),
         # every batch the latest auto-record pass settled or kept waiting
         "auto_record_log": state.get("last_auto_records")
         or ([state["last_auto_record"]] if state.get("last_auto_record") else []),
@@ -387,6 +389,14 @@ def alerts_status():
                         ("session", "kind", "action", "market", "generated_at")}
         if report else None,
     }
+
+
+@app.post("/api/holdings/confirm")
+def confirm_holdings():
+    """You didn't make the trades of an alert auto-record couldn't book: the
+    holdings recorded are what you hold, and orders may be sized from them."""
+    services.ledger.confirm_holdings()
+    return {"confirmed": True}
 
 
 @app.post("/api/alerts/test")

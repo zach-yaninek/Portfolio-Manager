@@ -99,3 +99,17 @@ def test_a_symbol_whose_history_is_refused_keeps_holding_the_decision(monkeypatc
     assert s.missing_closes(idx[-1]) == ["TLT"]       # one short download: still held
     memory.write_text(json.dumps({"TLT": {**entry, "last": "2026-11-03"}}))
     assert s.missing_closes(idx[-1]) == []            # silent all window (delisted): halted
+
+
+def test_a_refused_symbol_holds_the_decision_even_with_a_cached_close(monkeypatch, tmp_path):
+    """Review (P2): the provider corrected BIL's cached $100 close and the full
+    refresh came back empty; the refusal was kept, but the decision went ahead
+    on the disputed close because the session had a cached value."""
+    import json
+    idx = pd.bdate_range("2026-11-02", periods=6)
+    panel, _ = _panel(["^GSPC", *MODEL])                               # every close cached
+    s = _services(monkeypatch, tmp_path, panel)
+    assert s.missing_closes(idx[-1]) == []
+    (tmp_path / "prices.coverage.json").write_text(json.dumps({"TLT": {
+        "problem": "came back empty", "manual": False, "last": idx[-1].date().isoformat()}}))
+    assert s.missing_closes(idx[-1]) == ["TLT"]

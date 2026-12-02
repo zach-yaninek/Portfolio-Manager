@@ -295,29 +295,32 @@ class Ledger:
                   ("realized", "opened_at"), ("realized", "closed_at"))
 
     def _normalize_stored_dates(self) -> None:
-        """Rewrite, once and in one transaction, dates older versions stored
-        as given (2/20/2026, 11/10/2026 3:30 PM) in ISO. SQLite's date() can't
-        read them, so a Robinhood import's replaced range, "anything recorded
-        after this alert" and FIFO's lot order all missed or misplaced them.
-        The trades are the same trades: their change counter doesn't move."""
+        """Rewrite, once and in one transaction, every date older versions
+        stored in another form than the canonical ISO one: as given
+        (2/20/2026, 11/10/2026 3:30 PM), or with a UTC offset
+        (2026-11-10T19:00:00-05:00, which SQLite's date() reads as Nov 11).
+        A Robinhood import's replaced range, "anything recorded after this
+        alert" and FIFO's lot order all missed or misplaced them. The trades
+        are the same trades: their change counter doesn't move."""
         def odd():
-            return [(table, column, r["id"], r["value"])
-                    for table, column in self._ODD_DATES
-                    for r in self._conn.execute(
+            out = []
+            for table, column in self._ODD_DATES:
+                for r in self._conn.execute(
                         f"SELECT id, {column} AS value FROM {table}"   # fixed names, not input
-                        f" WHERE {column} IS NOT NULL AND date({column}) IS NULL")]
+                        f" WHERE {column} IS NOT NULL"):
+                    stamp = _stored_when(r["value"])
+                    if stamp is not None and stamp != r["value"]:
+                        out.append((table, column, r["id"], stamp))
+            return out
         if not odd():
             return
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             rewrote = False
-            for table, column, row_id, value in odd():   # again, under the write lock
-                stamp = _stored_when(value)
-                if stamp is not None:
-                    self._conn.execute(
-                        f"UPDATE {table} SET {column} = ? WHERE id = ?",
-                        (stamp, row_id))
-                    rewrote = True
+            for table, column, row_id, stamp in odd():   # again, under the write lock
+                self._conn.execute(f"UPDATE {table} SET {column} = ? WHERE id = ?",
+                                   (stamp, row_id))
+                rewrote = True
             if rewrote:
                 # older code ran FIFO in the raw text's order (1/5/2026 before
                 # 12/15/2025), so its lots and realized P&L may pair the wrong
@@ -625,7 +628,8 @@ class Ledger:
 
     @_serialized
     def sync_positions(
-        self, targets: dict[str, float], prices: dict[str, float], executed_at: str
+        self, targets: dict[str, float], prices: dict[str, float], executed_at: str,
+        cash: float | None = None,
     ) -> list[dict]:
         """Record adjustment trades so positions match a brokerage snapshot.
 
@@ -633,11 +637,16 @@ class Ledger:
         missing from it are treated as 0 (sold). Adjustments are booked at
         ``prices`` with source='sync' — fill prices of the unrecorded real
         trades are unknown, so realized P&L on synced sells is approximate.
-        Sells are recorded before buys. Returns the adjustments made.
+        Sells are recorded before buys. ``cash``, the snapshot's balance, is
+        set in the same transaction (a fill recorded meanwhile then moves it
+        after, never under, the sync). A sync confirms the holdings, even one
+        with nothing to adjust. Returns the adjustments made.
         """
         wanted = {s.upper(): float(q) for s, q in targets.items()}
         if any(q < 0 for q in wanted.values()):
             raise ValueError("share counts cannot be negative")
+        if cash is not None and cash < 0:
+            raise ValueError("cash cannot be negative")
         # the write lock before reading the positions it reconciles: another
         # process's fill can't land between the read and the adjustments
         if not self._conn.in_transaction:
@@ -659,6 +668,9 @@ class Ledger:
             # placed like any fill (a sync dated before recorded trades replays)
             self._insert_rows([(m["symbol"], m["side"], m["quantity"], m["price"], executed_at)
                                for m in made], "sync")
+            if cash is not None:
+                self._write_setting("cash", repr(float(cash)))
+            self._count_confirmation()
         except Exception:
             self._conn.rollback()
             raise
@@ -872,6 +884,30 @@ class Ledger:
         return float(self.get_setting("cash", "0") or 0.0)
 
     @_serialized
+    def _count_confirmation(self) -> None:
+        self._conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('holdings_confirmations', '1')"
+            " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1,"
+            " updated_at = datetime('now')")
+
+    @_serialized
+    def confirm_holdings(self) -> None:
+        """You say the holdings recorded are what you hold (e.g. you didn't
+        make an alert's trades): counted, like a brokerage sync."""
+        try:
+            self._count_confirmation()
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+
+    @_serialized
+    def holdings_confirmations(self) -> int:
+        """How many times the holdings were confirmed (syncs, your word)."""
+        row = self._conn.execute(
+            "SELECT value FROM settings WHERE key = 'holdings_confirmations'").fetchone()
+        return int(row["value"]) if row else 0
+
     def set_cash(self, value: float) -> None:
         if value < 0:
             raise ValueError("cash cannot be negative")

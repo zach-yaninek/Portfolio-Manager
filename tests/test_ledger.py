@@ -634,3 +634,34 @@ def test_a_timed_sale_after_an_untimed_one_is_placed_as_a_replay_would():
     assert led.realized_pnl().groupby("term")["pnl"].sum().to_dict() == booked
     assert booked == {"long": pytest.approx(80.0), "short": pytest.approx(50.0)}
     led.close()
+
+
+def test_offset_stamps_from_older_versions_are_canonicalized_too(tmp_path):
+    """Review (P1): re-dating only touched dates SQLite couldn't read, so an
+    older version's 2026-11-10T19:00:00-05:00 survived; SQLite put it on Nov 11
+    (a Robinhood import of the same fill doubled it), and the offset broke the
+    holding-period arithmetic of a sale."""
+    path = _older_versions_ledger(
+        tmp_path, trades=[(1, "buy", 2, 600.0, "2026-11-10T19:00:00-05:00")],
+        lots=[(1, 2, 2, 600.0, "2026-11-10T19:00:00-05:00")])
+    led = Ledger(path)
+    assert [r[0] for r in led._conn.execute("SELECT executed_at FROM trades")] \
+        == ["2026-11-10T19:00:00"]
+    frame = pd.DataFrame([{"symbol": "SPY", "side": "buy", "quantity": 2, "price": 600.0,
+                           "executed_at": "2026-11-10"}])
+    assert led.replace_trades(frame, "2026-11-10", "2026-11-10")["replaced"] == 1
+    assert led.position_quantity("SPY") == 2
+    led.record_trade("SPY", "sell", 1, 650.0, "2026-11-12")
+    assert led.realized_pnl()["pnl"].tolist() == [pytest.approx(50.0)]
+    led.close()
+
+
+def test_a_sync_sets_its_cash_in_the_same_transaction():
+    led = Ledger(":memory:")
+    led.set_cash(1000.0)
+    made = led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-10", cash=900.0)
+    assert made and led.cash == 900.0 and led.position_quantity("SPY") == 2
+    assert led.holdings_confirmations() == 1
+    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11")          # nothing to adjust
+    assert led.holdings_confirmations() == 2
+    led.close()

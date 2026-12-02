@@ -776,8 +776,7 @@ def test_a_decision_waits_while_a_fill_batch_waits(outbox, monkeypatch):
     svc.ledger.close()
 
 
-def test_a_batch_whose_close_never_comes_is_left_to_you_and_decisions_resume(
-        outbox, monkeypatch):
+def _alert_then_no_tuesday_close(monkeypatch):
     from core.portfolio import Ledger
     svc = FakeServices(regime_path(["bull"] * 12), upto=5)              # through Tue 11-17
     svc.ledger = Ledger(":memory:")
@@ -788,10 +787,45 @@ def test_a_batch_whose_close_never_comes_is_left_to_you_and_decisions_resume(
     _without_tuesdays_spy_close(monkeypatch, svc)                      # it never comes
     svc.pos = 9
     assert jobs.run_daily(svc, now=et("2026-11-13 16:40"))["status"] == "awaiting_fills"
+    return svc
+
+
+def test_when_auto_record_gives_up_no_orders_go_out_until_you_reconcile(outbox, monkeypatch):
+    """Review (P1): when the five days ran out, the batch was left to you and
+    the same run sized new orders from the unchanged holdings, repeating the
+    first alert's orders to a user who may already have traded them. Now no
+    orders go out until the holdings are known: you are told once, and your
+    word that you didn't trade (or recorded fills, or a sync) ends it."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    sent = len(outbox)
     svc.pos = 10                                                        # Monday: patience spent
-    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "processed"
-    assert any("didn't book the 2026-11-09 alert" in n
-               for n in load_state()["last_report"]["notes"])
+    res = jobs.run_daily(svc, now=et("2026-11-16 16:40"))
+    assert res["status"] == "awaiting_reconciliation" and res["alerts"] == ["2026-11-09"]
+    assert outbox[sent:] == ["[PFM] Action needed: the 2026-11-09 alert's trades"]
+    jobs.run_daily(svc, now=et("2026-11-16 17:45"))                    # told once
+    assert len(outbox) == sent + 1
+    svc.ledger.confirm_holdings()                                      # "I didn't trade it"
+    assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
+    assert "needs_reconciliation" not in load_state()
+    svc.ledger.close()
+
+
+def test_recorded_fills_also_end_the_wait(outbox, monkeypatch):
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.record_trades([("TLT", "sell", 15, 80.0, "2026-11-10"),     # what you did
+                              ("SPY", "buy", 1.7, 700.0, "2026-11-10")])
+    assert jobs.run_daily(svc, now=et("2026-11-16 17:45"))["status"] == "processed"
+    svc.ledger.close()
+
+
+def test_a_brokerage_sync_also_ends_the_wait_even_with_nothing_to_adjust(outbox, monkeypatch):
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-16")   # nothing to adjust
+    assert jobs.run_daily(svc, now=et("2026-11-16 17:45"))["status"] == "processed"
     svc.ledger.close()
 
 

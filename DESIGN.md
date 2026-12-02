@@ -756,8 +756,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   alert's legs or none: if a fill-day close is missing it waits for it (up to five
   days) rather than book half a rebalance, and says so on the Execution page and in
   the next email. The next decision waits with it — orders sized on a ledger
-  missing fills you made would repeat them — until the batch is booked or left to
-  you. A newer alert's fills (one already sent) queue behind a waiting batch and
+  missing fills you made would repeat them — until the batch is booked. If it is
+  left to you instead (its close never came, or it couldn't be booked), your
+  holdings are unknown, so no new orders go out until they are reconciled: fills
+  recorded or imported, a brokerage sync (which sets its cash in the same
+  transaction), or your word on the Execution page that you didn't trade. You are
+  told once by email, and in the problem report each day it lasts. A newer alert's fills (one already sent) queue behind a waiting batch and
   are booked after it, in the order they were traded. A booking commits which
   alert it booked together with the fills, so a restart after a crash recognizes
   it instead of taking it for a fill entered by hand. Every batch it books, skips or stands

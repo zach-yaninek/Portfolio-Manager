@@ -27,6 +27,9 @@ class FakeLedger:
     def last_trade_date(self):
         return self.last_trade
 
+    def holdings_confirmations(self):
+        return 0
+
     def trades_version(self):
         return 0
 
