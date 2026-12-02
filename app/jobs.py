@@ -139,8 +139,23 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
     _mark_email(state, message, "sent")
     fills = message.get("fills")
     if fills and now <= datetime.fromisoformat(message["deadline"]):
-        state["pending_fills"] = fills
+        _arm_fills(state, fills)
     return True
+
+
+def _arm_fills(state: dict, fills: dict) -> None:
+    """Arm auto-record with a delivered alert's orders. Batches are booked in
+    the order they were traded: one still waiting for its fill session's
+    closes keeps its place, and a newer alert's fills queue behind it."""
+    batches = {b["alert_session"]: b
+               for b in [state.get("pending_fills"), *state.get("queued_fills", [])] if b}
+    batches[fills["alert_session"]] = fills
+    first, *rest = (batches[k] for k in sorted(batches))
+    state["pending_fills"] = first
+    if rest:
+        state["queued_fills"] = rest
+    else:
+        state.pop("queued_fills", None)
 
 
 def _mark_email(state: dict, message: dict, status: str) -> None:
@@ -230,30 +245,59 @@ def auto_record_enabled(services: Services) -> bool:
     return services.ledger.get_setting("auto_record_fills", "0") == "1"
 
 
-def _auto_record_fills(services: Services, state: dict, session: str) -> dict | None:
-    """Opt-in: book a *delivered* alert's trades as filled at the next close.
+def _auto_record_fills(services: Services, state: dict, session: str) -> list[dict]:
+    """Opt-in: book *delivered* alerts' trades as filled at the next close.
 
     Armed only when the alert email went out before its execution deadline
-    (see _deliver). Stands down if any trade was recorded after the alert was
-    computed — Record as executed (even on the alert's own evening, dated that
-    day), an import, a sync, a manual trade. Books only sells the
-    alert allowed (a PDT-blocked sell was never placed), then buys budgeted
-    against cash plus those proceeds at fill prices — never an unfunded buy.
-    Robinhood imports later replace these provisional 'auto' rows.
+    (see _deliver). Batches are booked oldest first: one waiting for a missing
+    fill-session close keeps a newer alert's fills queued behind it — they
+    were traded after it, and each is planned against the ledger the earlier
+    ones leave. Returns what happened to each batch it settled or kept.
     """
-    pending = state.get("pending_fills")
-    if not pending or session <= pending["alert_session"]:
-        return None
-    state.pop("pending_fills")  # consumed, unless kept below for a missing price
-    if not auto_record_enabled(services):
-        return None
+    done = []
+    while (pending := state.get("pending_fills")) and session > pending["alert_session"]:
+        queue = state.pop("queued_fills", [])
+        if not auto_record_enabled(services):
+            state.pop("pending_fills")      # switched off: armed batches are dropped
+            break
+        info = _book_fills(services, state, pending, session, queue)
+        done.append(info)
+        if info.get("waiting"):             # kept: the missing close may still come
+            if queue:
+                state["queued_fills"] = queue
+            break
+        if queue:                           # settled: the next alert's fills move up
+            state["pending_fills"] = queue[0]
+            if queue[1:]:
+                state["queued_fills"] = queue[1:]
+        else:
+            state.pop("pending_fills")
+    return done
+
+
+def _book_fills(services: Services, state: dict, pending: dict, session: str,
+                queue: list[dict]) -> dict:
+    """Book one delivered alert's trades at its fill session's closes.
+
+    Stands down if any trade was recorded after the alert was computed —
+    Record as executed (even on the alert's own evening, dated that day), an
+    import, a sync, a manual trade. Books only sells the alert allowed (a
+    PDT-blocked sell was never placed), then buys budgeted against cash plus
+    those proceeds at fill prices — never an unfunded buy — and all of them or
+    none: a missing fill-session close makes the batch wait (for a while)
+    rather than book half a rebalance. Robinhood imports later replace these
+    provisional 'auto' rows.
+    """
     alert = pending["alert_session"]
     version = pending.get("ledger_version")
+
+    def outcome(**info) -> dict:
+        state["last_auto_record"] = {"alert_session": alert, "count": 0, **info}
+        return state["last_auto_record"]
+
     if (services.ledger.has_trades_after(alert)
             or (version is not None and services.ledger.trades_version() != version)):
-        state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                     "skipped": "fills were recorded by hand"}
-        return state["last_auto_record"]
+        return outcome(skipped="fills were recorded by hand")
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(alert)))
     day = fill_day.date().isoformat()
     closes = services.close_prices()
@@ -269,15 +313,8 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
         # a gap in the fill session's closes is usually filled by a later
         # refresh: keep the batch rather than book half of it — for a while
         if pd.Timestamp(session) - fill_day <= AUTO_RECORD_PATIENCE:
-            state["pending_fills"] = pending
-            state["last_auto_record"] = {
-                "alert_session": alert, "count": 0,
-                "waiting": f"no final {day} close yet for {', '.join(unpriced)}"}
-        else:
-            state["last_auto_record"] = {
-                "alert_session": alert, "count": 0,
-                "skipped": f"no final {day} close for {', '.join(unpriced)}"}
-        return state["last_auto_record"]
+            return outcome(waiting=f"no final {day} close yet for {', '.join(unpriced)}")
+        return outcome(skipped=f"no final {day} close for {', '.join(unpriced)}")
     seen = services.ledger.trades_version() if version is None else version
     for _attempt in range(3):
         # plan against the ledger as it is now...
@@ -307,25 +344,42 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
         except CashChanged:
             continue
         except LedgerChanged:
-            state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                         "skipped": "fills were recorded by hand"}
-            return state["last_auto_record"]
+            return outcome(skipped="fills were recorded by hand")
         except ValueError as exc:
-            state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                         "skipped": f"the fills couldn't be booked ({exc})"}
-            return state["last_auto_record"]
+            return outcome(skipped=f"the fills couldn't be booked ({exc})")
     else:
-        state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                     "skipped": "cash kept changing while booking"}
-        return state["last_auto_record"]
-    booked = len(rows)
+        return outcome(skipped="cash kept changing while booking")
+    # the alerts queued behind this one were computed on the ledger it just
+    # changed: that change is auto-record's own, not a fill entered by hand
+    after = services.ledger.trades_version()
+    for later in queue:
+        if later.get("ledger_version") == seen:
+            later["ledger_version"] = after
     services.invalidate()
-    info = {"alert_session": alert, "fill_session": day, "count": booked}
+    info = {"alert_session": alert, "fill_session": day, "count": len(rows)}
     if funding["scale"] < 0.9999:
         info["buys_scaled"] = funding["scale"]
     state["last_auto_record"] = info
-    log.info("auto-recorded %d fills from the %s alert", booked, alert)
+    log.info("auto-recorded %d fills from the %s alert", len(rows), alert)
     return info
+
+
+def _auto_record_note(info: dict) -> str | None:
+    """What the report says about an auto-record batch, if anything."""
+    alert = info["alert_session"]
+    if info.get("count"):
+        scaled = (f" (buys trimmed to {info['buys_scaled']:.1%} to fit the cash and sell "
+                  "proceeds at those prices)" if info.get("buys_scaled") else "")
+        return (f"Auto-recorded {info['count']} trades from the {alert} alert at "
+                f"{info['fill_session']} closing prices{scaled}. If you traded differently, "
+                "fix it with Sync with brokerage or a Robinhood import.")
+    if info.get("waiting"):
+        return (f"Auto-record is waiting to book the {alert} alert's trades "
+                f"({info['waiting']}); until it can, the positions here leave them out.")
+    if info.get("skipped") and info["skipped"] != "fills were recorded by hand":
+        return (f"Auto-record didn't book the {alert} alert's trades ({info['skipped']}). "
+                "If you made them, record them on the Execution page.")
+    return None
 
 
 def run_daily(services: Services, *, force: bool = False, send: bool = True,
@@ -410,7 +464,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 + (", ".join(missing_models) or services.cfg.market_symbol), what="model refit")
             return {"status": "models_not_ready", "session": session,
                     "missing": missing_models}
-        auto = None if preview else _auto_record_fills(services, state, session)
+        auto = [] if preview else _auto_record_fills(services, state, session)
         # what "recorded since this alert" is measured from: read before the
         # report is computed, so a trade entered meanwhile counts as after it
         version = services.ledger.trades_version()
@@ -423,13 +477,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                      "last_period": state.get("last_decision_period")}
         report = build_report(services, last_processed=prior["last_processed"],
                               last_period=prior["last_period"], now=now)
-        if auto and auto.get("count"):
-            scaled = (f" (buys trimmed to {auto['buys_scaled']:.1%} to fit the cash "
-                      "and sell proceeds at those prices)" if auto.get("buys_scaled") else "")
-            report.notes.insert(0, (
-                f"Auto-recorded {auto['count']} trades from the {auto['alert_session']} "
-                f"alert at {auto['fill_session']} closing prices{scaled}. If you traded "
-                "differently, fix it with Sync with brokerage or a Robinhood import."))
+        report.notes[:0] = [n for n in map(_auto_record_note, auto) if n]
     except Exception as exc:
         log.exception("daily job failed")
         _record_failure(state, "daily update", exc, now, may_send)

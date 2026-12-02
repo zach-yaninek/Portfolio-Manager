@@ -84,3 +84,14 @@ def test_the_model_and_its_training_fingerprint_publish_together(tmp_path, monke
     monkeypatch.undo()
     assert {"model": 3} not in seen       # a reader of v2 never got v3's model
     assert store.get(B, "v2") is None and store.get(B, "v3") == {"model": 3}
+
+
+def test_a_publish_removes_the_older_separate_stamp(tmp_path):
+    """Verification of review round 5: the <boundary>.trained stamp of the
+    previous layout was left behind next to the fingerprinted file."""
+    store = VintageStore(tmp_path, "SPY", "k1")
+    store.put(B, {"model": 1})                                   # the pre-fingerprint name
+    (store.dir / f"{B.date()}.trained").write_text("v0")
+    store.put(B, {"model": 2}, trained_on="v1")
+    assert sorted(p.name for p in store.dir.iterdir()) == [f"{B.date()}.v1.joblib",
+                                                            "settings.txt"]

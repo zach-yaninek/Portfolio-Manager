@@ -125,6 +125,9 @@ function Alerts({ onRecomputed }) {
           {status.last_auto_record.skipped
             ? `Auto-record skipped for the ${status.last_auto_record.alert_session} alert: ` +
               status.last_auto_record.skipped + "."
+            : status.last_auto_record.waiting
+            ? `Auto-record is waiting to book the ${status.last_auto_record.alert_session} ` +
+              `alert's fills: ${status.last_auto_record.waiting}.`
             : `Auto-recorded ${status.last_auto_record.count} fills from the ` +
               `${status.last_auto_record.alert_session} alert at ` +
               `${status.last_auto_record.fill_session} closes.`}

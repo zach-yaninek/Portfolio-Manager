@@ -248,3 +248,89 @@ def test_a_truncated_full_history_never_replaces_the_cache(tmp_path, monkeypatch
     kept = pd.read_parquet(cache)
     assert kept["date"].min() == days[0] and len(kept) == len(days)   # nothing erased
     assert kept["close"].eq(100.0).all()                              # old coherent series
+
+
+def test_full_histories_are_requested_from_a_fixed_start(monkeypatch):
+    """Verification of review round 5: yfinance's period="max" is a rolling
+    99-year window, so from mid-December every full ^GSPC download would start
+    after the cached 1927-12-30 and be refused, freezing the market series."""
+    spans = []
+
+    def download(symbols, threads, span):
+        spans.append(span)
+        return pd.DataFrame(columns=["date", "symbol", *prices.FIELDS])
+    monkeypatch.setattr(prices, "_download", download)
+    prices.fetch_history(["^GSPC"])
+    assert spans and all(s == {"start": "1900-01-01"} for s in spans)
+
+
+def test_a_full_history_with_a_hole_never_replaces_the_cache(tmp_path, monkeypatch):
+    """Verification of review round 5: coverage counted rows, so a download
+    missing a block of sessions (under 2% of a long history: about two years
+    of ^GSPC) still replaced the cache. Dates are compared now."""
+    cache = tmp_path / "prices.parquet"
+    days = pd.bdate_range("2020-01-01", "2026-11-20")
+    _rows(days, [100.0] * len(days), "2026-11-21 00:00").to_parquet(cache)
+    served = pd.bdate_range("2020-01-01", "2026-11-25")
+    served = served[(served < "2023-03-01") | (served >= "2023-03-20")]    # 13 sessions gone
+    provider = _rows(served, [100.0] * len(served), "2026-11-25 22:00")
+    provider.loc[provider["date"] == pd.Timestamp("2026-11-20"), "close"] = 101.0  # corrected
+    _provider(monkeypatch, provider)
+    prices.update_price_cache(["BIL"], cache)
+    kept = pd.read_parquet(cache)
+    assert len(kept) == len(days) and kept["close"].eq(100.0).all()      # untouched
+
+
+def test_a_bar_the_provider_dropped_alone_does_not_block_a_replacement(tmp_path, monkeypatch):
+    cache = tmp_path / "prices.parquet"
+    days = pd.bdate_range("2026-01-02", "2026-11-20")
+    _rows(days, [100.0] * len(days), "2026-11-21 00:00").to_parquet(cache)
+    served = pd.bdate_range("2026-01-02", "2026-11-25").drop(pd.Timestamp("2026-06-10"))
+    _provider(monkeypatch, _rows(served, [99.0] * len(served), "2026-11-25 22:00"))  # re-based
+    prices.update_price_cache(["BIL"], cache)
+    kept = pd.read_parquet(cache)
+    assert kept["close"].eq(99.0).all() and kept["date"].max() == pd.Timestamp("2026-11-25")
+
+
+def test_a_full_history_must_reach_the_newest_final_close(tmp_path, monkeypatch):
+    """Verification of review round 5: a ten-day end slack let a stale full
+    download erase the newest week of final closes."""
+    cache = tmp_path / "prices.parquet"
+    days = pd.bdate_range("2026-01-02", "2026-11-19")
+    _rows(days, [100.0] * len(days), "2026-11-20 00:00").to_parquet(cache)
+    stale = pd.bdate_range("2026-01-02", "2026-11-10")
+    window = pd.bdate_range("2026-11-05", "2026-11-20")
+
+    def fetch(symbols, start=None):        # the window changed: a full download, stale
+        if start is None:
+            return _rows(stale, [99.0] * len(stale), "2026-11-20 22:00")
+        return _rows(window, [99.0] * len(window), "2026-11-20 22:00")
+    monkeypatch.setattr(prices, "fetch_history", fetch)
+    prices.update_price_cache(["BIL"], cache)
+    kept = pd.read_parquet(cache)
+    assert kept["date"].max() == days[-1] and kept["close"].eq(100.0).all()
+
+
+def test_a_history_that_now_starts_later_is_accepted_once_it_persists(tmp_path, monkeypatch):
+    """Verification of review round 5: a full history that really starts
+    later than the cache (the provider dropped early bars) was refused on
+    every refresh, freezing the symbol for good. Served unchanged for a day,
+    it is the provider's history: accepted."""
+    cache = tmp_path / "prices.parquet"
+    days = pd.bdate_range("2008-01-02", "2026-11-20")
+    _rows(days, [100.0] * len(days), "2026-11-21 00:00").to_parquet(cache)
+    served = pd.bdate_range("2010-01-04", "2026-11-25")
+    _provider(monkeypatch, _rows(served, [99.0] * len(served), "2026-11-25 22:00"))
+    clock = {"now": pd.Timestamp("2026-11-25 22:00", tz="UTC")}
+    monkeypatch.setattr(prices, "_utcnow", lambda: clock["now"])
+    prices.update_price_cache(["BIL"], cache)                    # refused: kept, retried
+    assert pd.read_parquet(cache)["date"].min() == days[0]
+    clock["now"] += pd.Timedelta(hours=6)
+    prices.update_price_cache(["BIL"], cache)                    # the same, too soon
+    assert pd.read_parquet(cache)["date"].max() == days[-1]
+    clock["now"] += pd.Timedelta(hours=18)
+    prices.update_price_cache(["BIL"], cache)                    # a day of it: accepted
+    kept = pd.read_parquet(cache)
+    assert kept["date"].min() == served[0] and kept["date"].max() == served[-1]
+    assert kept["close"].eq(99.0).all()
+    assert not (tmp_path / "prices.coverage.json").exists()

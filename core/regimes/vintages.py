@@ -67,7 +67,8 @@ def _atomic_write(path: Path, write) -> None:
 class VintageStore:
     """Fitted vintages (and completed-segment probabilities) for one series.
 
-    Layout: ``<root>/<NAME>/settings.txt``, ``<boundary>.joblib`` per vintage,
+    Layout: ``<root>/<NAME>/settings.txt``, ``<boundary>.<trained_on>.joblib``
+    per vintage (``trained_on`` fingerprints the returns it was fitted on),
     ``<boundary>__<fingerprint>.parquet`` per completed segment. Writes are
     atomic; the settings marker is written before any vintage, so a store
     whose marker is missing holds nothing usable yet.
@@ -124,7 +125,8 @@ class VintageStore:
         # reader asking for other training data never sees this model
         _atomic_write(path, lambda p: joblib.dump(model, p))
         for old in [*self.dir.glob(f"{boundary.date()}.*.joblib"),
-                    self.dir / f"{boundary.date()}.joblib"]:
+                    self.dir / f"{boundary.date()}.joblib",      # before fingerprints
+                    self.dir / f"{boundary.date()}.trained"]:    # a separate stamp, once
             if old != path:
                 old.unlink(missing_ok=True)
 

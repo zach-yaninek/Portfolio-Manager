@@ -15,6 +15,8 @@ Quantities are REAL throughout: Robinhood positions are fractional shares.
 from __future__ import annotations
 
 import functools
+import math
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -93,10 +95,62 @@ class CashChanged(LedgerChanged):
 class OversellError(ValueError):
     """A sell beyond the open position (no shorting in v1)."""
 
-    def __init__(self, symbol: str, quantity: float, day: str, open_qty: float):
+    def __init__(self, symbol: str, quantity: float, day: str, open_qty: float,
+                 trade_id: int | None = None):
         super().__init__(f"sell of {quantity} {symbol} on {day} exceeds open position "
                          f"of {open_qty}")
-        self.symbol, self.day = symbol, day
+        self.symbol, self.day, self.trade_id = symbol, day, trade_id
+
+
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _iso_when(value) -> str:
+    """A trade's date (or date and time) in ISO 8601: what SQLite's date() and
+    FIFO's date order read. Accepts what people type or a spreadsheet writes
+    (2/20/2026 is Feb 20; 2026-02-20 15:30 keeps its time), and refuses what it
+    can't read rather than store a date nothing can put in order."""
+    text = "" if value is None else str(value).strip()
+    try:
+        ts = pd.Timestamp(text)
+    except (ValueError, TypeError, OverflowError):
+        ts = pd.NaT
+    if pd.isna(ts):
+        raise ValueError(f"unreadable date {text!r}")
+    if ts.tzinfo is not None:  # the date as written (a picker's UTC midnight stays that day)
+        ts = ts.tz_localize(None)
+    return ts.date().isoformat() if ts == ts.normalize() else ts.isoformat()
+
+
+def _day_of(value) -> str | None:
+    """The ISO day of a stored executed_at (None if unreadable). Rows stored
+    before dates were normalized may hold e.g. 2/20/2026."""
+    text = str(value)
+    if _ISO_DAY.match(text):
+        return text[:10]
+    try:
+        return _iso_when(text)[:10]
+    except ValueError:
+        return None
+
+
+def _clean_trade(symbol, side, quantity, price, executed_at) -> tuple:
+    """One trade row validated and normalized (raises ValueError saying why)."""
+    if symbol is None or (not isinstance(symbol, str) and pd.isna(symbol)) \
+            or not str(symbol).strip():
+        raise ValueError("no symbol")
+    act = str(side).strip().lower()
+    if act not in ("buy", "sell"):
+        raise ValueError(f"side must be buy or sell, not {side!r}")
+    try:
+        qty, px = float(quantity), float(price)
+    except (TypeError, ValueError):
+        raise ValueError("quantity and price must be numbers") from None
+    if not (math.isfinite(qty) and qty > 0):
+        raise ValueError(f"quantity must be a positive number, not {quantity}")
+    if not (math.isfinite(px) and px >= 0):
+        raise ValueError(f"price must be a number of at least 0, not {price}")
+    return str(symbol).strip().upper(), act, qty, px, _iso_when(executed_at)
 
 
 def _serialized(method):
@@ -189,8 +243,8 @@ class Ledger:
         value (floored at 0): concurrent submissions can neither lose a cash
         update nor book the same fills twice. ``expected_cash`` refuses
         (CashChanged) if cash moved since a plan was funded from it. Trades
-        dated on or before existing ones are placed by replaying FIFO over the
-        whole history (a historical oversell is refused).
+        dated before existing ones are placed by replaying FIFO over the whole
+        history (a historical oversell is refused).
         """
         if not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -212,28 +266,57 @@ class Ledger:
         return ids
 
     def _insert_rows(self, rows, source: str) -> list[int]:
-        """Insert trades inside the caller's transaction. Rows later than
-        every recorded trade extend FIFO incrementally; a row dated on or
-        before an existing trade (a backdated fill) is placed by replaying the
-        whole history in date order, so lots and realized P&L come out as if
-        it had been recorded on time."""
-        rows = [(str(s).upper(), side, float(q), float(p), str(at))
-                for s, side, q, p, at in rows]
-        latest = self._conn.execute(
-            "SELECT MAX(date(executed_at)) AS d FROM trades").fetchone()["d"]
-        if latest is None or all(at[:10] > latest for *_, at in rows):
-            return [self._insert_trade(*row, source) for row in rows]
+        """Insert trades inside the caller's transaction, each validated and
+        dated in ISO first. Rows in date order and dated on or after every
+        recorded trade (a same-day fill too) extend FIFO incrementally; a row
+        dated before an existing trade — a backdated fill — is placed by
+        replaying the whole history in date order, so lots and realized P&L
+        come out as if it had been recorded on time."""
+        clean = []
+        for n, row in enumerate(rows, start=1):
+            try:
+                clean.append(_clean_trade(*row))
+            except ValueError as exc:
+                symbol, side, quantity, _price, at = row
+                what = f"{symbol} {side} {quantity} on {at}"
+                raise ValueError(f"row {n} ({what}): {exc}" if len(rows) > 1
+                                 else f"{what}: {exc}") from exc
+        if not clean:
+            return []
+        days = [at[:10] for *_, at in clean]
+        latest = self._latest_trade_day()
+        if days == sorted(days) and (latest is None or days[0] >= latest):
+            return [self._insert_trade(*row, source) for row in clean]
         ids = []
-        for symbol, side, quantity, price, executed_at in rows:
-            if quantity <= 0 or price < 0:
-                raise ValueError(f"invalid {side} of {quantity} {symbol} at {price}")
+        for symbol, side, quantity, price, executed_at in clean:
             ids.append(self._conn.execute(
                 "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
                 (symbol, side, quantity, price, executed_at, source)).lastrowid)
             self._bump_trades_version()
-        self._replay()
+        try:
+            self._replay()
+        except OversellError as exc:
+            if exc.trade_id in ids:
+                raise
+            raise ValueError(
+                f"{exc}: an earlier trade, not this one, fails when the history is "
+                "replayed in date order to place this backdated fill. Correct that "
+                "trade (or re-import its dates), then record this fill.") from exc
         return ids
+
+    def _latest_trade_day(self) -> str | None:
+        row = self._conn.execute(
+            "SELECT MAX(date(executed_at)) AS d, COUNT(*) - COUNT(date(executed_at)) AS odd"
+            " FROM trades").fetchone()
+        latest = row["d"]
+        if row["odd"]:  # dates stored before they were normalized (e.g. 2/20/2026)
+            for r in self._conn.execute(
+                    "SELECT executed_at FROM trades WHERE date(executed_at) IS NULL"):
+                day = _day_of(r["executed_at"])
+                if day and (latest is None or day > latest):
+                    latest = day
+        return latest
 
     def _insert_trade(self, symbol, side, quantity, price, executed_at, source) -> int:
         """record_trade without the commit (lets callers batch atomically)."""
@@ -268,7 +351,8 @@ class Ledger:
         if side == "sell":
             open_qty = self.position_quantity(symbol)
             if quantity > open_qty + _QTY_EPS:
-                raise OversellError(symbol, quantity, str(executed_at)[:10], open_qty)
+                raise OversellError(symbol, quantity, str(executed_at)[:10], open_qty,
+                                    trade_id)
             self._consume_lots_fifo(symbol, quantity, price, executed_at)
         else:
             self._conn.execute(
@@ -335,11 +419,12 @@ class Ledger:
         self._conn.execute("DELETE FROM lots")
         self._conn.execute("DELETE FROM realized")
         rows = self._conn.execute(
-            "SELECT id, symbol, side, quantity, price, executed_at FROM trades"
-            # within a day buys first: FIFO then can't go short, and a sell
-            # still consumes the oldest lots (same result as true intraday order)
-            " ORDER BY date(executed_at), CASE side WHEN 'buy' THEN 0 ELSE 1 END, id"
-        ).fetchall()
+            "SELECT id, symbol, side, quantity, price, executed_at FROM trades").fetchall()
+        # in date order — read here, so a date stored before dates were
+        # normalized (2/20/2026) still sorts as its day — and within a day buys
+        # first: FIFO then can't go short, and a sell still consumes the oldest
+        # lots (same result as true intraday order)
+        rows.sort(key=lambda r: (_day_of(r["executed_at"]) or "", r["side"] != "buy", r["id"]))
         for r in rows:
             self._apply_fifo(r["id"], r["symbol"], r["side"], r["quantity"], r["price"],
                              r["executed_at"])
@@ -418,23 +503,30 @@ class Ledger:
     @_serialized
     def import_trades(self, frame: pd.DataFrame, source: str = "csv") -> int:
         """Bulk import from a DataFrame with columns symbol, side, quantity, price,
-        executed_at. Rows are applied in executed_at order. Returns count."""
+        executed_at — all of it or none. Dates may be ISO or what a spreadsheet
+        writes (2/20/2026). Rows are applied in date order (within a day, buys
+        first, as a replay would). Returns count."""
         required = {"symbol", "side", "quantity", "price", "executed_at"}
         missing = required - set(frame.columns)
         if missing:
             raise ValueError(f"missing columns: {sorted(missing)}")
-        ordered = frame.sort_values("executed_at")
+        rows = []
+        for n, r in enumerate(frame.itertuples(index=False), start=1):
+            try:
+                rows.append(_clean_trade(r.symbol, r.side, r.quantity, r.price, r.executed_at))
+            except ValueError as exc:  # name the file's row, so it can be fixed
+                raise ValueError(f"row {n} ({r.symbol} {r.side} {r.quantity} on "
+                                 f"{r.executed_at}): {exc}. Nothing was imported.") from exc
+        rows.sort(key=lambda row: (row[4], row[1] != "buy"))
         # all or nothing: a bad row must not leave the rows before it booked
         # (re-importing the corrected file would then double count them)
-        rows = [(r.symbol, r.side, r.quantity, r.price, r.executed_at)
-                for r in ordered.itertuples(index=False)]
         try:
             self._insert_rows(rows, source)
         except (ValueError, sqlite3.IntegrityError) as exc:
             self._conn.rollback()
             raise ValueError(f"{exc}. Nothing was imported.") from exc
         self._conn.commit()
-        return len(ordered)
+        return len(rows)
 
     # --------------------------------------------------------------- positions
 

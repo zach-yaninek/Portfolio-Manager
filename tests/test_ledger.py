@@ -314,3 +314,79 @@ def test_a_backdated_fill_is_placed_by_replaying_fifo():
         led.record_trades([("SPY", "sell", 1, 90.0, "2026-01-04")])
     assert led.realized_pnl()["pnl"].sum() == pytest.approx(50.0)
     led.close()
+
+
+def test_spreadsheet_dates_are_read_as_dates_and_kept_in_order():
+    """Verification of review round 5: a plain CSV dated 2/20/2026 (Excel on a
+    US Mac) compared as text, so it was replayed before all history: the Jan 8
+    sale closed the Feb 20 lot (-$20, not +$30), and a 1/10/2026 sale of a
+    Jan 6 buy was refused as an oversell."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, "2026-01-06")
+    led.record_trade("SPY", "sell", 1, 130.0, "2026-01-08")
+    led.import_trades(pd.DataFrame([{"symbol": "SPY", "side": "buy", "quantity": 1,
+                                     "price": 150.0, "executed_at": "2/20/2026"}]))
+    assert led.realized_pnl()["pnl"].tolist() == [pytest.approx(30.0)]
+    assert led.positions().set_index("symbol").loc["SPY", "avg_cost"] == pytest.approx(150.0)
+    stored = [r[0] for r in led._conn.execute("SELECT executed_at FROM trades ORDER BY id")]
+    assert stored == ["2026-01-06", "2026-01-08", "2026-02-20"]
+    led.close()
+    other = Ledger(":memory:")
+    other.record_trade("TLT", "buy", 1, 100.0, "2026-01-06")
+    other.import_trades(pd.DataFrame([{"symbol": "TLT", "side": "sell", "quantity": 1,
+                                       "price": 120.0, "executed_at": "1/10/2026"}]))
+    assert other.realized_pnl()["pnl"].tolist() == [pytest.approx(20.0)]
+    other.close()
+
+
+def test_a_same_day_fill_appends_and_a_failed_replay_names_the_earlier_trade():
+    """Verification of review round 5: a fill dated the same day as the latest
+    trade replayed the whole history, so one old inconsistent row (a sale
+    dated before the buy it sold, which recording used to accept) refused
+    every later same-day fill, with an error about that unrelated trade."""
+    led = Ledger(":memory:")
+    led.record_trade("TLT", "buy", 10, 90.0, "2026-03-10")
+    with led._conn:  # an old row, dated before the buy it was sold from
+        led._conn.execute("INSERT INTO trades (symbol, side, quantity, price, executed_at,"
+                          " source) VALUES ('TLT', 'sell', 10, 95.0, '2026-03-05', 'manual')")
+    led.record_trade("SPY", "buy", 1, 600.0, "2026-11-10")
+    led.record_trade("SPY", "buy", 1, 601.0, "2026-11-10")          # same day: appended
+    assert led.position_quantity("SPY") == 2
+    with pytest.raises(ValueError, match="TLT on 2026-03-05.*an earlier trade, not this one"):
+        led.record_trade("SPY", "buy", 1, 590.0, "2026-11-02")       # backdated: replays
+    assert led.position_quantity("SPY") == 2
+    led.close()
+
+
+def test_import_errors_name_the_files_row_and_sides_ignore_case():
+    """Verification of review round 5: a bad row's error carried only
+    SQLite's CHECK text (no row), and a spreadsheet's "Buy" was refused."""
+    led = Ledger(":memory:")
+    frame = pd.DataFrame([
+        {"symbol": "SPY", "side": "Buy", "quantity": 2, "price": 600.0,
+         "executed_at": "2026-11-02"},
+        {"symbol": "IEF", "side": "buy", "quantity": -1, "price": 95.0,
+         "executed_at": "2026-11-03"},
+    ])
+    with pytest.raises(ValueError, match=r"row 2 \(IEF buy -1 on 2026-11-03\): quantity"
+                                         r".*Nothing was imported"):
+        led.import_trades(frame)
+    assert led.position_quantity("SPY") == 0
+    assert led.import_trades(frame.iloc[:1]) == 1 and led.position_quantity("SPY") == 2
+    with pytest.raises(ValueError, match="unreadable date"):
+        led.record_trade("SPY", "buy", 1, 600.0, "someday")
+    led.close()
+
+
+def test_a_replay_puts_an_older_spreadsheet_date_on_its_day():
+    """A row stored before dates were normalized (2/20/2026; SQLite's date()
+    can't read it) was replayed before all history, refusing its sale."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, "2026-01-06")
+    with led._conn:
+        led._conn.execute("INSERT INTO trades (symbol, side, quantity, price, executed_at,"
+                          " source) VALUES ('SPY', 'sell', 1, 130.0, '2/20/2026', 'csv')")
+    led.record_trade("SPY", "buy", 1, 90.0, "2026-01-02")    # backdated: replays it all
+    assert led.realized_pnl()["pnl"].tolist() == [pytest.approx(40.0)]   # the Jan 2 lot
+    assert led.position_quantity("SPY") == 1
+    led.close()

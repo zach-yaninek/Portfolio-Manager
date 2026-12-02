@@ -327,20 +327,27 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   *final* close (a missing close is always retried) and, where a final close in it
   changed, downloads that symbol's full history afresh: appending across the
   change lost every dividend and turned splits into crashes, and inferring a
-  rescale from the overlap can't tell a corporate action from a correction. A
-  replacement must span the cached history (start and end within ten days, no big
-  holes), or the old coherent series is kept and the download retried — a short
-  provider response can't erase years. A symbol still holding rows cached before
-  fetch stamps existed is re-downloaded in full, retried until that succeeds. Refreshes run one at a time (a lock across
-  threads and processes), the file is replaced atomically, and an unreadable cache
-  is moved aside and rebuilt.
+  rescale from the overlap can't tell a corporate action from a correction. Full
+  histories are requested from 1900 (yfinance's "max" is a rolling 99-year window,
+  which would shave the oldest `^GSPC` days off one at a time). A replacement must
+  cover the cached history — start within ten days of it, reach its newest final
+  close, and hold every cached final date in between (a few isolated bars the
+  provider dropped aside, never a run of sessions) — or the old coherent series is
+  kept and the download retried: a short or gappy provider response can't erase
+  years. A provider whose history really changed serves the same refused history
+  on every try; once it has for a day, it is accepted (logged) rather than freeze
+  the symbol. A symbol still holding rows cached before fetch stamps existed is
+  re-downloaded in full, retried until that succeeds. Refreshes run one at a time
+  (a lock across threads and processes), the file is replaced atomically, and an
+  unreadable cache is moved aside and rebuilt.
 - **Ledger:** SQLite — `trades` (immutable rows), `lots` (FIFO state), `fills`
   (execution log), `snapshots` (daily portfolio value for the equity curve),
   `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1),
   `settings` (cash, alert preferences, the `trades_version` change counter).
 - **Model artifacts:** jump-model vintages in `data/models/vintages/<ticker>/`: a
-  `settings.txt` marker (λ, halflives, training start, K), one `<Jan 1>.joblib` per
-  yearly fit, and cached online probabilities for completed years (section 13).
+  `settings.txt` marker (λ, halflives, training start, K), one
+  `<Jan 1>.<fingerprint>.joblib` per yearly fit (the fingerprint of the returns it
+  was trained on), and cached online probabilities for completed years (section 13).
   Notebook-fitted `{ticker}_gbt.joblib` forecasters sit in `data/models/`.
 - **Robinhood sync:** the app stays broker-agnostic (no stable public Robinhood API).
   Primary input is CSV/manual entry; the Robinhood MCP (via Claude) can be used to
@@ -735,14 +742,19 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   entered by hand meanwhile makes it stand down instead of booking twice, and cash
   edited meanwhile makes it re-plan the buys it can afford. It books all of an
   alert's legs or none: if a fill-day close is missing it waits for it (up to ten
-  days) rather than book half a rebalance. *Record as
+  days) rather than book half a rebalance, and says so on the Execution page and in
+  the next email. A newer alert's fills queue behind a waiting batch and are booked
+  after it, in the order they were traded. *Record as
   executed* books the fills the Execution page shows — the last alert's orders, the
   same ones the email carried, editable — all or nothing, dated the session they were
   for (editable), with cash moved inside the same transaction, and refused if the
   ledger changed since the page loaded (a double submit or a stale tab; the page's
   version is read before its "already recorded" status). A fill dated before
   trades already recorded is placed by replaying FIFO over the whole history, so
-  lots and realized P&L come out as if it had been entered on time.
+  lots and realized P&L come out as if it had been entered on time (one dated the
+  same day as the latest trade simply appends). Trade dates are stored in ISO form,
+  whatever a file or form used (a spreadsheet's 2/20/2026 is Feb 20), so every
+  date comparison and replay puts them in the right order.
   Those orders stay on the page after quieter closes until they're recorded or a
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, expired, or recomputed and not emailed).

@@ -719,3 +719,77 @@ def test_an_identical_recompute_shares_the_delivery(outbox, monkeypatch):
     jobs.run_daily(svc, now=et("2026-11-09 17:00"))                  # retry succeeds
     st = load_state()
     assert st["last_report_meta"]["email"] == "sent" and st["last_alert"]["email"] == "sent"
+
+
+def _bull_then_bear_ledger():
+    from core.portfolio import Ledger
+    svc = FakeServices(regime_path(["bull"] * 7 + ["bear"] * 3), upto=5)  # through Mon 11-09
+    svc.ledger = Ledger(":memory:")
+    svc.ledger.record_trade("TLT", "buy", 20, 85.0, "2026-10-01")
+    svc.ledger.set_cash(500.0)
+    svc.ledger.set_setting("auto_record_fills", "1")
+    return svc
+
+
+def _without_tuesdays_spy_close(monkeypatch, svc):
+    real, gap = svc.close_prices, {"on": True}
+
+    def closes():
+        out = real()
+        if gap["on"]:
+            out.loc[pd.Timestamp("2026-11-10"), "SPY"] = float("nan")
+        return out
+    monkeypatch.setattr(svc, "close_prices", closes)
+    return gap
+
+
+def _auto_days(svc):
+    return sorted({r["executed_at"] for r in svc.ledger._conn.execute(
+        "SELECT executed_at FROM trades WHERE source = 'auto'")})
+
+
+def test_a_waiting_batch_keeps_its_place_ahead_of_a_newer_alert(outbox, monkeypatch):
+    """Verification of review round 5: Monday's alert waited for Tuesday's
+    missing SPY close; Wednesday's urgent alert then replaced it, so Monday's
+    fills were never booked while the page still said "waiting". The newer
+    alert's fills now queue behind it, and both are booked in order."""
+    svc = _bull_then_bear_ledger()
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["kind"] == "rebalance"  # alert A
+    gap = _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7                                       # the Mac slept through Tuesday
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["kind"] == "urgent"     # alert B
+    st = load_state()
+    assert st["pending_fills"]["alert_session"] == "2026-11-09"
+    assert [b["alert_session"] for b in st["queued_fills"]] == ["2026-11-11"]
+    assert st["last_auto_record"]["waiting"] == "no final 2026-11-10 close yet for SPY"
+    assert any("waiting to book the 2026-11-09 alert" in n for n in st["last_report"]["notes"])
+    gap["on"] = False                                 # Tuesday's close arrives
+    svc.pos = 8
+    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
+    assert _auto_days(svc) == ["2026-11-10", "2026-11-12"]    # A, then B on top of it
+    st = load_state()
+    assert "pending_fills" not in st and "queued_fills" not in st
+    assert st["last_auto_record"]["alert_session"] == "2026-11-11"
+    notes = " ".join(st["last_report"]["notes"])
+    assert "from the 2026-11-09 alert" in notes and "from the 2026-11-11 alert" in notes
+    svc.ledger.close()
+
+
+def test_a_newer_alert_sent_from_the_queue_also_waits_its_turn(outbox, monkeypatch):
+    """The same, with the newer alert's email queued Wednesday and sent by
+    Thursday morning's catch-up: it must not replace the waiting batch."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    gap = _without_tuesdays_spy_close(monkeypatch, svc)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                 # B queued
+    jobs.run_daily(svc, now=et("2026-11-12 09:00"))                 # B sent
+    st = load_state()
+    assert st["pending_fills"]["alert_session"] == "2026-11-09"
+    assert [b["alert_session"] for b in st["queued_fills"]] == ["2026-11-11"]
+    gap["on"] = False
+    svc.pos = 8
+    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
+    assert _auto_days(svc) == ["2026-11-10", "2026-11-12"]
+    svc.ledger.close()

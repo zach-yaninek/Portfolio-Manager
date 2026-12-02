@@ -9,6 +9,7 @@ adjusted (yfinance auto_adjust).
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
 import os
 import threading
@@ -28,6 +29,11 @@ MARKET_TZ = "America/New_York"
 # A daily bar fetched at or after this time (ET) on its own date — or any time
 # later — is that session's close. Earlier fetches are the live intraday quote.
 FINAL_AFTER = pd.Timedelta(hours=16, minutes=15)
+# A full history is requested from a fixed date before any Yahoo daily bar:
+# yfinance's period="max" is a rolling 99-year window, so a long series
+# (^GSPC from 1927) would lose its oldest day each day, and no "full" download
+# would cover the cached history any more (see _covering).
+FULL_HISTORY_START = "1900-01-01"
 
 
 def _download(symbols: list[str], threads: bool, span: dict) -> pd.DataFrame:
@@ -70,7 +76,7 @@ def fetch_history(symbols: list[str], start: str | None = None) -> pd.DataFrame:
     error can't silently drop a series from the cache.
     """
     # yfinance defaults to 1 month when start is omitted; new symbols need it all
-    span = {"start": start} if start else {"period": "max"}
+    span = {"start": start or FULL_HISTORY_START}
     out = _download(symbols, threads=True, span=span)
     for _ in range(2):
         missing = sorted(set(symbols) - set(out["symbol"]))
@@ -164,41 +170,113 @@ def _changed_history(cache: pd.DataFrame, fresh: pd.DataFrame) -> list[str]:
     return sorted(both.loc[changed, "symbol"].unique())
 
 
-def _covering(replacement: pd.DataFrame, cache: pd.DataFrame) -> pd.DataFrame:
-    """The part of a full-history download that may replace the cache: only
-    symbols whose download spans their cached history (start and end within
-    ten days, no big holes). A truncated or gappy response for a symbol is
-    dropped — its old, coherent rows stay and the download is retried."""
+REPLACE_SLACK = pd.Timedelta(days=10)       # a full history may start this much later
+PERSISTENT_AFTER = pd.Timedelta(hours=20)   # the same refused history this long: accepted
+
+
+def _utcnow() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC")
+
+
+def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> pd.DataFrame:
+    """The part of a full-history download that may replace the cache.
+
+    A symbol's download replaces its cached rows only if it covers them: it
+    starts within ten days of the cached history, reaches the newest cached
+    final close, and holds every cached final date in between — a few isolated
+    bars the provider dropped aside, never a run of sessions. Otherwise the
+    old, coherent rows stay and the symbol is downloaded again on the next
+    refresh. A provider whose history really changed (it now starts later, or
+    dropped bars for good) serves the same history every time: once it has
+    done so for a day, that history is accepted rather than freeze the symbol.
+    ``memory`` (symbol -> the refused shape and when it was first seen) is
+    updated in place.
+    """
     if replacement.empty:
         return replacement
     keep = []
-    slack = pd.Timedelta(days=10)
+    now = _utcnow()
+    final = cache[final_mask(cache).to_numpy()]
     for sym, rows in replacement.groupby("symbol"):
-        cached = cache[cache["symbol"] == sym]
+        cached = final[final["symbol"] == sym]
         if cached.empty:
             keep.append(sym)
+            memory.pop(sym, None)
             continue
-        first, last = rows["date"].min(), rows["date"].max()
-        span = cached[(cached["date"] >= first) & (cached["date"] <= last)]
-        if (first <= cached["date"].min() + slack and last >= cached["date"].max() - slack
-                and len(rows) >= 0.98 * len(span)):
-            keep.append(sym)
+        first, last, newest = rows["date"].min(), rows["date"].max(), cached["date"].max()
+        if last < newest:
+            # short at the end: the cache doesn't move while this is refused,
+            # so a later download reaches it — never accepted as is
+            log.warning("full history for %s ends %s, before the newest cached close %s: "
+                        "keeping the cache, will retry", sym, last.date(), newest.date())
+            continue
+        inside = cached.loc[cached["date"] >= first, "date"].sort_values()
+        absent = (~inside.isin(rows["date"])).to_numpy()
+        missing, run = int(absent.sum()), _longest_run(absent)
+        oldest = cache.loc[cache["symbol"] == sym, "date"].min()
+        if first > oldest + REPLACE_SLACK:
+            problem = f"starts {first.date()}, after the cached history ({oldest.date()})"
+        elif run > 1 or missing > max(2, 0.002 * len(inside)):
+            problem = f"lacks {missing} cached sessions (up to {run} in a row)"
         else:
-            log.warning("full history for %s covers %s..%s (%d rows) but the cache holds "
-                        "%s..%s (%d rows): keeping the cache, will retry", sym,
-                        first.date(), last.date(), len(rows), cached["date"].min().date(),
-                        cached["date"].max().date(), len(cached))
+            keep.append(sym)
+            memory.pop(sym, None)
+            continue
+        shape, seen = f"{first.date()}|{missing}", memory.get(sym)
+        if seen and seen["shape"] == shape and now - pd.Timestamp(seen["since"]) >= PERSISTENT_AFTER:
+            log.warning("full history for %s %s, as it has since %s: accepting the "
+                        "provider's history", sym, problem, seen["since"][:16])
+            keep.append(sym)
+            memory.pop(sym)
+            continue
+        if not seen or seen["shape"] != shape:
+            memory[sym] = {"shape": shape, "since": now.isoformat()}
+        log.warning("full history for %s %s: keeping the cache, will retry", sym, problem)
     return replacement[replacement["symbol"].isin(keep)]
+
+
+def _longest_run(flags) -> int:
+    best = run = 0
+    for flag in flags:
+        run = run + 1 if flag else 0
+        best = max(best, run)
+    return best
+
+
+def _memory_path(cache_path: Path) -> Path:
+    return cache_path.with_name(cache_path.stem + ".coverage.json")
+
+
+def _read_memory(cache_path: Path) -> dict:
+    try:
+        return json.loads(_memory_path(cache_path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_memory(memory: dict, cache_path: Path) -> None:
+    path = _memory_path(cache_path)
+    if not memory:
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(memory, sort_keys=True))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     cache = _read_cache(cache_path)
+    memory = None
     if cache is None or cache.empty:
         merged = _stamped(fetch_history(symbols))
     else:
         if "fetched_at" not in cache:
             cache = cache.assign(fetched_at=pd.Series(pd.NaT, index=cache.index,
                                                       dtype="datetime64[ns, UTC]"))
+        memory = _read_memory(cache_path)   # refused full downloads, by symbol
         present = set(cache["symbol"])
         # full history for new symbols, and for any symbol still holding rows
         # cached before fetch stamps existed (appended across dividend
@@ -225,6 +303,8 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
                 fresh = _stamped(fetch_history(
                     incremental, start=(start - OVERLAP).strftime("%Y-%m-%d")))
                 changed = _changed_history(cache, fresh)
+                for sym in set(fresh["symbol"]) - set(changed):
+                    memory.pop(sym, None)       # the provider agrees with the cache again
                 if changed:
                     log.info("history changed for %s (dividend, split or correction): "
                              "downloading it afresh", ", ".join(changed))
@@ -232,7 +312,7 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
                     # until a full download lands, keep the old rows as they
                     # are: never append the new basis onto the old one
                     fresh = fresh[~fresh["symbol"].isin(changed)]
-        replacements = [_covering(r, cache) for r in replacements]
+        replacements = [_covering(r, cache, memory) for r in replacements]
         replaced = set().union(*(set(r["symbol"]) for r in replacements)) if replacements \
             else set()
         frames = [cache[~cache["symbol"].isin(replaced)], fresh, *replacements]
@@ -246,6 +326,8 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     _write_cache(merged, cache_path)
+    if memory is not None:
+        _write_memory(memory, cache_path)
     return merged
 
 
