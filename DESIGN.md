@@ -764,7 +764,7 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   down for is noted in the next report and listed on the Execution page (which
   doesn't pre-select orders auto-record is set to book), and one it leaves to you
   is emailed, even on a quiet day — kept pending until an email carrying it is
-  sent or queued. *Record as
+  sent (a queued email that is displaced or expires leaves it pending). *Record as
   executed* books the fills the Execution page shows — the last alert's orders, the
   same ones the email carried, editable — all or nothing, dated the session they were
   for (editable), with cash moved inside the same transaction, and refused if the
@@ -778,8 +778,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   a month name and a year; a day-first, dotted or year-less date (even one with a
   time) is refused rather than guessed. So every date comparison and replay puts them in the right order.
   Dates older versions stored as given are rewritten in ISO once, when the ledger
-  opens (in one transaction), so a Robinhood import's replaced range and every
-  date comparison see them. A replay orders fills by day and, where it is known,
+  opens, and lots and realized P&L are rebuilt in true date order in the same
+  transaction (older code paired lots in the raw text's order, 1/5/2026 before
+  12/15/2025); a history that can't replay keeps them, and every fill replays until
+  it can. So a Robinhood import's replaced range and every date comparison see
+  them. A replay orders fills by day and, where it is known,
   by time; a fill without a time is placed at its day's start if a buy and at its
   end if a sale. Every write that plans against the ledger (fills, imports, a
   sync) takes the write lock before it reads.

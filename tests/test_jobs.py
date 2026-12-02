@@ -1053,3 +1053,44 @@ def test_a_restart_after_a_crash_recognizes_a_booked_batch(outbox, monkeypatch):
     assert svc.ledger._conn.execute("SELECT COUNT(*) FROM trades WHERE source = 'auto'"
                                     " AND executed_at = '2026-11-10'").fetchone()[0] == 2
     svc.ledger.close()
+
+
+def test_a_notice_whose_queued_email_is_displaced_goes_out_later(outbox, monkeypatch):
+    """Check of the review-4 fix (P2): a notice that a batch was left to you
+    was dropped as soon as its email was queued, so when that queued email was
+    displaced (or expired) the instruction never reached you."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert, emailed
+    svc.ledger.record_trades([("SPY", "buy", 1, 690.0, "2026-11-10")])  # by hand: left to you
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    svc.pos = 6
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                   # its email is queued
+    st = load_state()
+    assert st["pending_email"]["subject"].startswith("[PFM] Update for 2026-11-10")
+    st["pending_email"] = {**st["pending_email"], "report_id": "another",   # displaced
+                           "subject": "[PFM] URGENT: something else", "kind": "urgent"}
+    state_mod.save_state(st)
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # SMTP is back
+    assert any(subject.startswith("[PFM] Update for 2026-11-11") for subject in outbox)
+    assert any("didn't book the 2026-11-09 alert" in n
+               for n in load_state()["last_report"]["notes"])
+    assert "auto_record_unreported" not in load_state()
+    svc.ledger.close()
+
+
+def test_a_notice_whose_queued_email_goes_out_is_not_sent_twice(outbox, monkeypatch):
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.ledger.record_trades([("SPY", "buy", 1, 690.0, "2026-11-10")])
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    svc.pos = 6
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                   # queued
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # the queued one goes
+    assert [s for s in outbox if s.startswith("[PFM] Update")] \
+        == [next(s for s in outbox if s.startswith("[PFM] Update for 2026-11-10"))]
+    st = load_state()
+    assert "auto_record_unreported" not in st and "attention_in_flight" not in st
+    assert not any("didn't book" in n for n in st["last_report"]["notes"])
+    svc.ledger.close()

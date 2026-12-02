@@ -555,7 +555,7 @@ def test_an_import_takes_the_write_lock_before_it_plans(tmp_path, monkeypatch):
     path = tmp_path / "ledger.sqlite"
     led = Ledger(path)
     led.record_trade("SPY", "buy", 1, 100.0, "2026-01-05")
-    real, blocked = led._latest_stamp, []
+    real, blocked = led._latest_slot, []
 
     def another_process_writes_meanwhile():
         other = sqlite3.connect(path, timeout=0.1)
@@ -567,8 +567,70 @@ def test_an_import_takes_the_write_lock_before_it_plans(tmp_path, monkeypatch):
         finally:
             other.close()
         return real()
-    monkeypatch.setattr(led, "_latest_stamp", another_process_writes_meanwhile)
+    monkeypatch.setattr(led, "_latest_slot", another_process_writes_meanwhile)
     led.import_trades(pd.DataFrame([{"symbol": "SPY", "side": "sell", "quantity": 1,
                                      "price": 120.0, "executed_at": "2026-01-08"}]))
     assert blocked == [True]
+    led.close()
+
+
+def _older_versions_ledger(tmp_path, trades, lots=(), realized=()):
+    """A ledger file as the pre-PR code left it: dates stored as given, and
+    lots/realized P&L from its raw-text FIFO order."""
+    import sqlite3
+    path = tmp_path / "ledger.sqlite"
+    Ledger(path).close()
+    raw = sqlite3.connect(path)
+    raw.executemany("INSERT INTO trades (id, symbol, side, quantity, price, executed_at, source)"
+                    " VALUES (?, 'SPY', ?, ?, ?, ?, 'csv')", trades)
+    raw.executemany("INSERT INTO lots (trade_id, symbol, quantity_open, quantity_remaining,"
+                    " price, opened_at) VALUES (?, 'SPY', ?, ?, ?, ?)", lots)
+    raw.executemany("INSERT INTO realized (symbol, quantity, open_price, close_price, opened_at,"
+                    " closed_at, pnl, term) VALUES ('SPY', ?, ?, ?, ?, ?, ?, ?)", realized)
+    raw.commit()
+    raw.close()
+    return path
+
+
+def test_re_dating_at_open_also_repairs_fifo_built_by_older_code(tmp_path):
+    """Check of the review-4 fix (P1): older code ran FIFO in raw-text order
+    (1/5/2026 before 12/15/2025), so the Dec 20 sale took the Jan 5 lot (-$90).
+    Before the re-dating, such rows sent the next fill through a replay that
+    repaired this; re-dating at open removed that, so it never was."""
+    path = _older_versions_ledger(
+        tmp_path,
+        trades=[(1, "buy", 1, 100.0, "12/15/2025"), (2, "sell", 1, 110.0, "12/20/2025"),
+                (3, "buy", 1, 200.0, "1/5/2026")],
+        lots=[(3, 1, 0, 200.0, "1/5/2026"), (1, 1, 1, 100.0, "12/15/2025")],
+        realized=[(1, 200.0, 110.0, "1/5/2026", "12/20/2025", -90.0, "short")])
+    led = Ledger(path)
+    assert led.realized_pnl()["pnl"].tolist() == [pytest.approx(10.0)]   # the Dec 15 lot
+    led.record_trade("SPY", "buy", 1, 300.0, "2026-11-10")
+    assert led.positions().set_index("symbol").loc["SPY", "avg_cost"] == pytest.approx(250.0)
+    led.close()
+
+
+def test_a_re_dated_history_that_cant_replay_keeps_every_fill_on_the_replay_path(tmp_path):
+    path = _older_versions_ledger(   # older code took this sale from the later buy
+        tmp_path, trades=[(1, "buy", 1, 100.0, "3/10/2026"), (2, "sell", 1, 110.0, "3/5/2026")])
+    led = Ledger(path)
+    assert led.get_setting("needs_replay") == "1"
+    with pytest.raises(ValueError, match="recorded out of order"):
+        led.record_trade("SPY", "buy", 1, 120.0, "2026-11-10")
+    led.close()
+
+
+def test_a_timed_sale_after_an_untimed_one_is_placed_as_a_replay_would():
+    """Check of the review-4 fix (P2): a replay puts an untimed sale at the end
+    of its day, but a timed sale recorded after it was still appended after
+    it, so the next replay moved gains between tax terms."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, "2024-01-02")              # long-term
+    led.record_trade("SPY", "buy", 1, 150.0, "2026-11-02")              # short-term
+    led.record_trade("SPY", "sell", 1, 200.0, "2026-11-10")             # untimed: end of day
+    led.record_trade("SPY", "sell", 1, 180.0, "2026-11-10T10:00:00")
+    booked = led.realized_pnl().groupby("term")["pnl"].sum().to_dict()
+    led.rebuild()
+    assert led.realized_pnl().groupby("term")["pnl"].sum().to_dict() == booked
+    assert booked == {"long": pytest.approx(80.0), "short": pytest.approx(50.0)}
     led.close()

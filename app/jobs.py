@@ -139,6 +139,13 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
     if queued is not None and (queued is message or _supersedes(message, queued)):
         state.pop("pending_email", None)
     _mark_email(state, message, "sent")
+    flight = state.get("attention_in_flight") or {}
+    if message.get("report_id") and flight.get("report_id") == message["report_id"]:
+        # the report carrying what needed you has reached you at last
+        state["emailed_attention"] = sorted(
+            set(state.get("emailed_attention", [])) | set(flight["keys"]))
+        _carried(state, flight["keys"])
+        state.pop("attention_in_flight")
     fills = message.get("fills")
     if fills and now <= datetime.fromisoformat(message["deadline"]):
         _arm_fills(state, fills)
@@ -291,6 +298,16 @@ def _booked_key(alert: str) -> str:
     """The ledger setting that says auto-record booked this alert's fills —
     written in the booking's own transaction."""
     return f"auto_record_booked:{alert}"
+
+
+def _carried(state: dict, keys) -> None:
+    """Outcomes that needed you, now delivered by email: no longer pending."""
+    left = [o for o in state.get("auto_record_unreported", [])
+            if f"auto-record:{o['alert_session']}" not in keys]
+    if left:
+        state["auto_record_unreported"] = left
+    else:
+        state.pop("auto_record_unreported", None)
 
 
 def _left_to_you(outcome: dict) -> bool:
@@ -628,9 +645,14 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         queued = (state.get("pending_email") or {}).get("report_id") == report_id
         if not emailed and queued:
             _mark_email(state, state["pending_email"], "queued")
-        if emailed or queued:
+        if emailed:
             told = attention
-            state.pop("auto_record_unreported", None)   # what needed you went with it
+            _carried(state, attention)                  # what needed you went with it
+            state.pop("attention_in_flight", None)
+        elif queued:
+            # what needs you goes when this does (_deliver); displaced or
+            # expired instead, it is still pending and the next report sends it
+            state["attention_in_flight"] = {"report_id": report_id, "keys": attention}
     if not may_send and not recompute:   # no email to wait for: the dashboard told you
         state.pop("auto_record_unreported", None)
     if told:

@@ -199,18 +199,22 @@ def _day_of(value) -> str | None:
     return stamp[:10] if stamp else None
 
 
-def _replay_key(row) -> tuple:
-    """Where a recorded trade falls in a replay: by day, then by time where it
-    is known. An untimed trade can't be placed among timed ones, so a buy
-    without a time opens its day and a sale without one closes it (FIFO then
-    can't go short, and a sale still takes the oldest lots), ties by id."""
-    stamp = _stored_when(row["executed_at"]) or ""
+def _slot(stamp: str, side: str) -> tuple:
+    """Where a trade falls within its day in a replay: by time where it is
+    known. An untimed trade can't be placed among timed ones, so a buy without
+    a time opens its day and a sale without one closes it (FIFO then can't go
+    short, and a sale still takes the oldest lots)."""
     clock = stamp[11:]
     if clock:
-        slot = (1, clock, row["side"] != "buy")
-    else:
-        slot = (0 if row["side"] == "buy" else 2, "", False)
-    return (stamp[:10], slot, row["id"])
+        return (1, clock, side != "buy")
+    return (0 if side == "buy" else 2, "", False)
+
+
+def _replay_key(row) -> tuple:
+    """Where a recorded trade falls in a replay: its day, its slot in the day
+    (see _slot), then the order it was recorded in."""
+    stamp = _stored_when(row["executed_at"]) or ""
+    return (stamp[:10], _slot(stamp, row["side"]), row["id"])
 
 
 def _clean_trade(symbol, side, quantity, price, executed_at) -> tuple:
@@ -306,12 +310,26 @@ class Ledger:
             return
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            rewrote = False
             for table, column, row_id, value in odd():   # again, under the write lock
                 stamp = _stored_when(value)
                 if stamp is not None:
                     self._conn.execute(
                         f"UPDATE {table} SET {column} = ? WHERE id = ?",
                         (stamp, row_id))
+                    rewrote = True
+            if rewrote:
+                # older code ran FIFO in the raw text's order (1/5/2026 before
+                # 12/15/2025), so its lots and realized P&L may pair the wrong
+                # sales and buys: rebuild them in true date order. A history
+                # that can't replay keeps them, and every fill replays until it can
+                self._conn.execute("SAVEPOINT redate")
+                try:
+                    self._replay()
+                except OversellError:
+                    self._conn.execute("ROLLBACK TO redate")
+                    self._write_setting("needs_replay", "1")
+                self._conn.execute("RELEASE redate")
         except Exception:
             self._conn.rollback()
             raise
@@ -398,16 +416,16 @@ class Ledger:
                                  else f"{what}: {exc}") from exc
         if not clean:
             return []
-        # whole stamps, as FIFO orders lots: a date-only stamp sorts before
-        # that day's timed ones, so it can't simply follow them
-        stamps = [at for *_, at in clean]
-        latest = self._latest_stamp()
-        # a row stored before dates were normalized sits in FIFO's lot order by
-        # its raw text until a replay re-dates it: never append next to one
-        legacy = self._conn.execute(
-            "SELECT 1 FROM trades WHERE date(executed_at) IS NULL LIMIT 1").fetchone()
-        if (not legacy and stamps == sorted(stamps)
-                and (latest is None or stamps[0] >= latest)):
+        # in the replay's own order (day, then slot: see _slot), rows that
+        # fall after every recorded trade simply append; anything else replays
+        keys = [(at[:10], _slot(at, side)) for _sym, side, _qty, _px, at in clean]
+        tail = self._latest_slot()
+        # a raw date, or a history re-dated at open that couldn't replay,
+        # keeps every fill on the replay path until a replay succeeds
+        replay_first = self._conn.execute(
+            "SELECT 1 FROM trades WHERE date(executed_at) IS NULL UNION ALL"
+            " SELECT 1 FROM settings WHERE key = 'needs_replay' LIMIT 1").fetchone()
+        if not replay_first and keys == sorted(keys) and (tail is None or keys[0] >= tail):
             return [self._insert_trade(*row, source) for row in clean]
         ids = []
         for symbol, side, quantity, price, executed_at in clean:
@@ -446,22 +464,16 @@ class Ledger:
             held[r["symbol"]] = have + (r["quantity"] if r["side"] == "buy" else -r["quantity"])
         return True
 
-    def _latest_stamp(self) -> str | None:
-        """The newest executed_at, compared as FIFO orders lots (whole ISO
-        stamps); rows stored before dates were normalized (2/20/2026) count
-        as their normalized stamp."""
-        row = self._conn.execute(
-            "SELECT MAX(executed_at) AS d FROM trades WHERE date(executed_at) IS NOT NULL"
-        ).fetchone()
-        latest = row["d"]
-        for r in self._conn.execute(
-                "SELECT executed_at FROM trades WHERE date(executed_at) IS NULL"):
-            stamp = _stored_when(r["executed_at"])
-            if stamp is None:
-                continue
-            if latest is None or stamp > latest:
-                latest = stamp
-        return latest
+    def _latest_slot(self) -> tuple | None:
+        """Where the last recorded trade falls in a replay: (day, slot)."""
+        day = self._conn.execute(
+            "SELECT MAX(date(executed_at)) AS d FROM trades").fetchone()["d"]
+        if day is None:
+            return None
+        return max((day, _slot(_stored_when(r["executed_at"]) or day, r["side"]))
+                   for r in self._conn.execute(
+                       "SELECT executed_at, side FROM trades WHERE date(executed_at) = ?",
+                       (day,)))
 
     def _insert_trade(self, symbol, side, quantity, price, executed_at, source) -> int:
         """record_trade without the commit (lets callers batch atomically)."""
@@ -569,6 +581,7 @@ class Ledger:
             "SELECT id, symbol, side, quantity, price, executed_at FROM trades").fetchall()
         # in execution order: by day, by time where it is known (see _replay_key)
         rows.sort(key=_replay_key)
+        self._conn.execute("DELETE FROM settings WHERE key = 'needs_replay'")
         for r in rows:
             # lots and realized P&L are dated with the normalized stamp: FIFO
             # orders lots by it, and a raw 3/5/2026 would sort before 2026-...
@@ -670,7 +683,7 @@ class Ledger:
             except ValueError as exc:  # name the file's row, so it can be fixed
                 raise ValueError(f"row {n} ({r.symbol} {r.side} {r.quantity} on "
                                  f"{r.executed_at}): {exc}. Nothing was imported.") from exc
-        rows.sort(key=lambda row: (row[4], row[1] != "buy"))
+        rows.sort(key=lambda row: (row[4][:10], _slot(row[4], row[1])))   # the replay's order
         # all or nothing: a bad row must not leave the rows before it booked
         # (re-importing the corrected file would then double count them); and
         # the write lock before _insert_rows reads what it appends after
