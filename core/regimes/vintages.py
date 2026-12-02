@@ -92,12 +92,20 @@ class VintageStore:
             return False
         return marker == self.key
 
-    def get(self, boundary: pd.Timestamp) -> AssetRegimeModel | None:
+    def get(self, boundary: pd.Timestamp, trained_on: str | None = None
+            ) -> AssetRegimeModel | None:
+        """The vintage for ``boundary`` — if it was fitted on the returns
+        ``trained_on`` fingerprints (else it's stale: a corrected or re-based
+        price history must refit it, as a backtest on that history would)."""
         if not self._check():
             return None
         path = self.dir / f"{boundary.date()}.joblib"
         if not path.exists():
             return None
+        if trained_on is not None:
+            stamp = self.dir / f"{boundary.date()}.trained"
+            if not stamp.exists() or stamp.read_text() != trained_on:
+                return None
         try:
             return joblib.load(path)
         except Exception:  # corrupt, or pickled by an incompatible library version
@@ -110,11 +118,15 @@ class VintageStore:
         """Forget every vintage and cached segment of this series."""
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def put(self, boundary: pd.Timestamp, model: AssetRegimeModel) -> None:
+    def put(self, boundary: pd.Timestamp, model: AssetRegimeModel,
+            trained_on: str | None = None) -> None:
         if not self._check():
             self.dir.mkdir(parents=True, exist_ok=True)
             _atomic_write(self.dir / "settings.txt", lambda p: p.write_text(self.key))
         _atomic_write(self.dir / f"{boundary.date()}.joblib", lambda p: joblib.dump(model, p))
+        if trained_on is not None:   # written after the model: a crash in between reads stale
+            _atomic_write(self.dir / f"{boundary.date()}.trained",
+                          lambda p: p.write_text(trained_on))
 
     def segment(self, boundary: pd.Timestamp, fingerprint: str) -> pd.DataFrame | None:
         if not self._check():
@@ -158,14 +170,15 @@ def stitched_probs(
         train = returns.loc[: start - pd.Timedelta(days=1)]
         if len(train) < min_history:
             continue
-        model = store.get(start) if store is not None else None
+        trained_on = _fingerprint(train) if store is not None else None
+        model = store.get(start, trained_on) if store is not None else None
         if model is None:
             if not fit_missing:
                 return None
             model = AssetRegimeModel(jump_penalty=cfg.jump_penalty, n_regimes=cfg.n_regimes,
                                      halflives=cfg.feature_halflives).fit(train)
             if store is not None:
-                store.put(start, model)
+                store.put(start, model, trained_on)
         window = returns.loc[: end - pd.Timedelta(days=1)]
         completed = end <= returns.index[-1]
         fp = _fingerprint(window) if (store is not None and completed) else None

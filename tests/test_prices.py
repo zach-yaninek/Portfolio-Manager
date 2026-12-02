@@ -112,22 +112,32 @@ def _rows(dates, closes, fetched):
                          "fetched_at": pd.Timestamp(fetched, tz="UTC")})
 
 
+def _provider(monkeypatch, rows):
+    calls = []
+
+    def fetch(symbols, start=None):
+        calls.append(start)
+        return rows if start is None else rows[rows["date"] >= pd.Timestamp(start)]
+    monkeypatch.setattr(prices, "fetch_history", fetch)
+    return calls
+
+
 def test_a_dividend_is_not_lost_when_yahoo_back_adjusts_history(tmp_path, monkeypatch):
     """yfinance rescales every earlier price for each new dividend. The cache
     used to append the re-fetched window to rows on the old basis, so the day
     before the ex-date showed a spurious drop that cancelled the dividend.
-    Now the cached history is re-based where final rows disagree."""
+    A changed final close in the re-fetched window now re-downloads the
+    symbol's full history."""
     cache = tmp_path / "prices.parquet"
     old_days = pd.bdate_range("2026-10-01", "2026-11-20")
-    old = _rows(old_days, [100.0] * len(old_days), "2026-11-21 00:00")
-    old.to_parquet(cache)
+    _rows(old_days, [100.0] * len(old_days), "2026-11-21 00:00").to_parquet(cache)
     # Nov 24 ex-date, 1% dividend: Yahoo now serves every earlier close x0.99
-    window = pd.bdate_range("2026-11-10", "2026-11-25")
-    closes = [99.0 if d < pd.Timestamp("2026-11-24") else 100.0 for d in window]
-    monkeypatch.setattr(prices, "fetch_history",
-                        lambda symbols, start=None: _rows(window, closes, "2026-11-25 22:00")
-                        .loc[lambda f: f["date"] >= pd.Timestamp(start)])
+    days = pd.bdate_range("2026-10-01", "2026-11-25")
+    calls = _provider(monkeypatch, _rows(
+        days, [99.0 if d < pd.Timestamp("2026-11-24") else 100.0 for d in days],
+        "2026-11-25 22:00"))
     prices.update_price_cache(["BIL"], cache)
+    assert calls[-1] is None                                          # history afresh
     close = prices.load_close_prices(cache)["BIL"]
     rets = close.pct_change().dropna()
     assert rets.loc["2026-11-24"] == pytest.approx(100 / 99 - 1)      # the dividend
@@ -160,3 +170,64 @@ def test_a_failed_write_leaves_the_previous_cache_intact(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert pd.read_parquet(cache)["close"].tolist() == [99.0]
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_a_one_off_correction_is_refetched_not_extrapolated(tmp_path, monkeypatch):
+    """Review round 4: rescaling all history by the newest overlap ratio
+    turned a single corrected close ($100 -> $105) into a 4.76% seam."""
+    cache = tmp_path / "prices.parquet"
+    old_days = pd.bdate_range("2026-10-01", "2026-11-20")
+    _rows(old_days, [100.0] * len(old_days), "2026-11-21 00:00").to_parquet(cache)
+    days = pd.bdate_range("2026-10-01", "2026-11-25")
+    # the newest cached close is the one corrected
+    provider = _rows(days, [105.0 if d == pd.Timestamp("2026-11-20") else 100.0
+                            for d in days], "2026-11-25 22:00")
+    _provider(monkeypatch, provider)
+    prices.update_price_cache(["BIL"], cache)
+    close = prices.load_close_prices(cache)["BIL"]
+    assert close.tolist() == provider["close"].tolist()              # no seam, no rescale
+
+
+def test_a_missing_final_close_is_fetched_even_with_todays_partial_cached(
+        tmp_path, monkeypatch):
+    """Review round 4: Monday final, Tuesday and Wednesday cached intraday —
+    daytime refreshes skipped the provider because today's row existed."""
+    cache = tmp_path / "prices.parquet"
+    pd.concat([_rows(["2026-11-23"], [100.0], "2026-11-23 22:00"),
+               _rows(["2026-11-24"], [101.0], "2026-11-24 19:00"),     # 14:00 ET: partial
+               _rows(["2026-11-25"], [102.0], "2026-11-25 15:00")]     # 10:00 ET: partial
+              ).to_parquet(cache)
+    wed_11 = _ts("2026-11-25 11:00")
+    monkeypatch.setattr(prices.pd.Timestamp, "now", classmethod(
+        lambda cls, tz=None: wed_11.tz_convert(tz) if tz else wed_11.tz_localize(None)))
+    calls = _provider(monkeypatch, _rows(["2026-11-24"], [101.5], "2026-11-25 16:00"))
+    prices.update_price_cache(["BIL"], cache)
+    assert calls and calls[0] is not None                             # it asked
+    assert prices.load_close_prices(cache, final_only=True, now=wed_11)["BIL"].tolist() \
+        == [100.0, 101.5]
+
+
+def test_a_symbol_whose_migration_download_failed_stays_pending(tmp_path, monkeypatch):
+    """Review round 4: when the one-time full download failed for one symbol,
+    its unstamped history was later refreshed incrementally, keeping old
+    artificial jumps. It is now retried in full until it succeeds."""
+    cache = tmp_path / "prices.parquet"
+    stamped = _rows(["2026-11-20"], [100.0], "2026-11-21 00:00").assign(symbol="AAA")
+    legacy = _rows(["2026-11-19", "2026-11-20"], [50.0, 25.0], "2026-11-21 00:00") \
+        .assign(symbol="BBB", fetched_at=pd.NaT)
+    pd.concat([stamped, legacy]).to_parquet(cache)
+    starts = {}
+
+    def flaky(symbols, start=None):
+        for s in symbols:
+            starts.setdefault(s, []).append(start)
+        if start is None and len(starts["BBB"]) == 1:
+            return _rows([], [], "2026-11-21 00:00")                   # BBB's download fails
+        return pd.concat([_rows(["2026-11-19", "2026-11-20"], [100.0, 100.0],
+                                "2026-11-21 00:00").assign(symbol=s) for s in symbols])
+    monkeypatch.setattr(prices, "fetch_history", flaky)
+    prices.update_price_cache(["AAA", "BBB"], cache)
+    prices.update_price_cache(["AAA", "BBB"], cache)
+    assert starts["BBB"] == [None, None]                              # full, then full again
+    bbb = pd.read_parquet(cache).query("symbol == 'BBB'")
+    assert bbb["close"].tolist() == [100.0, 100.0] and bbb["fetched_at"].notna().all()

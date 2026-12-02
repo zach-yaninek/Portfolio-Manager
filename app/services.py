@@ -37,7 +37,6 @@ from core.data import (
     daily_returns,
     final_mask,
     load_close_prices,
-    risk_free_rate,
     update_price_cache,
 )
 from core.estimates import (
@@ -232,10 +231,13 @@ class Services:
         return self._cached("returns", lambda: daily_returns(self.close_prices()))
 
     def rf_annual(self) -> float:
+        """The T-bill yield from a *final* quote on or before the signal
+        session — never the next morning's partial row."""
         try:
-            return risk_free_rate(PRICES_PATH, self.cfg.risk_free_symbol)
+            series = self.close_prices()[self.cfg.risk_free_symbol].dropna()
         except (KeyError, FileNotFoundError):
             return 0.0
+        return float(series.iloc[-1]) / 100.0 if len(series) else 0.0
 
     def rf_daily(self) -> float:
         return (1 + self.rf_annual()) ** (1 / TRADING_DAYS) - 1
@@ -249,7 +251,10 @@ class Services:
         optimizer's universe (which includes every held position it sizes).
         Holdings outside the strategy are never priced into orders, so a halt
         or missing quote there must not hold back the alert."""
-        symbols = set(self.model_symbols()) | {self.cfg.market_symbol}
+        model = self.model_symbols()
+        symbols = set(model) | {self.cfg.market_symbol}
+        # the series the models actually read: a proxy (BTC-USD for IBIT) too
+        symbols |= {p for p in map(self._proxy, model) if p}
         if self.cfg.market_blend > 0:   # the core sleeve is ordered even off-model
             symbols.add(self.cfg.market_blend_symbol)
         return symbols

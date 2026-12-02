@@ -198,6 +198,7 @@ export default function Execution({ onCashChange }) {
   const [urgent, setUrgent] = useState(false);
   const [tactic, setTactic] = useState(null);
   const [fills, setFills] = useState({});
+  const [execDate, setExecDate] = useState("");
   const [recording, setRecording] = useState(false);
   const [recorded, setRecorded] = useState("");
 
@@ -211,10 +212,15 @@ export default function Execution({ onCashChange }) {
         const alert = report?.alert;
         const next = {};
         (alert?.trades ?? []).forEach((t) => {
-          next[t.symbol] = { on: !alert.recorded && t.pdt?.allowed !== false,
+          // an alert whose email expired unsent was never yours to execute
+          next[t.symbol] = { on: !alert.recorded && alert.email !== "expired" &&
+                                 t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });
         setFills(next);
+        // fills are dated the session the orders were for (editable): an
+        // import of that day's real fills then replaces them, never doubles
+        setExecDate(alert?.execution_date ?? "");
       })
       .catch((e) => setError(e.message));
     get("/api/suggestions").then(setPreview).catch(() => setPreview(null));
@@ -241,11 +247,19 @@ export default function Execution({ onCashChange }) {
     setRecording(true);
     setRecorded("");
     try {
-      const res = await post("/api/trades/executed", { trades, adjust_cash: true });
+      const res = await post("/api/trades/executed", {
+        trades, adjust_cash: true, executed_at: execDate || null,
+        // the ledger this form was filled against: a double submit or a stale
+        // tab books nothing (409) instead of the same fills twice
+        expected_version: signal?.ledger_version ?? null });
       onCashChange?.(res.cash);   // remounts the page with the recorded state
     } catch (err) {
       // nothing was booked (all or nothing): keep the edits so the row can be fixed
-      setRecorded(err.message);
+      setRecorded(err.message.includes("recorded since")
+        ? "Fills were recorded since this page loaded — nothing was booked. " +
+          "Check the ledger (reloaded below) before recording again."
+        : err.message);
+      if (err.message.includes("recorded since")) load();
     } finally {
       setRecording(false);
     }
@@ -306,6 +320,10 @@ export default function Execution({ onCashChange }) {
           )}
           <FillTable trades={orders} fills={fills} setFill={setFill} />
           <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14 }}>
+            <label className="sub">
+              filled on{" "}
+              <input type="date" value={execDate} onChange={(e) => setExecDate(e.target.value)} />
+            </label>
             <button className="primary" disabled={!selected || recording} onClick={recordFills}>
               {recording ? "Recording…" : `Record ${selected} as executed`}
             </button>

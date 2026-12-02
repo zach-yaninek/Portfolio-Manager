@@ -51,3 +51,12 @@ def test_an_unreadable_vintage_reads_as_missing_and_is_discarded(tmp_path):
     (store.dir / f"{B.date()}.joblib").write_bytes(b"not a pickle")
     assert store.get(B) is None                          # the refit job refits it
     assert not (store.dir / f"{B.date()}.joblib").exists()
+
+
+def test_a_vintage_is_tied_to_the_returns_it_was_trained_on(tmp_path):
+    """Review round 4: a corrected past price left live inference on a fit of
+    the old history while a backtest on the corrected history refit."""
+    store = VintageStore(tmp_path, "SPY", "k1")
+    store.put(B, {"model": 1}, trained_on="returns-v1")
+    assert store.get(B, "returns-v1") == {"model": 1}
+    assert store.get(B, "returns-v2") is None                         # stale: refit it

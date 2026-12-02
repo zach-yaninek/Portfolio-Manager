@@ -593,3 +593,64 @@ def test_the_email_outcome_is_stored_on_the_signal(outbox, monkeypatch):
     st = load_state()
     assert st["last_report"]["kind"] == "quiet"
     assert st["last_alert"]["report"]["session"] == "2026-11-09"  # orders kept
+
+
+def test_auto_record_stands_down_if_a_fill_lands_while_it_plans(outbox, monkeypatch):
+    """Review round 4 (P1): a manual confirmation committed between the
+    version check and the bookings, and the ledger ended with two SPY fills.
+    The check and the bookings are now one transaction."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))              # alert delivered, armed
+    svc.advance_on_refresh = True
+    real_positions = svc.ledger.positions
+
+    def a_fill_lands_meanwhile():
+        if not svc.ledger.has_trades_after("2026-11-09"):
+            svc.ledger.record_trade("SPY", "buy", 1.7, 705.0, "2026-11-10", "suggestion")
+        return real_positions()
+    monkeypatch.setattr(svc.ledger, "positions", a_fill_lands_meanwhile)
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    monkeypatch.setattr(svc.ledger, "positions", real_positions)
+    pos = svc.ledger.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == pytest.approx({"TLT": 20.0, "SPY": 1.7})            # booked once, by hand
+    assert load_state()["last_auto_record"]["skipped"].startswith("fills were recorded")
+    svc.ledger.close()
+
+
+def test_a_new_trade_alert_past_its_deadline_is_never_sent(outbox, monkeypatch):
+    """Review round 4: the job clock moved from Monday to Thursday during the
+    refresh, and Thursday's email still carried Tuesday's orders."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)          # Monday 11-09
+    wall = {"t": 0.0}
+    monkeypatch.setattr(jobs, "_wall_seconds", lambda: wall["t"])
+    real_refresh = svc.refresh_prices
+
+    def slow_refresh():
+        wall["t"] += 3 * 24 * 3600                                   # asleep until Thursday
+        return real_refresh()
+    monkeypatch.setattr(svc, "refresh_prices", slow_refresh)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    st = load_state()
+    assert outbox == [] and "pending_fills" not in st and "pending_email" not in st
+    assert st["last_report_meta"]["email"] == "expired"
+
+
+def test_a_recompute_never_relabels_the_issued_alert(outbox, monkeypatch):
+    """Review round 4: the email (queued) carried a $1,200 sell; a recompute
+    for the same session made it $3,400, and the dashboard then showed the
+    $3,400 orders as the ones the email sent."""
+    import fakes
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                 # queued, not sent
+    bigger = [dict(fakes.TRADES[0], dollars=-3400.0), fakes.TRADES[1]]
+    monkeypatch.setattr(svc, "suggestions", lambda cash=None: {
+        **FakeServices.suggestions(svc), "trades": [dict(t, actionable=True) for t in bigger]})
+    jobs.run_daily(svc, force=True, now=et("2026-11-09 16:50"))      # recompute: no email
+    jobs.run_daily(svc, now=et("2026-11-09 17:00"))                  # SMTP back: queued goes
+    st = load_state()
+    assert outbox == ["[PFM] Rebalance: 2 trades for Tue Nov 10 · market BULL"]
+    assert st["last_alert"]["report"]["trades"][0]["dollars"] == -1200.0   # what was sent
+    assert st["last_alert"]["email"] == "sent"
+    assert st["last_report"]["trades"][0]["dollars"] == -3400.0
+    assert st["last_report_meta"]["email"] == "recomputed"

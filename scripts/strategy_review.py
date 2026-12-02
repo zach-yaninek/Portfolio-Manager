@@ -256,12 +256,14 @@ def gbt(d: Data):
         X, y = build_forecast_dataset(feats, probs, cfg.forecast_horizon_days, cov)
         Xall = feats.join(probs, how="inner").join(cov, how="inner")
         out = []
-        for year in range(int(BT_START[:4]), pd.Timestamp.today().year + 1):
+        for year in sorted(set(Xall.index.year)):   # years with data (not the clock's)
+            if year < int(BT_START[:4]):
+                continue
             train = X.index < pd.Timestamp(f"{year}-01-01") - pd.Timedelta(days=10)
             if y[train].nunique() < 2 or train.sum() < 500:
                 continue
             model = RegimeForecaster(params={"n_jobs": 1}).fit(X[train], y[train])
-            test = Xall.loc[str(year)]
+            test = Xall[Xall.index.year == year]
             if len(test):
                 out.append(model.predict_bear_proba(test))
         if out:

@@ -268,9 +268,32 @@ def test_record_trades_is_one_transaction_with_its_cash():
     led.record_trade("TLT", "buy", 10, 90.0, "2026-11-02")
     with pytest.raises(ValueError):
         led.record_trades([("TLT", "sell", 10, 91.0, "2026-11-10"),
-                           ("IEF", "sell", 5, 95.0, "2026-11-10")], cash=1405.0)
+                           ("IEF", "sell", 5, 95.0, "2026-11-10")], cash_delta=1385.0)
     assert led.position_quantity("TLT") == 10 and led.cash == 0.0
     ids = led.record_trades([("TLT", "sell", 10, 91.0, "2026-11-10"),
-                             ("SPY", "buy", 1, 700.0, "2026-11-10")], cash=210.0)
+                             ("SPY", "buy", 1, 700.0, "2026-11-10")], cash_delta=210.0)
     assert len(ids) == 2 and led.cash == 210.0 and led.position_quantity("SPY") == 1
+    led.close()
+
+
+def test_cash_moves_by_a_delta_applied_inside_the_transaction():
+    """Review round 4 (P1): the balance was read before the transaction, so
+    two concurrent fills could both start from $1,000 and one update was lost."""
+    led = Ledger(":memory:")
+    led.set_cash(1000.0)
+    led.record_trades([("SPY", "buy", 1, 250.0, "2026-11-10")], cash_delta=-250.0)
+    led.record_trades([("QQQ", "buy", 1, 400.0, "2026-11-10")], cash_delta=-400.0)
+    assert led.cash == pytest.approx(350.0)
+    led.close()
+
+
+def test_a_stale_version_books_nothing():
+    from core.portfolio.ledger import LedgerChanged
+    led = Ledger(":memory:")
+    seen = led.trades_version()
+    led.record_trade("SPY", "buy", 1, 400.0, "2026-11-10")      # someone else booked it
+    with pytest.raises(LedgerChanged):
+        led.record_trades([("SPY", "buy", 1, 400.0, "2026-11-10")], cash_delta=-400.0,
+                          expected_version=seen)
+    assert led.position_quantity("SPY") == 1 and led.cash == 0.0
     led.close()

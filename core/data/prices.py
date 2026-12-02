@@ -143,71 +143,71 @@ def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
 OVERLAP = pd.Timedelta(days=10)   # re-fetched window: includes final rows to compare
 
 
-def _rebased(cache: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
-    """Bring cached history onto the fresh download's adjustment basis.
+def _changed_history(cache: pd.DataFrame, fresh: pd.DataFrame) -> list[str]:
+    """Symbols whose cached *final* closes inside the re-fetched window no
+    longer match the provider's.
 
-    yfinance back-adjusts every earlier price for each new dividend and split,
-    so rows cached before the event sit on an older basis than the re-fetched
-    ones. Appending as-is would lose every dividend (a spurious drop the day
-    before the ex-date) and turn a split into a crash. Where a re-fetched row
-    and the cached *final* row for the same date disagree, the symbol's whole
-    cached history is rescaled by the ratio (prices only; returns before that
-    date are unchanged by a uniform factor).
+    yfinance back-adjusts every earlier price for each dividend and split, so
+    rows cached before such an event sit on an older basis; a provider may
+    also correct a single close. Telling the two apart from prices alone is
+    guesswork (a correction isn't a uniform rescale), so either way the
+    symbol's full history is downloaded afresh — appending across the change
+    would lose the dividend, turn a split into a crash, or invent a seam.
     """
     if fresh.empty or cache.empty:
-        return cache
+        return []
     final = cache[final_mask(cache).to_numpy()]
     both = final[["date", "symbol", "close"]].merge(
         fresh[["date", "symbol", "close"]], on=["date", "symbol"], suffixes=("_old", "_new"))
     both = both[(both["close_old"] > 0) & (both["close_new"] > 0)]
-    if both.empty:
-        return cache
-    latest = both.sort_values("date").groupby("symbol").tail(1).set_index("symbol")
-    ratio = latest["close_new"] / latest["close_old"]
-    ratio = ratio[(ratio - 1).abs() > 1e-6]
-    if ratio.empty:
-        return cache
-    log.info("re-basing cached prices for %s (dividend/split adjustments)",
-             ", ".join(f"{sym} x{r:.6f}" for sym, r in ratio.items()))
-    cache = cache.copy()
-    factor = cache["symbol"].map(ratio).fillna(1.0)
-    for col in ("open", "high", "low", "close"):
-        if col in cache:
-            cache[col] = cache[col] * factor
-    return cache
+    changed = (both["close_new"] / both["close_old"] - 1).abs() > 1e-6
+    return sorted(both.loc[changed, "symbol"].unique())
 
 
 def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     cache = _read_cache(cache_path)
-    if cache is not None and not cache.empty and "fetched_at" not in cache:
-        # cached before fetch stamps existed, by code that appended across
-        # dividend adjustments: download the requested history once, afresh
-        log.warning("price cache predates fetch stamps: re-downloading full history")
-        fresh = _stamped(fetch_history(symbols))
-        frames = [cache[~cache["symbol"].isin(set(fresh["symbol"]))], fresh]
-        merged = pd.concat([f for f in frames if not f.empty], ignore_index=True)
-    elif cache is None or cache.empty:
-        fresh = _stamped(fetch_history(symbols))
-        merged = fresh
+    if cache is None or cache.empty:
+        merged = _stamped(fetch_history(symbols))
     else:
-        last_dates = cache.groupby("symbol")["date"].max()
-        new_symbols = [s for s in symbols if s not in last_dates.index]
-        stale = last_dates[last_dates.index.isin(symbols)]
-
-        frames = [cache]
-        if new_symbols:
-            frames.append(_stamped(fetch_history(new_symbols)))
-        if not stale.empty:
-            # re-fetch from before the last cached day: a bar cached intraday
-            # is partial (the fresh row wins in the dedupe below), and final
-            # rows in the overlap reveal adjustment changes (_rebased).
+        if "fetched_at" not in cache:
+            cache = cache.assign(fetched_at=pd.Series(pd.NaT, index=cache.index,
+                                                      dtype="datetime64[ns, UTC]"))
+        present = set(cache["symbol"])
+        # full history for new symbols, and for any symbol still holding rows
+        # cached before fetch stamps existed (appended across dividend
+        # adjustments) — retried on every refresh until its download succeeds
+        legacy = set(cache.loc[cache["fetched_at"].isna(), "symbol"])
+        full = sorted(s for s in symbols if s not in present or s in legacy)
+        incremental = [s for s in symbols if s in present and s not in legacy]
+        if legacy & set(symbols):
+            log.warning("re-downloading full history for %s (cached before fetch stamps)",
+                        ", ".join(sorted(legacy & set(symbols))))
+        replacements = [_stamped(fetch_history(full))] if full else []
+        fresh = pd.DataFrame()
+        if incremental:
+            # re-fetch from before each symbol's newest *final* close: a missing
+            # close (yesterday's, while today's partial row is cached) is always
+            # retried, and the overlap's final rows reveal changed history.
             # Decided in market time: the Mac's own clock may be in another zone
+            sub = cache[cache["symbol"].isin(incremental)]
+            newest = sub.groupby("symbol")["date"].max()
+            newest_final = sub[final_mask(sub).to_numpy()].groupby("symbol")["date"].max()
+            start = newest_final.reindex(newest.index).fillna(newest).min()
             now_et = pd.Timestamp.now(tz=MARKET_TZ)
-            start = stale.min()
             if start < now_et.normalize().tz_localize(None) or now_et.hour >= 16:
                 fresh = _stamped(fetch_history(
-                    list(stale.index), start=(start - OVERLAP).strftime("%Y-%m-%d")))
-                frames = [_rebased(cache, fresh), *frames[1:], fresh]
+                    incremental, start=(start - OVERLAP).strftime("%Y-%m-%d")))
+                changed = _changed_history(cache, fresh)
+                if changed:
+                    log.info("history changed for %s (dividend, split or correction): "
+                             "downloading it afresh", ", ".join(changed))
+                    replacements.append(_stamped(fetch_history(changed)))
+                    # until a full download lands, keep the old rows as they
+                    # are: never append the new basis onto the old one
+                    fresh = fresh[~fresh["symbol"].isin(changed)]
+        replaced = set().union(*(set(r["symbol"]) for r in replacements)) if replacements \
+            else set()
+        frames = [cache[~cache["symbol"].isin(replaced)], fresh, *replacements]
         merged = pd.concat([f for f in frames if not f.empty], ignore_index=True)
 
     if "fetched_at" in merged:

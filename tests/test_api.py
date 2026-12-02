@@ -162,3 +162,51 @@ def test_health_answers_even_when_models_cannot_be_read(client, monkeypatch):
 def test_negative_cash_override_is_rejected(client):
     for path in ("/api/suggestions", "/api/portfolio", "/api/risk"):
         assert client.get(f"{path}?cash=-1").status_code == 422
+
+
+def test_concurrent_fill_submissions_never_lose_a_cash_update(client, monkeypatch):
+    """Review round 4 (P1): $250 and $400 purchases from $1,000 cash both
+    succeeded, but cash ended at $750. A second request now completing inside
+    the first one's window still leaves $350."""
+    client.put("/api/settings", json={"cash": 1000.0})
+    real = main.services.ledger.record_trades
+    second = {"done": False}
+
+    def interleaved(*args, **kwargs):
+        if not second["done"]:          # the other request lands mid-way
+            second["done"] = True
+            res = client.post("/api/trades/executed", json={
+                "trades": [{"symbol": "QQQ", "side": "buy", "quantity": 1, "price": 400.0}]})
+            assert res.status_code == 200
+        return real(*args, **kwargs)
+    monkeypatch.setattr(main.services.ledger, "record_trades", interleaved)
+    res = client.post("/api/trades/executed", json={
+        "trades": [{"symbol": "SPY", "side": "buy", "quantity": 1, "price": 250.0}]})
+    assert res.status_code == 200
+    assert main.services.cash() == pytest.approx(350.0)
+
+
+def test_a_stale_or_retried_fill_form_books_nothing(client):
+    version = client.get("/api/signals/latest").json() and None
+    seen = main.services.ledger.trades_version()
+    body = {"trades": [{"symbol": "SPY", "side": "buy", "quantity": 1, "price": 400.0}],
+            "expected_version": seen}
+    assert client.post("/api/trades/executed", json=body).status_code == 200
+    again = client.post("/api/trades/executed", json=body)       # a double submit
+    assert again.status_code == 409 and "nothing was recorded" in again.json()["detail"]
+    assert main.services.ledger.position_quantity("SPY") == 1
+    assert version is None
+
+
+def test_the_alert_carries_the_date_its_fills_belong_to(client):
+    """Review round 4: a retained alert recorded days later was dated
+    'today', so the broker's import of the real fill didn't replace it."""
+    monday = {"session": "2026-11-20", "kind": "rebalance", "trades": []}
+    v = main.services.ledger.trades_version()
+    state_mod.save_state({"last_report": monday,
+                          "last_report_meta": {"ledger_version": v, "email": "sent"},
+                          "last_alert": {"report": monday, "ledger_version": v,
+                                         "email": "sent"}})
+    body = client.get("/api/signals/latest").json()
+    assert body["alert"]["execution_date"] == "2026-11-23"           # Friday -> Monday
+    assert body["ledger_version"] == v

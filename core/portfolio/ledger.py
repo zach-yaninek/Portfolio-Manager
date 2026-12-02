@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+class LedgerChanged(ValueError):
+    """The trades changed since the caller looked: a stale form, a retried
+    request, or auto-record racing a fill entered by hand."""
+
+
 class OversellError(ValueError):
     """A sell beyond the open position (no shorting in v1)."""
 
@@ -173,20 +178,32 @@ class Ledger:
         return trade_id
 
     @_serialized
-    def record_trades(self, rows, source: str = "manual", cash: float | None = None
-                      ) -> list[int]:
-        """Record several trades, in the given order, as one transaction
-        (optionally setting cash in it too): all of them or — if any is
-        rejected, e.g. an oversell — none."""
+    def record_trades(self, rows, source: str = "manual", cash_delta: float | None = None,
+                      expected_version: int | None = None) -> list[int]:
+        """Record several trades, in the given order, as one transaction: all
+        of them or — if any is rejected, e.g. an oversell — none.
+
+        The write transaction is taken *before* anything is read (BEGIN
+        IMMEDIATE: writers in other processes wait), so within it this can
+        refuse if the trades changed since ``expected_version``
+        (LedgerChanged) and move cash by ``cash_delta`` from its current
+        value (floored at 0): concurrent submissions can neither lose a cash
+        update nor book the same fills twice.
+        """
         ids = []
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
+            if expected_version is not None and self.trades_version() != expected_version:
+                raise LedgerChanged(
+                    "trades were recorded since this was computed; reload and check "
+                    "before recording again")
             for symbol, side, quantity, price, executed_at in rows:
                 ids.append(self._insert_trade(symbol, side, float(quantity), float(price),
                                               str(executed_at), source))
-            if cash is not None:
-                if cash < 0:
-                    raise ValueError("cash cannot be negative")
-                self._write_setting("cash", repr(float(cash)))
+            if cash_delta is not None:
+                cash = max(self.cash + float(cash_delta), 0.0)
+                self._write_setting("cash", repr(cash))
         except Exception:
             self._conn.rollback()
             raise

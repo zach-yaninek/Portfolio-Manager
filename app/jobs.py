@@ -24,6 +24,7 @@ never surprise-fit or hit Yahoo).
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import date, datetime, time, timedelta
 from time import time as _wall_seconds
 
@@ -38,6 +39,7 @@ from app.signals import build_report, render_email, should_email
 from app.state import job_lock, load_state, save_state
 from core.calendar import ET, latest_completed_session, next_trading_day, session_close
 from core.execution import fund_buys
+from core.portfolio.ledger import LedgerChanged
 from core.regimes import settings_key
 
 log = logging.getLogger("pfm.jobs")
@@ -105,6 +107,14 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
     report or a note). On success it is logged and — only for a trade alert
     delivered while its orders are still executable — arms auto-record."""
     queued = state.get("pending_email")
+    deadline = message.get("deadline")
+    if _priority(message) == 3 and deadline and now > datetime.fromisoformat(deadline):
+        # e.g. the Mac slept through the refresh: these orders are stale now
+        log.warning("not sending %r: its orders expired at %s", message["subject"], deadline)
+        if queued is message:
+            state.pop("pending_email", None)
+        _mark_email(state, message, "expired")
+        return False
     clock = _job_clock(now)
     try:
         notify.send_email(message["subject"], message["text"], message.get("html"))
@@ -139,15 +149,19 @@ def _mark_email(state: dict, message: dict, status: str) -> None:
     for key in ("last_report_meta", "last_alert"):
         meta = state.get(key) or {}
         report = state.get("last_report") if key == "last_report_meta" else meta.get("report")
-        if (report and report.get("session") == message.get("session")
-                and report.get("kind") == message.get("kind")):
+        if message.get("report_id"):
+            match = meta.get("id") == message["report_id"]
+        else:  # queued before reports had ids
+            match = bool(report and report.get("session") == message.get("session")
+                         and report.get("kind") == message.get("kind"))
+        if match:
             meta["email"] = status
             state[key] = meta
 
 
 def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
                    now: datetime, kind: str, session: str | None = None,
-                   fills: dict | None = None) -> str | None:
+                   fills: dict | None = None, report_id: str | None = None) -> str | None:
     """Send now or queue for retry. Returns the subject when sent. Unconfigured
     email is not an error (and arms nothing: no alert reached anyone)."""
     if not notify.configured():
@@ -156,7 +170,7 @@ def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
                 else now + NON_TRADE_EMAIL_TTL)
     message = {"subject": subject, "text": text, "html": html, "kind": kind,
                "session": session, "queued_at": _iso(now), "deadline": _iso(deadline),
-               "fills": fills}
+               "fills": fills, "report_id": report_id}
     return subject if _deliver(state, message, now) else None
 
 
@@ -247,9 +261,11 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
         return state["last_auto_record"]
     px = closes.loc[fill_day]
     day = fill_day.date().isoformat()
+    # plan against the ledger as it is now...
+    seen = services.ledger.trades_version() if version is None else version
     held = services.ledger.positions().set_index("symbol")["quantity"]
     cash = services.cash()
-    booked = 0
+    rows, delta = [], 0.0
     for t in (t for t in pending["trades"] if t["side"] == "sell"):
         price = float(px.get(t["symbol"], float("nan")))
         if not (t.get("pdt") or {}).get("allowed", True) or not price > 0:
@@ -258,27 +274,29 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
         qty = have if t["target_weight"] <= 1e-9 else min(abs(t["dollars"]) / price, have)
         if qty <= 1e-9:
             continue
-        try:
-            services.ledger.record_trade(t["symbol"], "sell", qty, price, day, "auto")
-        except ValueError:
-            continue
-        cash += qty * price
-        booked += 1
+        rows.append((t["symbol"], "sell", qty, price, day))
+        delta += qty * price
     buys = [{**t, "price": float(px.get(t["symbol"], float("nan")))}
             for t in pending["trades"] if t["side"] == "buy"]
-    funded, funding = fund_buys([b for b in buys if b["price"] > 0], cash,
+    funded, funding = fund_buys([b for b in buys if b["price"] > 0], cash + delta,
                                 services.cfg.min_trade_dollars)
     for b in funded:
-        qty = b["dollars"] / b["price"]
-        try:
-            services.ledger.record_trade(b["symbol"], "buy", qty, b["price"], day, "auto")
-        except ValueError:
-            continue
-        cash -= qty * b["price"]
-        booked += 1
-    if booked:
-        # buys fit cash + proceeds (fund_buys), so this only clips sub-cent rounding
-        services.ledger.set_cash(max(cash, 0.0))
+        rows.append((b["symbol"], "buy", b["dollars"] / b["price"], b["price"], day))
+        delta -= b["dollars"]
+    # ...and book it all in one transaction that first re-checks the version:
+    # a fill entered by hand meanwhile makes it stand down, not book twice
+    try:
+        services.ledger.record_trades(rows, source="auto", cash_delta=delta,
+                                      expected_version=seen)
+    except LedgerChanged:
+        state["last_auto_record"] = {"alert_session": alert, "count": 0,
+                                     "skipped": "fills were recorded by hand"}
+        return state["last_auto_record"]
+    except ValueError as exc:
+        state["last_auto_record"] = {"alert_session": alert, "count": 0,
+                                     "skipped": f"the fills couldn't be booked ({exc})"}
+        return state["last_auto_record"]
+    booked = len(rows)
     services.invalidate()
     info = {"alert_session": alert, "fill_session": day, "count": booked}
     if funding["scale"] < 0.9999:
@@ -415,21 +433,27 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     state["last_context"] = prior
     if report.decision_day:
         state["last_decision_period"] = report.period
+    report_id = uuid.uuid4().hex          # what an email's delivery is matched to
     state["last_report"] = saved
-    state["last_report_meta"] = {"ledger_version": version, "email": email}
+    state["last_report_meta"] = {"ledger_version": version, "email": email, "id": report_id}
     state.pop("last_report_ledger_version", None)        # superseded by the meta
-    if report.actionable:
+    issued = state.get("last_alert") or {}
+    keep_issued = (recompute and (issued.get("report") or {}).get("session") == report.session
+                   and issued.get("email") in ("sent", "queued"))
+    if report.actionable and not keep_issued:
         # the orders stay on the Execution page until recorded or replaced by
-        # a newer alert — a quiet report the next evening doesn't erase them
-        state["last_alert"] = {"report": saved, "ledger_version": version, "email": email}
+        # a newer alert — a quiet report the next evening doesn't erase them,
+        # and a recompute never replaces the orders an email already carried
+        state["last_alert"] = {"report": saved, "ledger_version": version, "email": email,
+                               "id": report_id}
     if may_send and not recompute and should_email(report, prefs["email_checkin"],
                                                    prefs["email_regime_changes"]):
         subject, text, html = render_email(report)
         fills = ({"alert_session": report.session, "trades": report.trades,
                   "ledger_version": version} if report.actionable else None)
         emailed = _send_or_queue(state, subject, text, html, clock(), report.kind,
-                                 report.session, fills)
-        if not emailed and (state.get("pending_email") or {}).get("session") == report.session:
+                                 report.session, fills, report_id)
+        if not emailed and (state.get("pending_email") or {}).get("report_id") == report_id:
             _mark_email(state, state["pending_email"], "queued")
     state.pop("last_error", None)
     _snapshot(services, report.session)

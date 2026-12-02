@@ -322,13 +322,16 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   incremental daily pulls; `^GSPC`, `^VIX`, `^IRX` (13-week T-bill → risk-free rate)
   alongside the universe. Each downloaded row carries `fetched_at` (UTC), which is
   what tells a final close from an intraday quote (section 13). yfinance
-  back-adjusts history for every dividend and split, so each refresh re-fetches a
-  short overlap and, where a final row's price changed, rescales that symbol's
-  cached history onto the new basis; appending as before lost every dividend and
-  turned splits into crashes. A cache written before fetch stamps existed is
-  re-downloaded once. Refreshes run one at a time (a lock across threads and
-  processes), the file is replaced atomically, and an unreadable cache is moved
-  aside and rebuilt.
+  back-adjusts history for every dividend and split, and occasionally corrects a
+  close, so each refresh re-fetches a short window from before each symbol's newest
+  *final* close (a missing close is always retried) and, where a final close in it
+  changed, downloads that symbol's full history afresh: appending across the
+  change lost every dividend and turned splits into crashes, and inferring a
+  rescale from the overlap can't tell a corporate action from a correction. A
+  symbol still holding rows cached before fetch stamps existed is re-downloaded in
+  full, retried until that succeeds. Refreshes run one at a time (a lock across
+  threads and processes), the file is replaced atomically, and an unreadable cache
+  is moved aside and rebuilt.
 - **Ledger:** SQLite — `trades` (immutable rows), `lots` (FIFO state), `fills`
   (execution log), `snapshots` (daily portfolio value for the equity curve),
   `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1),
@@ -650,8 +653,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   is retried hourly, and a close still missing the next morning becomes a problem
   email. Nothing is forward-filled into a decision: orders are priced from the
   session's own closes, so a strategy asset that stopped printing (halted, delisted)
-  gets no order and isn't counted in the sizing. When to re-fetch is decided in New
-  York time, whatever the Mac's own time zone.
+  gets no order and isn't counted in the sizing. The check covers the series the
+  models actually read (an asset's proxy, e.g. BTC-USD for IBIT), and the risk-free
+  hurdle comes from a final T-bill quote on or before the signal session. When to
+  re-fetch is decided in New York time, whatever the Mac's own time zone.
 - **Live inference runs the backtest's models.** The regime paths the optimizer
   conditions on are the walk-forward *vintages* the backtest validated: per series,
   one jump model per year, fitted on data before that Jan 1 and labelling its year
@@ -659,7 +664,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   `core.backtest.pipeline` and `Services`; `tests/test_vintage_parity.py` pins the
   live and backtest paths equal date for date). Before, live relabelled all history
   with the newest weekly fit, whose parameters had seen the later data. Vintages live
-  in `data/models/vintages/<SYMBOL>/`, written atomically; inference only reads them.
+  in `data/models/vintages/<SYMBOL>/`, written atomically, each tied to a fingerprint
+  of the returns it was trained on (a revised price history refits it, as a backtest
+  on that history would); inference only reads them.
   The refit job fits whatever is missing: a new vintage per series each January, all
   of them when model settings or the model code change (`MODEL_FORMAT`), and
   `pfm refit` refits everything from scratch. "Ready" means the market and *every*
@@ -705,7 +712,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   which they're stale; two days for anything else. The retry slot never lets a problem
   report or note displace a waiting trade alert, and state is saved on every run, so a
   retry is never sent twice. "In time" is judged when the email actually goes out,
-  not when the job started (a Mac can sleep mid-job).
+  not when the job started (a Mac can sleep mid-job), and a trade alert whose orders
+  expired before it could be sent — new or queued — is never sent. Each email is
+  tied to the report it carried by an id: a later recompute of the same session never
+  replaces the orders an email already carried, nor inherits its "sent".
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).
@@ -718,8 +728,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   failed send). It stands down if any trade was recorded after the alert was
   computed, whatever date that trade carries (`Ledger.trades_version`). It books only
   sells the alert allowed, then buys budgeted against cash plus those proceeds at
-  fill prices. *Record as executed* books the fills the Execution page shows — the
-  last alert's orders, the same ones the email carried, editable — all or nothing.
+  fill prices — booked in one transaction that first re-checks the ledger, so a fill
+  entered by hand meanwhile makes it stand down instead of booking twice. *Record as
+  executed* books the fills the Execution page shows — the last alert's orders, the
+  same ones the email carried, editable — all or nothing, dated the session they were
+  for (editable), with cash moved inside the same transaction, and refused if the
+  ledger changed since the page loaded (a double submit or a stale tab).
   Those orders stay on the page after quieter closes until they're recorded or a
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, expired, or recomputed and not emailed).

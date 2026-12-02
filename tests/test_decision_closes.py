@@ -2,6 +2,7 @@
 not positions the strategy never trades (review P1 follow-up)."""
 
 import pandas as pd
+import pytest
 
 import app.services as svc
 from app.services import Services
@@ -48,3 +49,26 @@ def test_a_strategy_asset_or_the_market_without_its_close_still_blocks(monkeypat
     panel, _ = _panel(["^GSPC", *MODEL], missing={("TLT", idx[-1])})
     s = _services(monkeypatch, tmp_path, panel)
     assert s.missing_closes(idx[-1]) == ["TLT"]
+
+
+def test_a_models_proxy_series_must_have_its_close_too(monkeypatch, tmp_path):
+    """Review round 4: IBIT's own close was current while BTC-USD, the series
+    its model reads, was a session behind — and nothing noticed."""
+    idx = pd.bdate_range("2026-11-02", periods=6)
+    panel, _ = _panel(["^GSPC", *MODEL, "IBIT", "BTC-USD"], missing={("BTC-USD", idx[-1])})
+    s = _services(monkeypatch, tmp_path, panel)
+    monkeypatch.setattr(s, "model_symbols", lambda: [*MODEL, "IBIT"])
+    monkeypatch.setattr(s, "_proxy", lambda sym: "BTC-USD" if sym == "IBIT" else None)
+    assert "BTC-USD" in s.decision_symbols()
+    assert s.missing_closes(idx[-1]) == ["BTC-USD"]
+
+
+def test_the_risk_free_rate_comes_from_a_final_quote(monkeypatch, tmp_path):
+    """Review round 4: the hurdle read the newest raw ^IRX row, so the next
+    morning's partial quote changed the previous session's allocation."""
+    panel, idx = _panel(["^GSPC", *MODEL])
+    irx = panel[panel["symbol"] == "SPY"].assign(symbol="^IRX", close=5.0)
+    morning = irx.tail(1).assign(date=idx[-1] + pd.Timedelta(days=3), close=9.0,
+                                 fetched_at=pd.Timestamp.now(tz="UTC"))   # partial: today
+    s = _services(monkeypatch, tmp_path, pd.concat([panel, irx, morning]))
+    assert s.rf_annual() == pytest.approx(0.05)

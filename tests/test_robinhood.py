@@ -93,7 +93,7 @@ def test_rejects_lines_the_csv_reader_cannot_parse_but_tolerates_the_footer():
     broken = SAMPLE.replace(
         b'"11/03/2026","11/03/2026","11/03/2026","","ACH Deposit","ACH","","","$500.00"\n',
         b'"11/03/2026","11/03/2026","11/03/2026","SPY","x","Buy","1","$1.00","($1.00)","extra"\n')
-    with pytest.raises(ValueError, match="unparseable line"):
+    with pytest.raises(ValueError, match="refusing to import"):
         parse_activity(broken)
     trades, _ = parse_activity(SAMPLE)          # footer row alone is fine
     assert len(trades) == 3
@@ -168,3 +168,12 @@ def test_refusal_explains_later_app_trades_sized_on_the_replaced_history():
         led.replace_trades(trades, "2026-11-01", "2026-11-30")
     assert led.positions().empty                                         # unchanged
     led.close()
+
+
+def test_rejects_a_record_cut_off_between_quoted_fields():
+    """Review round 4 (P1): a row cut off right after the instrument is valid
+    CSV; pandas padded it, so its date widened the replaced range while the
+    trade itself was never read — deleting a recorded SPY purchase."""
+    cut = '"11/10/2026","11/10/2026","11/11/2026","SPY"\n'
+    with pytest.raises(ValueError, match="expected 9 fields, found 4"):
+        parse_activity((H + TLT + cut + FOOT).encode())

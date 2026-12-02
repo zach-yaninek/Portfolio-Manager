@@ -61,10 +61,20 @@ def parse_activity(raw: bytes) -> tuple[pd.DataFrame, dict]:
     """
     # pandas' python engine silently drops a line with a stray or unclosed
     # quote (and a file cut off inside a quoted field); a strict pass doesn't
+    # Every record must also be complete: a row cut off between quoted fields
+    # is valid CSV, and pandas would pad it — its date would still widen the
+    # range the import replaces while the trade itself goes unread.
     reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
     try:
-        for _ in reader:
-            pass
+        header = next(reader, [])
+        width = len(header)
+        for record in reader:
+            if not any(field.strip() for field in record):
+                continue                                   # blank line
+            footer = (len(record) == width + 1
+                      and not any(f.strip() for f in record[:-1]))
+            if len(record) != width and not footer:
+                raise csv.Error(f"expected {width} fields, found {len(record)}")
     except csv.Error as exc:
         raise ValueError(
             f"refusing to import: line {reader.line_num} of the file can't be read ({exc}), "

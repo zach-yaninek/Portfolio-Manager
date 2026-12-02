@@ -15,6 +15,7 @@ import io
 import os
 import threading
 from contextlib import asynccontextmanager
+from datetime import date
 from urllib.parse import urlsplit
 
 import pandas as pd
@@ -29,9 +30,11 @@ from app.jobs import alert_prefs, catch_up, make_scheduler, run_daily, run_weekl
 from app.services import Services
 from app.state import load_state
 from core import __version__
+from core.calendar import next_trading_day
 from core.config import MODELS_DIR, PROJECT_ROOT
 from core.data import fetch_history
 from core.portfolio import robinhood
+from core.portfolio.ledger import LedgerChanged
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
@@ -134,6 +137,9 @@ class ExecutedIn(BaseModel):
     trades: list[ExecutedTrade]
     executed_at: str | None = None
     adjust_cash: bool = True
+    # the ledger version the form was filled against: a stale tab, a double
+    # click or a retried request then can't book the same fills twice
+    expected_version: int | None = None
 
 
 class SyncIn(BaseModel):
@@ -283,15 +289,14 @@ def record_executed(body: ExecutedIn):
     open-position check see the right state) and move cash accordingly."""
     when = body.executed_at or str(pd.Timestamp.now(tz="America/New_York").date())
     ordered = sorted(body.trades, key=lambda t: t.side != "sell")
-    cash = None
-    if body.adjust_cash:
-        cash = services.cash() + sum(t.quantity * t.price * (1 if t.side == "sell" else -1)
-                                     for t in ordered)
-        cash = max(cash, 0.0)
-    try:  # all or nothing: a rejected row leaves nothing half-booked
+    delta = (sum(t.quantity * t.price * (1 if t.side == "sell" else -1) for t in ordered)
+             if body.adjust_cash else None)
+    try:  # all or nothing, cash moved inside the same transaction
         ids = services.ledger.record_trades(
             [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
-            source="suggestion", cash=cash)
+            source="suggestion", cash_delta=delta, expected_version=body.expected_version)
+    except LedgerChanged as exc:
+        raise HTTPException(409, f"nothing was recorded: {exc}") from exc
     except ValueError as exc:
         raise HTTPException(422, f"nothing was recorded: {exc}") from exc
     finally:
@@ -408,9 +413,14 @@ def latest_signal():
               "recorded": _recorded_since(report["session"], meta.get("ledger_version"))}
     alert = state.get("last_alert")
     if alert:  # the last emailed orders, until recorded or replaced by a newer alert
+        session = alert["report"]["session"]
         report["alert"] = {**alert["report"], "email": alert.get("email"),
-                           "recorded": _recorded_since(alert["report"]["session"],
-                                                       alert.get("ledger_version"))}
+                           "recorded": _recorded_since(session, alert.get("ledger_version")),
+                           # the session its orders were for: the fills' date
+                           "execution_date": next_trading_day(
+                               date.fromisoformat(session)).isoformat()}
+    # what a fill form is filled against (Record as executed sends it back)
+    report["ledger_version"] = services.ledger.trades_version()
     return report
 
 
