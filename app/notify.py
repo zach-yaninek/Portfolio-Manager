@@ -166,9 +166,13 @@ def send_email(subject: str, text: str, html: str | None = None,
         return
     with smtplib.SMTP(cfg.host, cfg.port, timeout=timeout) as smtp:
         smtp.ehlo()
-        if smtp.has_extn("starttls"):
-            smtp.starttls(context=context)
-            smtp.ehlo()
+        # never send the password or portfolio orders over a plaintext link: a
+        # server (or a man in the middle) that omits STARTTLS gets nothing
+        if not smtp.has_extn("starttls"):
+            raise RuntimeError(f"{cfg.host}:{cfg.port} does not offer STARTTLS; refusing "
+                               "to send credentials unencrypted (use port 465 for TLS)")
+        smtp.starttls(context=context)
+        smtp.ehlo()
         smtp.login(cfg.user, cfg.password)
         smtp.send_message(msg)
 

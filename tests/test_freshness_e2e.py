@@ -11,7 +11,6 @@ import pytest
 
 import app.services as svc
 from app.services import Services
-from core.regimes import AssetRegimeModel
 
 pytestmark = pytest.mark.slow
 
@@ -61,14 +60,9 @@ def test_outputs_reflect_latest_bar_only_after_invalidation(monkeypatch, tmp_pat
     _synthetic_panel().to_parquet(cache)
     s = Services()
 
-    # fit a market CJM + one per asset (mirrors the weekly refit job)
-    cfg = s.cfg
-    AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-        .fit(s.returns()[cfg.market_symbol].dropna()).save(models / "market_cjm.joblib")
-    for sym in ASSETS:
-        AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-            .fit(s._asset_series(sym)).save(models / f"{sym}_cjm.joblib")
-    s.invalidate()  # drop the returns cached during fitting
+    # fit the walk-forward vintages (what the refit job does)
+    s.ensure_vintages(n_jobs=1)
+    s.invalidate()
 
     # --- 1. baseline: results computed off the original last bar
     opt_before = s.optimal()

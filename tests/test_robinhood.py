@@ -32,6 +32,7 @@ def test_detects_and_parses_activity_csv():
         ("TLT", "sell", 10.0, 81.25, "2026-11-20"),
     ]
     assert summary["start"] == "2026-11-02" and summary["end"] == "2026-11-20"
+    assert "unparsed_trade_rows" not in summary
     assert summary["other_activity"] == {"CDIV": 1, "ACH": 1, "BTO": 1}
 
 
@@ -68,4 +69,55 @@ def test_import_endpoint_reports_robinhood_summary(monkeypatch):
     out = res.json()
     assert out["format"] == "robinhood" and out["imported"] == 3
     assert out["other_activity"]["CDIV"] == 1
+    ledger.close()
+
+
+def test_rejects_file_with_an_unreadable_trade_row_before_any_write():
+    """Review P1: a blank-price SPY buy must not let the import delete the
+    existing SPY fill it covers while importing only the readable TLT row."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 2, 600.0, "2026-11-10", "suggestion")
+    bad = '''"Activity Date","Process Date","Settle Date","Instrument","Description","Trans Code","Quantity","Price","Amount"
+"11/12/2026","11/12/2026","11/13/2026","TLT","iShares","Buy","3","$80.00","($240.00)"
+"11/10/2026","11/10/2026","11/11/2026","SPY","SPDR","Buy","2","","($1,200.00)"
+'''.encode()
+    with pytest.raises(ValueError, match="1 trade row"):
+        parse_activity(bad)
+    pos = led.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == {"SPY": 2.0}  # untouched
+    led.close()
+
+
+def test_rejects_lines_the_csv_reader_cannot_parse_but_tolerates_the_footer():
+    broken = SAMPLE.replace(
+        b'"11/03/2026","11/03/2026","11/03/2026","","ACH Deposit","ACH","","","$500.00"\n',
+        b'"11/03/2026","11/03/2026","11/03/2026","SPY","x","Buy","1","$1.00","($1.00)","extra"\n')
+    with pytest.raises(ValueError, match="unparseable line"):
+        parse_activity(broken)
+    trades, _ = parse_activity(SAMPLE)          # footer row alone is fine
+    assert len(trades) == 3
+
+
+def test_import_endpoint_refuses_incomplete_export(monkeypatch):
+    import app.main as main
+    from asgi import ASGIClient
+
+    ledger = Ledger(":memory:")
+    ledger.record_trade("SPY", "buy", 2, 600.0, "2026-11-10")
+    monkeypatch.setattr(main.services, "ledger", ledger)
+    monkeypatch.setattr(main.services, "_memo", {})
+    bad = ('"Activity Date","Process Date","Settle Date","Instrument","Description",'
+           '"Trans Code","Quantity","Price","Amount"\n'
+           '"11/12/2026","11/12/2026","11/13/2026","TLT","x","Buy","3","$80.00","($240.00)"\n'
+           '"11/10/2026","11/10/2026","11/11/2026","SPY","x","Buy","2","","($1,200.00)"\n'
+           ).encode()
+    boundary = "pfmboundary"
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+            f"filename=\"activity.csv\"\r\nContent-Type: text/csv\r\n\r\n").encode() \
+        + bad + f"\r\n--{boundary}--\r\n".encode()
+    res = ASGIClient(main.app).request(
+        "POST", "/api/trades/import", raw_body=body,
+        headers={"content-type": f"multipart/form-data; boundary={boundary}"})
+    assert res.status_code == 422 and "Nothing was changed" in res.json()["detail"]
+    assert ledger.positions().set_index("symbol")["quantity"].to_dict() == {"SPY": 2.0}
     ledger.close()

@@ -14,6 +14,10 @@ import pandas as pd
 import yfinance as yf
 
 FIELDS = ["open", "high", "low", "close", "volume"]
+MARKET_TZ = "America/New_York"
+# A daily bar fetched at or after this time (ET) on its own date — or any time
+# later — is that session's close. Earlier fetches are the live intraday quote.
+FINAL_AFTER = pd.Timedelta(hours=16, minutes=15)
 
 
 def _download(symbols: list[str], threads: bool, span: dict) -> pd.DataFrame:
@@ -67,16 +71,25 @@ def fetch_history(symbols: list[str], start: str | None = None) -> pd.DataFrame:
     return out
 
 
+def _stamped(frame: pd.DataFrame) -> pd.DataFrame:
+    """Record when rows were downloaded, so final closes can be told apart
+    from intraday quotes later (see final_mask)."""
+    frame = frame.copy()
+    frame["fetched_at"] = pd.Timestamp.now(tz="UTC")
+    return frame
+
+
 def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     """Incrementally refresh the parquet cache and return the full panel.
 
     New symbols get full history; known symbols get rows since their last
-    cached date. Failed downloads leave existing cache rows untouched.
+    cached date. Failed downloads leave existing cache rows untouched. Every
+    downloaded row is stamped with ``fetched_at`` (UTC).
     """
     cache = pd.read_parquet(cache_path) if cache_path.exists() else None
 
     if cache is None or cache.empty:
-        fresh = fetch_history(symbols)
+        fresh = _stamped(fetch_history(symbols))
         merged = fresh
     else:
         last_dates = cache.groupby("symbol")["date"].max()
@@ -85,15 +98,18 @@ def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
 
         frames = [cache]
         if new_symbols:
-            frames.append(fetch_history(new_symbols))
+            frames.append(_stamped(fetch_history(new_symbols)))
         if not stale.empty:
             # re-fetch from the last cached day (not +1): if that bar was cached
             # intraday it's partial, and the fresh row wins in the dedupe below
             start = stale.min()
             if start < pd.Timestamp.today().normalize() or pd.Timestamp.now().hour >= 16:
-                frames.append(fetch_history(list(stale.index), start=start.strftime("%Y-%m-%d")))
-        merged = pd.concat(frames, ignore_index=True)
+                frames.append(_stamped(fetch_history(list(stale.index),
+                                                     start=start.strftime("%Y-%m-%d"))))
+        merged = pd.concat([f for f in frames if not f.empty], ignore_index=True)
 
+    if "fetched_at" in merged:
+        merged["fetched_at"] = pd.to_datetime(merged["fetched_at"], utc=True)
     merged = (
         merged.drop_duplicates(subset=["date", "symbol"], keep="last")
         .sort_values(["symbol", "date"])
@@ -104,11 +120,39 @@ def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     return merged
 
 
-def load_close_prices(cache_path: Path, symbols: list[str] | None = None) -> pd.DataFrame:
-    """Wide DataFrame of adjusted closes (index=date, columns=symbol)."""
-    panel = pd.read_parquet(cache_path, columns=["date", "symbol", "close"])
+def final_mask(panel: pd.DataFrame, now: pd.Timestamp | None = None) -> pd.Series:
+    """True for rows that are a session's final close.
+
+    A row is final when it was fetched at/after FINAL_AFTER ET on its own date.
+    Rows cached before fetch stamps existed (fetched_at missing) are trusted
+    only for dates before today, so a legacy intraday row is never final.
+    """
+    dates = pd.to_datetime(panel["date"])
+    cutoff = ((dates + FINAL_AFTER).dt.tz_localize(MARKET_TZ, nonexistent="shift_forward",
+                                                   ambiguous="NaT")
+              .dt.tz_convert("UTC"))
+    if "fetched_at" in panel:
+        fetched = pd.to_datetime(panel["fetched_at"], utc=True)
+    else:
+        fetched = pd.Series(pd.NaT, index=panel.index, dtype="datetime64[ns, UTC]")
+    now = (now or pd.Timestamp.now(tz="UTC")).tz_convert(MARKET_TZ)
+    today = now.normalize().tz_localize(None)
+    return (fetched.isna() & (dates < today)) | (fetched >= cutoff)
+
+
+def load_close_prices(cache_path: Path, symbols: list[str] | None = None,
+                      final_only: bool = False, now: pd.Timestamp | None = None
+                      ) -> pd.DataFrame:
+    """Wide DataFrame of adjusted closes (index=date, columns=symbol).
+
+    final_only drops rows that aren't a final close (see final_mask) — what
+    anything that makes trading decisions should read.
+    """
+    panel = pd.read_parquet(cache_path)
     if symbols is not None:
         panel = panel[panel["symbol"].isin(symbols)]
+    if final_only and len(panel):
+        panel = panel[final_mask(panel, now).to_numpy()]
     return panel.pivot(index="date", columns="symbol", values="close").sort_index()
 
 

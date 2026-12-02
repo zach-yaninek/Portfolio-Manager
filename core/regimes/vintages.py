@@ -1,0 +1,133 @@
+"""Walk-forward model vintages, shared by the backtest and live inference.
+
+At each refit boundary ``b`` (the first day of each year) a jump model is fit
+on data strictly before ``b`` and labels the following year *online*; a regime
+path is these yearly segments stitched together. The backtest validated
+exactly this procedure, so live inference uses the same vintages instead of
+relabelling all of history with the newest fit — whose parameters have seen
+the later data and would condition the optimizer on a history the backtest
+never saw (DESIGN.md 12.1).
+
+Live, vintages are fitted once and cached on disk; online probabilities of
+completed years are cached too (they are causal, so they only change if the
+input returns are revised — the cache key fingerprints them). Only the current
+year is recomputed on each refresh.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from core.regimes.cjm import AssetRegimeModel
+
+MIN_HISTORY = 750   # ~3 years of daily data before a vintage may be fitted
+
+
+def refit_boundaries(index: pd.DatetimeIndex, freq: str = "YS") -> pd.DatetimeIndex:
+    """Refit dates within an index's span (the backtest's schedule)."""
+    return pd.date_range(index[0], index[-1], freq=freq)
+
+
+def settings_key(cfg) -> str:
+    """Everything baked into a fitted vintage; a change makes them stale."""
+    return (f"lambda={cfg.jump_penalty}|halflives={list(cfg.feature_halflives)}|"
+            f"train_start={cfg.train_start}|k={cfg.n_regimes}")
+
+
+def _fingerprint(returns: pd.Series) -> str:
+    values = np.round(returns.to_numpy(dtype=float), 12)
+    stamp = f"{returns.index[0]}|{returns.index[-1]}|{len(returns)}".encode()
+    return hashlib.md5(stamp + values.tobytes()).hexdigest()[:16]
+
+
+class VintageStore:
+    """Fitted vintages (and completed-segment probabilities) for one series.
+
+    Layout: ``<root>/<NAME>/settings.txt``, ``<boundary>.joblib`` per vintage,
+    ``<boundary>__<fingerprint>.parquet`` per completed segment.
+    """
+
+    def __init__(self, root: Path, name: str, key: str):
+        self.dir = Path(root) / name.replace("/", "_")
+        self.key = key
+
+    def _check(self) -> None:
+        marker = self.dir / "settings.txt"
+        if self.dir.exists() and (not marker.exists() or marker.read_text() != self.key):
+            shutil.rmtree(self.dir)   # settings changed: every vintage is stale
+
+    def get(self, boundary: pd.Timestamp) -> AssetRegimeModel | None:
+        self._check()
+        path = self.dir / f"{boundary.date()}.joblib"
+        return joblib.load(path) if path.exists() else None
+
+    def put(self, boundary: pd.Timestamp, model: AssetRegimeModel) -> None:
+        self._check()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "settings.txt").write_text(self.key)
+        joblib.dump(model, self.dir / f"{boundary.date()}.joblib")
+
+    def segment(self, boundary: pd.Timestamp, fingerprint: str) -> pd.DataFrame | None:
+        path = self.dir / f"{boundary.date()}__{fingerprint}.parquet"
+        return pd.read_parquet(path) if path.exists() else None
+
+    def put_segment(self, boundary: pd.Timestamp, fingerprint: str,
+                    probs: pd.DataFrame) -> None:
+        for old in self.dir.glob(f"{boundary.date()}__*.parquet"):
+            old.unlink()
+        probs.to_parquet(self.dir / f"{boundary.date()}__{fingerprint}.parquet")
+
+
+def stitched_probs(
+    returns: pd.Series,
+    boundaries: pd.DatetimeIndex,
+    cfg,
+    min_history: int = MIN_HISTORY,
+    store: VintageStore | None = None,
+    fit_missing: bool = True,
+) -> pd.DataFrame | None:
+    """Causal regime-probability path under yearly refits.
+
+    ``returns`` must start at the training start (the backtest's data start):
+    each vintage is fit on ``returns`` before its boundary. Without a store,
+    every vintage is fitted (the backtest). With a store and
+    ``fit_missing=False`` (live inference), returns None if any needed vintage
+    is missing — the refit job fits them, inference never does.
+    """
+    returns = returns.dropna()
+    if returns.empty:
+        return None
+    ends = list(boundaries[1:]) + [returns.index[-1] + pd.Timedelta(days=1)]
+    pieces = []
+    for start, end in zip(boundaries, ends, strict=True):
+        train = returns.loc[: start - pd.Timedelta(days=1)]
+        if len(train) < min_history:
+            continue
+        model = store.get(start) if store is not None else None
+        if model is None:
+            if not fit_missing:
+                return None
+            model = AssetRegimeModel(jump_penalty=cfg.jump_penalty, n_regimes=cfg.n_regimes,
+                                     halflives=cfg.feature_halflives).fit(train)
+            if store is not None:
+                store.put(start, model)
+        window = returns.loc[: end - pd.Timedelta(days=1)]
+        completed = end <= returns.index[-1]
+        fp = _fingerprint(window) if (store is not None and completed) else None
+        cached = store.segment(start, fp) if fp else None
+        if cached is not None:
+            pieces.append(cached)
+            continue
+        piece = model.regime_probabilities(window, online=True).loc[start:]
+        if fp:
+            store.put_segment(start, fp, piece)
+        pieces.append(piece)
+    if not pieces:
+        return None
+    return pd.concat(pieces)

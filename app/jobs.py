@@ -24,7 +24,7 @@ never surprise-fit or hit Yahoo).
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -36,15 +36,15 @@ from app.services import Services
 from app.signals import build_report, render_email, should_email
 from app.state import job_lock, load_state, save_state
 from core.calendar import ET, latest_completed_session, next_trading_day
-from core.config import MODELS_DIR
-from core.regimes import AssetRegimeModel
+from core.execution import fund_buys
+from core.regimes import settings_key
 
 log = logging.getLogger("pfm.jobs")
-MIN_HISTORY_DAYS = 750
-RETRY_MINUTES = 60          # back-off while an expected session's bar is missing
+RETRY_MINUTES = 60          # back-off while an expected session's close is missing
 ERROR_EMAIL_INTERVAL = timedelta(hours=20)
 CATCH_UP_MINUTES = 20
-PENDING_EMAIL_MAX_AGE = timedelta(days=2)
+NON_TRADE_EMAIL_TTL = timedelta(days=2)    # check-ins, regime notes, problem reports
+STALE_CLOSE_ALERT = timedelta(hours=14)    # close still missing next morning -> tell user
 
 
 def _now(now: datetime | None = None) -> datetime:
@@ -62,49 +62,83 @@ def alert_prefs(services: Services) -> dict:
     return {key: get(key, "1") == "1" for key in keys}
 
 
-def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
-                   now: datetime, kind: str, session: str | None = None) -> str | None:
-    """Send now; on SMTP failure keep the message for the catch-up to retry.
-    Returns the subject when sent. Unconfigured email is not an error."""
-    if not notify.configured():
-        return None
+def execution_deadline(alert_session: str) -> datetime:
+    """When an alert's orders stop being executable: the next session's close."""
+    nxt = next_trading_day(date.fromisoformat(alert_session))
+    return datetime.combine(nxt, time(16, 0), tzinfo=ET)
+
+
+def _deliver(state: dict, message: dict, now: datetime) -> bool:
+    """Send a message dict. On failure it stays queued with its *original*
+    queued_at and deadline; on success it is logged and — only for a trade
+    alert delivered while its orders are still executable — arms auto-record."""
     try:
-        notify.send_email(subject, text, html)
+        notify.send_email(message["subject"], message["text"], message.get("html"))
     except Exception as exc:  # network/SMTP trouble: retry later
         log.warning("alert email failed, will retry: %s", exc)
-        state["pending_email"] = {"subject": subject, "text": text, "html": html,
-                                  "kind": kind, "session": session,
-                                  "queued_at": _iso(now), "error": str(exc)}
-        return None
-    state["last_email"] = {"at": _iso(now), "subject": subject, "kind": kind,
-                           "session": session}
+        message["error"] = str(exc)
+        message["attempts"] = int(message.get("attempts", 0)) + 1
+        state["pending_email"] = message
+        return False
+    state["last_email"] = {"at": _iso(now), "subject": message["subject"],
+                           "kind": message.get("kind"), "session": message.get("session")}
     state.pop("pending_email", None)
-    return subject
+    fills = message.get("fills")
+    if fills and now <= datetime.fromisoformat(message["deadline"]):
+        state["pending_fills"] = fills
+    return True
 
 
-def _flush_pending_email(state: dict, now: datetime) -> None:
+def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
+                   now: datetime, kind: str, session: str | None = None,
+                   fills: dict | None = None) -> str | None:
+    """Send now or queue for retry. Returns the subject when sent. Unconfigured
+    email is not an error (and arms nothing: no alert reached anyone)."""
+    if not notify.configured():
+        return None
+    deadline = (execution_deadline(session) if fills and session
+                else now + NON_TRADE_EMAIL_TTL)
+    message = {"subject": subject, "text": text, "html": html, "kind": kind,
+               "session": session, "queued_at": _iso(now), "deadline": _iso(deadline),
+               "fills": fills}
+    return subject if _deliver(state, message, now) else None
+
+
+def _flush_pending_email(state: dict, now: datetime, may_send: bool) -> None:
     pending = state.get("pending_email")
     if not pending:
         return
-    if now - datetime.fromisoformat(pending["queued_at"]) > PENDING_EMAIL_MAX_AGE:
-        log.warning("dropping stale pending email: %s", pending["subject"])
+    deadline = (pending.get("deadline")
+                or _iso(datetime.fromisoformat(pending["queued_at"]) + NON_TRADE_EMAIL_TTL))
+    if now > datetime.fromisoformat(deadline):
+        log.warning("dropping expired pending email: %s", pending["subject"])
         state.pop("pending_email")
         return
-    _send_or_queue(state, pending["subject"], pending["text"], pending.get("html"), now,
-                   pending.get("kind", "alert"), pending.get("session"))
+    if may_send and notify.configured():  # honour send=False and paused alerts
+        pending["deadline"] = deadline
+        _deliver(state, pending, now)
 
 
 def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
-                    send: bool) -> None:
+                    may_send: bool) -> None:
     state["last_error"] = {"at": _iso(now), "what": what, "error": f"{type(exc).__name__}: {exc}"}
     last = state.get("last_error_email_at")
-    if send and (last is None or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL):
+    if may_send and (last is None or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL):
         text = (f"The portfolio manager's {what} failed at {_iso(now)}:\n\n"
                 f"{type(exc).__name__}: {exc}\n\n"
                 "It will keep retrying automatically. Logs: data/logs/. "
                 "Run `pfm status` for details.")
         if _send_or_queue(state, f"[PFM] Problem: {what} failed", text, None, now, "error"):
             state["last_error_email_at"] = _iso(now)
+
+
+def _closing_data_overdue(state: dict, expected: date, now: datetime, may_send: bool,
+                          detail: str) -> None:
+    """Keep retrying quietly; once the close is still missing the next
+    morning, record it as a failure (emailed at most once a day)."""
+    close = datetime.combine(expected, time(16, 0), tzinfo=ET)
+    if now - close > STALE_CLOSE_ALERT:
+        _record_failure(state, "closing-price download", RuntimeError(detail), now, may_send)
 
 
 def _snapshot(services: Services, session: str) -> None:
@@ -122,12 +156,14 @@ def auto_record_enabled(services: Services) -> bool:
 
 
 def _auto_record_fills(services: Services, state: dict, session: str) -> dict | None:
-    """Opt-in: book the last alert's trades as filled at the next session's close.
+    """Opt-in: book a *delivered* alert's trades as filled at the next close.
 
-    For a user who executes nearly every alert, this keeps the ledger current
-    with zero effort. It stands down if anything was recorded after the alert
-    (Record as executed, an import, a manual trade), and Robinhood imports
-    later replace these provisional 'auto' rows with the real fills.
+    Armed only when the alert email went out before its execution deadline
+    (see _deliver). Stands down if anything was recorded after the alert
+    (Record as executed, an import, a manual trade). Books only sells the
+    alert allowed (a PDT-blocked sell was never placed), then buys budgeted
+    against cash plus those proceeds at fill prices — never an unfunded buy.
+    Robinhood imports later replace these provisional 'auto' rows.
     """
     pending = state.get("pending_fills")
     if not pending or session <= pending["alert_session"]:
@@ -140,33 +176,45 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
         state["last_auto_record"] = {"alert_session": alert, "count": 0,
                                      "skipped": "fills were recorded by hand"}
         return state["last_auto_record"]
-    fill_day = next_trading_day(date.fromisoformat(alert)).isoformat()
-    closes = services.close_prices().loc[: pd.Timestamp(fill_day)]
-    if closes.empty:
-        return None
-    px = closes.iloc[-1]
+    fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(alert)))
+    closes = services.close_prices()
+    if fill_day not in closes.index:
+        state["last_auto_record"] = {"alert_session": alert, "count": 0,
+                                     "skipped": "no final close for the fill session"}
+        return state["last_auto_record"]
+    px = closes.loc[fill_day]
+    day = fill_day.date().isoformat()
     held = services.ledger.positions().set_index("symbol")["quantity"]
     cash = services.cash()
     booked = 0
-    for t in sorted(pending["trades"], key=lambda t: t["side"] != "sell"):
+    for t in (t for t in pending["trades"] if t["side"] == "sell"):
         price = float(px.get(t["symbol"], float("nan")))
-        if not price > 0:
+        if not (t.get("pdt") or {}).get("allowed", True) or not price > 0:
             continue
-        qty = abs(t["dollars"]) / price
-        if t["side"] == "sell":
-            have = float(held.get(t["symbol"], 0.0))
-            qty = have if t["target_weight"] <= 1e-9 else min(qty, have)  # exits: all of it
+        have = float(held.get(t["symbol"], 0.0))
+        qty = have if t["target_weight"] <= 1e-9 else min(abs(t["dollars"]) / price, have)
         if qty <= 1e-9:
             continue
         try:
-            services.ledger.record_trade(t["symbol"], t["side"], qty, price, fill_day, "auto")
+            services.ledger.record_trade(t["symbol"], "sell", qty, price, day, "auto")
         except ValueError:
             continue
-        cash += qty * price * (1 if t["side"] == "sell" else -1)
+        cash += qty * price
         booked += 1
-    services.ledger.set_cash(max(cash, 0.0))
+    buys = [{**t, "price": float(px.get(t["symbol"], float("nan")))}
+            for t in pending["trades"] if t["side"] == "buy"]
+    funded, _ = fund_buys([b for b in buys if b["price"] > 0], cash)
+    for b in funded:
+        qty = b["dollars"] / b["price"]
+        try:
+            services.ledger.record_trade(b["symbol"], "buy", qty, b["price"], day, "auto")
+        except ValueError:
+            continue
+        cash -= qty * b["price"]
+        booked += 1
+    services.ledger.set_cash(max(cash, 0.0))  # >= -1 cent of rounding by construction
     services.invalidate()
-    info = {"alert_session": alert, "fill_session": fill_day, "count": booked}
+    info = {"alert_session": alert, "fill_session": day, "count": booked}
     state["last_auto_record"] = info
     log.info("auto-recorded %d fills from the %s alert", booked, alert)
     return info
@@ -174,126 +222,143 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
 
 def run_daily(services: Services, *, force: bool = False, send: bool = True,
               now: datetime | None = None) -> dict:
-    """Process the newest completed session once: refresh -> report -> email."""
+    """Process the newest completed session once: refresh -> report -> email.
+
+    State is saved on every exit, so a queued email that went out during a
+    back-off tick is never sent twice.
+    """
     now = _now(now)
     with job_lock():
         state = load_state()
-        _flush_pending_email(state, now)
-        expected = latest_completed_session(now).isoformat()
-        last = state.get("last_processed_session")
-        if not force and last and last >= expected:
-            save_state(state)
-            return {"status": "up_to_date", "session": last}
-        attempt = state.get("last_attempt_at")
-        if (not force and attempt and state.get("last_attempt_for") == expected
-                and now - datetime.fromisoformat(attempt) < timedelta(minutes=RETRY_MINUTES)):
-            return {"status": "backoff", "expected": expected}
-        state["last_attempt_at"], state["last_attempt_for"] = _iso(now), expected
-
         try:
-            services.refresh_prices()
-            session_ts = services.latest_session()
-            if session_ts is None:
-                raise RuntimeError("price cache has no market data after refresh")
-            session = session_ts.date().isoformat()
-            if not force and last and session <= last:
-                save_state(state)  # e.g. an unscheduled market closure
-                return {"status": "no_new_bar", "expected": expected, "latest": session}
-            auto = _auto_record_fills(services, state, session)
-            if force and last == session and state.get("last_context"):
-                # recomputing a processed session: reuse the context it was first
-                # decided in, or a decision day would turn into "quiet"
-                prior = state["last_context"]
-            else:
-                prior = {"last_processed": last,
-                         "last_period": state.get("last_decision_period")}
-            report = build_report(services, last_processed=prior["last_processed"],
-                                  last_period=prior["last_period"], now=now)
-            if auto and auto.get("count"):
-                report.notes.insert(0, (
-                    f"Auto-recorded {auto['count']} trades from the {auto['alert_session']} "
-                    f"alert at {auto['fill_session']} closing prices. If you traded "
-                    "differently, fix it with Sync with brokerage or a Robinhood import."))
-        except Exception as exc:
-            log.exception("daily job failed")
-            _record_failure(state, "daily update", exc, now, send)
+            return _run_daily(services, state, force, send, now)
+        finally:
             save_state(state)
-            return {"status": "error", "error": str(exc)}
 
-        emailed = None
-        prefs = alert_prefs(services)
-        if send and prefs["email_enabled"] and should_email(
-                report, prefs["email_checkin"], prefs["email_regime_changes"]):
-            subject, text, html = render_email(report)
-            emailed = _send_or_queue(state, subject, text, html, now, report.kind,
-                                     report.session)
-        state["last_processed_session"] = report.session
-        state["last_context"] = prior
-        if report.decision_day:
-            state["last_decision_period"] = report.period
-        state["last_report"] = report.to_dict()
-        if report.actionable:
-            state["pending_fills"] = {"alert_session": report.session,
-                                      "trades": report.trades}
-        state.pop("last_error", None)
-        _snapshot(services, report.session)
-        save_state(state)
-        log.info("processed %s: %s (emailed=%s)", report.session, report.kind, bool(emailed))
-        return {"status": "processed", "session": report.session, "kind": report.kind,
-                "emailed": emailed}
+
+def _run_daily(services: Services, state: dict, force: bool, send: bool,
+               now: datetime) -> dict:
+    prefs = alert_prefs(services)
+    may_send = send and prefs["email_enabled"]
+    _flush_pending_email(state, now, may_send)
+    expected = latest_completed_session(now)
+    expected_iso = expected.isoformat()
+    last = state.get("last_processed_session")
+    if not force and last and last >= expected_iso:
+        return {"status": "up_to_date", "session": last}
+    attempt = state.get("last_attempt_at")
+    if (not force and attempt and state.get("last_attempt_for") == expected_iso
+            and now - datetime.fromisoformat(attempt) < timedelta(minutes=RETRY_MINUTES)):
+        return {"status": "backoff", "expected": expected_iso}
+    state["last_attempt_at"], state["last_attempt_for"] = _iso(now), expected_iso
+
+    try:
+        services.refresh_prices()
+        session_ts = services.latest_session()  # newest *final* market close
+        if session_ts is None:
+            raise RuntimeError("price cache has no market data after refresh")
+        session = session_ts.date().isoformat()
+        recompute = force and last == session
+        if session < expected_iso and not recompute:
+            # the expected close isn't final yet (or the market didn't open):
+            # never decide on an older or partial bar — retry later
+            _closing_data_overdue(state, expected, now, may_send,
+                                  f"no final {services.cfg.market_symbol} close for "
+                                  f"{expected_iso}")
+            return {"status": "no_new_bar", "expected": expected_iso, "latest": session}
+        if not force and last and session <= last:
+            return {"status": "no_new_bar", "expected": expected_iso, "latest": session}
+        missing = services.missing_closes(session_ts)
+        if missing:
+            _closing_data_overdue(state, expected, now, may_send,
+                                  f"no final close for {', '.join(missing)} on {session}")
+            return {"status": "incomplete_closes", "session": session, "missing": missing}
+        if not services.models_ready():
+            # don't spend the period's decision on a model-less "hold": the
+            # catch-up refits first and this session is retried
+            return {"status": "models_not_ready", "session": session}
+        auto = _auto_record_fills(services, state, session)
+        if recompute and state.get("last_context"):
+            # recomputing a processed session: reuse the context it was first
+            # decided in, or a decision day would turn into "quiet"
+            prior = state["last_context"]
+        else:
+            prior = {"last_processed": last,
+                     "last_period": state.get("last_decision_period")}
+        report = build_report(services, last_processed=prior["last_processed"],
+                              last_period=prior["last_period"], now=now)
+        if auto and auto.get("count"):
+            report.notes.insert(0, (
+                f"Auto-recorded {auto['count']} trades from the {auto['alert_session']} "
+                f"alert at {auto['fill_session']} closing prices. If you traded "
+                "differently, fix it with Sync with brokerage or a Robinhood import."))
+    except Exception as exc:
+        log.exception("daily job failed")
+        _record_failure(state, "daily update", exc, now, may_send)
+        return {"status": "error", "error": str(exc)}
+
+    emailed = None
+    if may_send and should_email(report, prefs["email_checkin"],
+                                 prefs["email_regime_changes"]):
+        subject, text, html = render_email(report)
+        fills = ({"alert_session": report.session, "trades": report.trades}
+                 if report.actionable else None)
+        emailed = _send_or_queue(state, subject, text, html, now, report.kind,
+                                 report.session, fills)
+    state["last_processed_session"] = report.session
+    state["last_context"] = prior
+    if report.decision_day:
+        state["last_decision_period"] = report.period
+    state["last_report"] = report.to_dict()
+    state.pop("last_error", None)
+    _snapshot(services, report.session)
+    log.info("processed %s: %s (emailed=%s)", report.session, report.kind, bool(emailed))
+    return {"status": "processed", "session": report.session, "kind": report.kind,
+            "emailed": emailed}
 
 
 def weekly_refit(services: Services) -> None:
-    """Refit market + asset CJMs with frozen hyperparameters."""
-    log.info("weekly job: refitting jump models (frozen hyperparameters)")
+    """Fit any missing walk-forward vintages (frozen hyperparameters).
+
+    Vintages are the backtest's yearly fits, so most weeks there is nothing
+    new; a new one appears each January, and all are refitted when model
+    settings change. Assets gain or lose optimizer eligibility here.
+    """
+    log.info("refit job: fitting missing walk-forward vintages")
     services.refresh_prices()
-    cfg = services.cfg
-
-    market_ret = services.returns()[cfg.market_symbol].dropna()
-    AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-        .fit(market_ret, cfg.train_start).save(MODELS_DIR / "market_cjm.joblib")
-
+    done = services.ensure_vintages()
     for _, asset in services.universe().iterrows():
-        if asset["status"] == "retired":
+        sym, status = asset["symbol"], asset["status"]
+        if status == "retired" or sym not in done:
             continue
-        sym = asset["symbol"]
-        series = services._asset_series(sym)
-        if len(series) < MIN_HISTORY_DAYS:
-            services.ledger.set_asset_status(sym, "insufficient-history")
-            continue
-        AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-            .fit(series, cfg.train_start).save(MODELS_DIR / f"{sym}_cjm.joblib")
-        if asset["status"] in ("provisional", "insufficient-history"):
+        if done[sym] and status in ("provisional", "insufficient-history"):
             services.ledger.set_asset_status(sym, "active")
-        log.info("refit %s", sym)
+        elif not done[sym] and status != "insufficient-history":
+            services.ledger.set_asset_status(sym, "insufficient-history")
     services.invalidate()
 
 
 def _last_refit(state: dict) -> datetime | None:
     if state.get("last_refit_at"):
         return datetime.fromisoformat(state["last_refit_at"])
-    artifact = MODELS_DIR / "market_cjm.joblib"   # models fitted before state existed
-    if artifact.exists():
-        return datetime.fromtimestamp(artifact.stat().st_mtime, tz=ET)
     return None
 
 
 def model_settings_key(cfg) -> str:
-    """Settings baked into fitted jump models; a change makes them stale."""
-    return f"lambda={cfg.jump_penalty}|halflives={list(cfg.feature_halflives)}|" \
-           f"train_start={cfg.train_start}"
+    """Settings baked into fitted vintages; a change makes them stale."""
+    return settings_key(cfg)
 
 
 def run_weekly_refit(services: Services, *, force: bool = False,
                      now: datetime | None = None, send: bool = True) -> dict:
     """Refit when due: weekly, preferring weekends; overdue after 8 days; and
-    immediately when the model settings in config changed since the last fit."""
+    immediately when vintages are missing or model settings changed."""
     now = _now(now)
     with job_lock():
         state = load_state()
         last = _last_refit(state)
         stale_settings = state.get("model_settings") != model_settings_key(services.cfg)
-        if not force and last is not None and not stale_settings:
+        if not force and last is not None and not stale_settings and services.models_ready():
             age = now - last
             if age < timedelta(days=6, hours=12):
                 return {"status": "up_to_date", "last_refit_at": _iso(last)}
@@ -303,7 +368,7 @@ def run_weekly_refit(services: Services, *, force: bool = False,
             weekly_refit(services)
         except Exception as exc:
             log.exception("weekly refit failed")
-            _record_failure(state, "weekly model refit", exc, now, send)
+            _record_failure(state, "model refit", exc, now, send)
             save_state(state)
             return {"status": "error", "error": str(exc)}
         state["last_refit_at"] = _iso(now)
@@ -313,8 +378,9 @@ def run_weekly_refit(services: Services, *, force: bool = False,
 
 
 def catch_up(services: Services) -> None:
-    """Run whatever is due — safe to call any time (startup, timer, wake)."""
-    for job in (run_daily, run_weekly_refit):
+    """Run whatever is due — safe to call any time (startup, timer, wake).
+    Models first: a decision must never be made before they're ready."""
+    for job in (run_weekly_refit, run_daily):
         try:
             job(services)
         except Exception:  # never let the timer thread die

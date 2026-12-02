@@ -17,6 +17,7 @@ informational (e.g. GBT forecasts are still shown, not traded on).
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -30,7 +31,13 @@ from core.config import (
     load_strategy_config,
     load_universe_seed,
 )
-from core.data import daily_returns, load_close_prices, risk_free_rate, update_price_cache
+from core.data import (
+    daily_returns,
+    final_mask,
+    load_close_prices,
+    risk_free_rate,
+    update_price_cache,
+)
 from core.estimates import (
     historical_var_cvar,
     mixture_moments,
@@ -39,7 +46,13 @@ from core.estimates import (
     regime_corr_matrix,
     regime_covariance,
 )
-from core.execution import check_sell, pdt_status, recommend_tactic, smart_trade_decision
+from core.execution import (
+    check_sell,
+    fund_buys,
+    pdt_status,
+    recommend_tactic,
+    smart_trade_decision,
+)
 from core.forecasting import RegimeForecaster
 from core.optimize import (
     apply_market_blend,
@@ -49,11 +62,19 @@ from core.optimize import (
     suggest_trades,
 )
 from core.portfolio import Ledger, market_value_weights
-from core.regimes import AssetRegimeModel
+from core.regimes import VintageStore, refit_boundaries, settings_key, stitched_probs
 
 TRADING_DAYS = 252
 VAR_LEVELS = (0.05, 0.01)
 VAR_HORIZONS = (1, 10)
+
+
+def _fit_vintages(args) -> tuple[str, bool]:
+    """Process-pool worker: fit (and cache) every missing vintage of one series."""
+    name, series, boundaries, cfg, root = args
+    store = VintageStore(Path(root), name, settings_key(cfg))
+    return name, stitched_probs(series, boundaries, cfg, store=store,
+                                fit_missing=True) is not None
 
 
 def _annualize(mu_daily: float, vol_daily: float, rf_daily: float = 0.0) -> dict:
@@ -80,7 +101,7 @@ class Services:
         return self.ledger.universe()
 
     def model_symbols(self) -> list[str]:
-        """Universe members that are optimizer-eligible and have a CJM artifact.
+        """Universe members that are optimizer-eligible and have fitted vintages.
 
         Categories in ``cfg.exclude_categories`` (default config: single
         stocks, which added no out-of-sample edge — DESIGN.md section 12) stay
@@ -89,7 +110,11 @@ class Services:
         uni = self.universe()
         eligible = uni[(uni["status"] == "active")
                        & ~uni["category"].isin(self.cfg.exclude_categories)]["symbol"]
-        return [s for s in eligible if (MODELS_DIR / f"{s}_cjm.joblib").exists()]
+        return [s for s in eligible if self._asset_probs(s) is not None]
+
+    def models_ready(self) -> bool:
+        """Vintages exist for the market and at least one tradeable asset."""
+        return self._market_probs() is not None and bool(self.model_symbols())
 
     def refresh_prices(self, extra: list[str] | None = None) -> None:
         held = set(self.ledger.positions()["symbol"]) | set(extra or [])
@@ -107,13 +132,13 @@ class Services:
         """
         if not PRICES_PATH.exists():
             return {"data_through": None, "last_refreshed": None, "symbol_count": 0}
-        panel = pd.read_parquet(PRICES_PATH, columns=["date", "symbol"])
+        panel = pd.read_parquet(PRICES_PATH)
         last_refreshed = datetime.fromtimestamp(
             PRICES_PATH.stat().st_mtime, tz=timezone.utc).astimezone()
         through = None
-        if len(panel):
-            last_bar = panel["date"].max()
-            through = min(last_bar, pd.Timestamp(latest_completed_session()))
+        final = panel[final_mask(panel).to_numpy()] if len(panel) else panel
+        if len(final):
+            through = min(final["date"].max(), pd.Timestamp(latest_completed_session()))
         return {
             "data_through": str(through.date()) if through is not None else None,
             "last_refreshed": last_refreshed.isoformat(timespec="seconds"),
@@ -155,10 +180,12 @@ class Services:
         model fed that bar would flip regimes and targets on intraday noise
         (and the alert job would treat a half-day as a session). Partial
         rows stay in the parquet cache and are overwritten by the next refresh.
-        Rows are also restricted to the market symbol's trading days.
+        Rows are also restricted to the market symbol's trading days, and only
+        final closes are read: a quote cached intraday never becomes "the
+        close" just because the clock passed 16:35 (core.data.final_mask).
         """
         def compute():
-            close = load_close_prices(PRICES_PATH)
+            close = load_close_prices(PRICES_PATH, final_only=True)
             close = close.loc[: pd.Timestamp(latest_completed_session())]
             # exchange calendar only: a weekend-trading proxy (BTC-USD for IBIT)
             # then gets Friday->Monday returns, exactly like the ETF it stands for
@@ -183,6 +210,31 @@ class Services:
         """Cash balance persisted in the ledger (shared by browser and jobs)."""
         return self.ledger.cash
 
+    def decision_symbols(self) -> set[str]:
+        """Everything a trade decision reads a price for."""
+        held = set(self.ledger.positions()["symbol"])
+        return set(self.model_symbols()) | held | {self.cfg.market_symbol}
+
+    def missing_closes(self, session: pd.Timestamp) -> list[str]:
+        """Decision symbols without a final close for ``session``.
+
+        A symbol that printed in the previous few sessions must print this one
+        too; one that hasn't traded lately (halted, delisted) can't block the
+        alert forever. Prices are never forward-filled into a decision.
+        """
+        close = self.close_prices()
+        recent = close.loc[:session].tail(6)
+        missing = []
+        for sym in sorted(self.decision_symbols()):
+            if sym not in recent:
+                missing.append(sym)
+                continue
+            col = recent[sym]
+            today = col.get(session)
+            if (today is None or pd.isna(today)) and col.iloc[:-1].notna().any():
+                missing.append(sym)
+        return missing
+
     def latest_session(self) -> pd.Timestamp | None:
         """Date of the newest market bar in the cache."""
         rets = self.returns()
@@ -198,15 +250,60 @@ class Services:
 
     # ---------------------------------------------------------------- regimes
 
-    def _market_probs(self) -> pd.DataFrame | None:
-        """Full online market regime-probability path (None without artifact)."""
+    # ------------------------------------------------- walk-forward vintages
+
+    def _vintage_store(self, name: str) -> VintageStore:
+        return VintageStore(MODELS_DIR / "vintages", name, settings_key(self.cfg))
+
+    def _training_window(self, series: pd.Series) -> pd.Series:
+        """The data the backtest fits and infers on: from cfg.train_start."""
+        return series.loc[self.cfg.train_start:] if self.cfg.train_start else series
+
+    def _boundaries(self) -> pd.DatetimeIndex:
+        """Yearly refit dates, anchored like the backtest's (market series)."""
         def compute():
-            artifact = MODELS_DIR / "market_cjm.joblib"
-            if not artifact.exists():
-                return None
-            model = AssetRegimeModel.load(artifact)
-            ret = self.returns()[self.cfg.market_symbol].dropna()
-            return model.regime_probabilities(ret, online=True)
+            mkt = self._training_window(self.returns()[self.cfg.market_symbol].dropna())
+            return refit_boundaries(mkt.index)
+        return self._cached("boundaries", compute)
+
+    def _stitched(self, name: str, series: pd.Series, fit_missing: bool = False):
+        return stitched_probs(self._training_window(series), self._boundaries(), self.cfg,
+                              store=self._vintage_store(name), fit_missing=fit_missing)
+
+    def ensure_vintages(self, symbols: list[str] | None = None, n_jobs: int = -1) -> dict:
+        """Fit any missing vintages (market + universe); the refit job's work.
+
+        Returns {name: fitted?}. Assets without enough history are skipped.
+        """
+        import os
+        from concurrent.futures import ProcessPoolExecutor
+
+        if symbols is None:
+            uni = self.universe()
+            symbols = list(uni[uni["status"] != "retired"]["symbol"])
+        jobs = [(self.cfg.market_symbol,
+                 self.returns()[self.cfg.market_symbol].dropna())]
+        for sym in symbols:
+            try:
+                jobs.append((sym, self._asset_series(sym)))
+            except KeyError:  # no prices cached for it (or its proxy) yet
+                continue
+        args = [(name, self._training_window(series), self._boundaries(), self.cfg,
+                 str(MODELS_DIR / "vintages")) for name, series in jobs]
+        workers = (os.cpu_count() or 1) if n_jobs == -1 else max(n_jobs, 1)
+        if workers > 1 and len(args) > 1:
+            with ProcessPoolExecutor(min(workers, len(args))) as pool:
+                done = dict(pool.map(_fit_vintages, args))
+        else:
+            done = dict(map(_fit_vintages, args))
+        self.invalidate()
+        return done
+
+    def _market_probs(self) -> pd.DataFrame | None:
+        """Stitched online market regime path (None until vintages exist)."""
+        def compute():
+            series = self.returns()[self.cfg.market_symbol].dropna()
+            return self._stitched(self.cfg.market_symbol, series)
         return self._cached("market_probs", compute)
 
     def market_regime(self) -> dict | None:
@@ -223,15 +320,20 @@ class Services:
             "history": history.rename_axis("date").reset_index().to_dict(orient="records"),
         }
 
+    def _proxy(self, symbol: str) -> str | None:
+        uni = self.universe().set_index("symbol")
+        proxy = uni.loc[symbol, "proxy_symbol"] if symbol in uni.index else None
+        return proxy if isinstance(proxy, str) and proxy else None
+
     def _asset_probs(self, symbol: str) -> pd.DataFrame | None:
-        """Online (causal) regime-probability path for one asset — the same
-        kind of path the backtest conditions on. None without an artifact."""
+        """Stitched online regime path for one asset — the same walk-forward
+        vintages the backtest conditions on. None until they're fitted."""
         def compute():
-            cjm_path = MODELS_DIR / f"{symbol}_cjm.joblib"
-            if not cjm_path.exists():
+            try:
+                series = self._asset_series(symbol)
+            except KeyError:
                 return None
-            series = self._asset_series(symbol)
-            return AssetRegimeModel.load(cjm_path).regime_probabilities(series, online=True)
+            return self._stitched(symbol, series)
         return self._cached(f"asset_probs:{symbol}", compute)
 
     def asset_regimes(self) -> list[dict]:
@@ -543,30 +645,36 @@ class Services:
         trades = suggest_trades(current, target, capital, est["mu"], est["sigma"],
                                 self.rf_daily(), band)
         trades = trades[trades["dollars"].abs() >= self.cfg.min_trade_dollars]
-        rebalance = (decision["trade"] if smart else True) and not trades.empty
-        result["action"] = "rebalance" if rebalance else "hold"
 
         # sells first: on a cash account the proceeds fund the buys
         trades = trades.assign(_sell=trades["side"] == "sell").sort_values(
             ["_sell", "priority"], ascending=[False, False])
+        orders = []
         for sym, row in trades.iterrows():
-            qty_trade = abs(row["dollars"]) / prices.get(sym, float("nan"))
+            price = float(prices.get(sym, float("nan")))
+            qty_trade = abs(row["dollars"]) / price
             check = ({"allowed": True, "is_day_trade": False, "reason": ""}
                      if row["side"] == "buy"
                      else check_sell(self.ledger, sym, qty_trade, as_of,
                                      self.cfg.pdt_day_trade_budget,
                                      self.cfg.pdt_window_business_days))
-            result["trades"].append({
+            orders.append({
                 "symbol": sym, "side": row["side"],
                 "dollars": round(float(row["dollars"]), 2),
                 "quantity": round(float(qty_trade), 6),
-                "price": round(float(prices.get(sym, float("nan"))), 4),
+                "price": round(price, 4),
                 "current_weight": round(float(row["current_weight"]), 4),
                 "target_weight": round(float(row["target_weight"]), 4),
                 "marginal_sharpe": round(float(row["marginal_sharpe"]), 4),
-                "actionable": rebalance,
                 "pdt": check,
             })
+        # band filtering can keep a buy while dropping the sells that funded it:
+        # never suggest spending more than cash + the sells that will execute
+        orders, funding = fund_buys(orders, cash, self.cfg.min_trade_dollars)
+        result["funding"] = funding
+        rebalance = (decision["trade"] if smart else True) and bool(orders)
+        result["action"] = "rebalance" if rebalance else "hold"
+        result["trades"] = [{**o, "actionable": rebalance} for o in orders]
         return result
 
     def tactic(self, spread_bps: float, urgent: bool, vol_spike: bool = False) -> dict:

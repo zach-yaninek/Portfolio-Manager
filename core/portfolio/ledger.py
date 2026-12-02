@@ -14,7 +14,9 @@ Quantities are REAL throughout: Robinhood positions are fractional shares.
 
 from __future__ import annotations
 
+import functools
 import sqlite3
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,6 +81,24 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+def _serialized(method):
+    """Run the method holding the ledger's lock.
+
+    One sqlite3 connection is shared by the API's worker threads and the
+    background jobs, and a transaction belongs to the connection, not the
+    thread: without this, any thread's commit could commit another thread's
+    half-finished work (e.g. a cash update landing between a Robinhood
+    import's delete and its replay). Every public operation therefore runs as
+    one complete, uninterleaved transaction scope. Re-entrant, so methods can
+    call each other.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 @dataclass(frozen=True)
 class DayTrade:
     symbol: str
@@ -87,6 +107,7 @@ class DayTrade:
 
 class Ledger:
     def __init__(self, path: Path | str = ":memory:"):
+        self._lock = threading.RLock()
         if str(path) != ":memory:":
             # fresh clones have no data/ yet (it's gitignored)
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -98,11 +119,13 @@ class Ledger:
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()
 
     # ------------------------------------------------------------------ trades
 
+    @_serialized
     def record_trade(
         self,
         symbol: str,
@@ -151,6 +174,7 @@ class Ledger:
                 (trade_id, symbol, quantity, quantity, price, executed_at),
             )
 
+    @_serialized
     def replace_trades(self, frame: pd.DataFrame, start: str, end: str,
                        source: str = "robinhood") -> dict:
         """Make ``frame`` the record for trades dated ``start``..``end``.
@@ -182,6 +206,7 @@ class Ledger:
         self._conn.commit()
         return {"replaced": removed, "added": len(frame)}
 
+    @_serialized
     def rebuild(self) -> None:
         """Recompute lots and realized P&L from the trades table."""
         try:
@@ -239,6 +264,7 @@ class Ledger:
             )
             remaining -= take
 
+    @_serialized
     def sync_positions(
         self, targets: dict[str, float], prices: dict[str, float], executed_at: str
     ) -> list[dict]:
@@ -274,6 +300,7 @@ class Ledger:
         self._conn.commit()
         return made
 
+    @_serialized
     def import_trades(self, frame: pd.DataFrame, source: str = "csv") -> int:
         """Bulk import from a DataFrame with columns symbol, side, quantity, price,
         executed_at. Rows are applied in executed_at order. Returns count."""
@@ -291,6 +318,7 @@ class Ledger:
 
     # --------------------------------------------------------------- positions
 
+    @_serialized
     def position_quantity(self, symbol: str) -> float:
         row = self._conn.execute(
             "SELECT COALESCE(SUM(quantity_remaining), 0) AS qty FROM lots WHERE symbol = ?",
@@ -298,6 +326,7 @@ class Ledger:
         ).fetchone()
         return float(row["qty"])
 
+    @_serialized
     def positions(self) -> pd.DataFrame:
         """Open positions with FIFO-weighted average cost."""
         return pd.read_sql_query(
@@ -308,6 +337,7 @@ class Ledger:
             params=(_QTY_EPS,),
         )
 
+    @_serialized
     def realized_pnl(self) -> pd.DataFrame:
         return pd.read_sql_query(
             "SELECT symbol, quantity, open_price, close_price, opened_at, closed_at,"
@@ -317,6 +347,7 @@ class Ledger:
 
     # -------------------------------------------------------------- PDT guard
 
+    @_serialized
     def day_trades(self) -> list[DayTrade]:
         """Round trips opened and closed the same trading day.
 
@@ -329,6 +360,7 @@ class Ledger:
         ).fetchall()
         return [DayTrade(r["symbol"], r["d"]) for r in rows]
 
+    @_serialized
     def day_trades_in_window(
         self, as_of: str, window_business_days: int = 5
     ) -> list[DayTrade]:
@@ -337,6 +369,7 @@ class Ledger:
         days = {d.date().isoformat() for d in window}
         return [dt for dt in self.day_trades() if dt.date in days]
 
+    @_serialized
     def would_be_day_trade(self, symbol: str, sell_quantity: float, as_of: str) -> bool:
         """Would selling now close shares bought today? (FIFO-aware.)
 
@@ -355,6 +388,7 @@ class Ledger:
 
     # --------------------------------------------------------------- universe
 
+    @_serialized
     def seed_universe(self, assets: list[dict]) -> None:
         """Idempotent bootstrap from universe_seed.yaml entries."""
         for asset in assets:
@@ -366,6 +400,7 @@ class Ledger:
             )
         self._conn.commit()
 
+    @_serialized
     def universe(self, status: str | None = None) -> pd.DataFrame:
         query = "SELECT * FROM universe"
         params: tuple = ()
@@ -374,6 +409,7 @@ class Ledger:
             params = (status,)
         return pd.read_sql_query(query + " ORDER BY symbol", self._conn, params=params)
 
+    @_serialized
     def add_asset(
         self, symbol: str, category: str, proxy_symbol: str | None = None,
         status: str = "provisional", notes: str | None = None,
@@ -385,6 +421,7 @@ class Ledger:
         )
         self._conn.commit()
 
+    @_serialized
     def set_asset_status(self, symbol: str, status: str) -> None:
         symbol = symbol.upper()
         if status == "retired" and self.position_quantity(symbol) > _QTY_EPS:
@@ -399,6 +436,7 @@ class Ledger:
 
     # -------------------------------------------------------------- snapshots
 
+    @_serialized
     def record_snapshot(self, date: str, total_value: float, cash: float = 0.0) -> None:
         self._conn.execute(
             "INSERT INTO snapshots (date, total_value, cash) VALUES (?, ?, ?)"
@@ -408,27 +446,32 @@ class Ledger:
         )
         self._conn.commit()
 
+    @_serialized
     def snapshots(self) -> pd.DataFrame:
         return pd.read_sql_query(
             "SELECT date, total_value, cash FROM snapshots ORDER BY date", self._conn
         )
 
+    @_serialized
     def has_trades_after(self, day: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM trades WHERE date(executed_at) > date(?) LIMIT 1", (day,)
         ).fetchone()
         return row is not None
 
+    @_serialized
     def last_trade_date(self) -> str | None:
         row = self._conn.execute("SELECT MAX(date(executed_at)) AS d FROM trades").fetchone()
         return row["d"]
 
     # --------------------------------------------------------------- settings
 
+    @_serialized
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
+    @_serialized
     def set_setting(self, key: str, value: str) -> None:
         self._conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?)"
@@ -439,9 +482,11 @@ class Ledger:
         self._conn.commit()
 
     @property
+    @_serialized
     def cash(self) -> float:
         return float(self.get_setting("cash", "0") or 0.0)
 
+    @_serialized
     def set_cash(self, value: float) -> None:
         if value < 0:
             raise ValueError("cash cannot be negative")

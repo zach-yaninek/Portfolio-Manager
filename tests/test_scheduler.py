@@ -120,7 +120,9 @@ def test_is_stale_logic(monkeypatch, tmp_path):
     assert s.is_stale()
 
     def write_through(date):
-        pd.DataFrame({"date": [pd.Timestamp(date)], "symbol": ["SPY"]}).to_parquet(cache)
+        # a real download: stamped with when it was fetched (now)
+        pd.DataFrame({"date": [pd.Timestamp(date)], "symbol": ["SPY"],
+                      "fetched_at": [pd.Timestamp.now(tz="UTC")]}).to_parquet(cache)
 
     # cache current to the latest expected close -> fresh
     write_through(s._latest_expected_close())

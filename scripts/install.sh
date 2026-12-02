@@ -24,8 +24,8 @@ fi
 echo "Installing dependencies (first run takes a few minutes)…"
 .venv/bin/python -m pip install --quiet -e ".[app]"
 
-if [[ ! -f data/models/market_cjm.joblib ]]; then
-  echo "No fitted models yet — fitting with the frozen defaults (a few minutes)…"
+if [[ ! -d data/models/vintages ]]; then
+  echo "No fitted models yet — fitting walk-forward vintages (a few minutes, once)…"
   .venv/bin/python scripts/fit_models.py
 fi
 

@@ -184,3 +184,33 @@ def test_replace_trades_is_atomic_when_history_is_short():
         led.replace_trades(bad, "2026-03-01", "2026-03-31")
     assert led.positions().set_index("symbol")["quantity"].to_dict() == {"SPY": 1.0}
     led.close()
+
+
+def test_replace_is_isolated_from_a_concurrent_writer():
+    """Review P1: a settings write landing between delete and replay used to
+    commit half of the replacement; the failed replay then couldn't roll back."""
+    import threading
+    import time
+
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 500.0, "2026-01-02")
+    in_replay = threading.Event()
+
+    def failing_replay():
+        in_replay.set()
+        time.sleep(0.3)          # window for the other thread's commit
+        raise ValueError("simulated oversell during replay")
+
+    led._replay = failing_replay
+    writer = threading.Thread(target=lambda: (in_replay.wait(5), led.set_cash(5.0)))
+    writer.start()
+    frame = pd.DataFrame({"symbol": ["SPY"], "side": ["sell"], "quantity": [3.0],
+                          "price": [600.0], "executed_at": ["2026-03-02"]})
+    with pytest.raises(ValueError, match="simulated oversell"):
+        led.replace_trades(frame, "2026-01-01", "2026-12-31")
+    writer.join(5)
+    trades = led._conn.execute("SELECT symbol, side FROM trades").fetchall()
+    assert [tuple(t) for t in trades] == [("SPY", "buy")]      # nothing half-applied
+    assert led.positions().set_index("symbol")["quantity"].to_dict() == {"SPY": 1.0}
+    assert led.cash == 5.0                                      # the writer still ran
+    led.close()

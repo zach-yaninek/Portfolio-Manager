@@ -101,3 +101,18 @@ def test_send_uses_starttls_or_ssl(monkeypatch, port, cls_name):
     assert msg.is_multipart()  # text + html alternatives
     bodies = [part.get_content() for part in msg.iter_parts()]
     assert "plain body" in bodies[0] and "html body" in bodies[1]
+
+
+def test_refuses_to_authenticate_without_starttls(monkeypatch):
+    """Review P2: credentials and orders must never go over a plaintext link."""
+    class NoTLS(FakeSMTP):
+        def has_extn(self, name):
+            return False
+
+    FakeSMTP.instances.clear()
+    monkeypatch.setattr(notify.smtplib, "SMTP", NoTLS)
+    notify.save_email_config("smtp.example.com", 587, "me@example.com", "pw", "to@example.com")
+    with pytest.raises(RuntimeError, match="STARTTLS"):
+        notify.send_email("Subject", "orders")
+    smtp = FakeSMTP.instances[-1]
+    assert smtp.login_args is None and smtp.sent == []

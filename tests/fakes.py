@@ -60,6 +60,9 @@ class FakeServices:
         self.refreshes = 0
         self.refresh_error: Exception | None = None
         self.advance_on_refresh = False
+        self.missing: list[str] = []       # symbols without a final close
+        self.ready = True                  # model vintages fitted
+        self.refits = 0
 
     # data
     def refresh_prices(self):
@@ -81,6 +84,20 @@ class FakeServices:
 
     def cash(self):
         return self.ledger.cash
+
+    def missing_closes(self, session):
+        return list(self.missing)
+
+    def models_ready(self):
+        return self.ready
+
+    def ensure_vintages(self, symbols=None, n_jobs=-1):
+        self.refits += 1
+        self.ready = True
+        return {}
+
+    def universe(self):
+        return pd.DataFrame(columns=["symbol", "status"])
 
     def invalidate(self):
         pass

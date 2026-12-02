@@ -143,3 +143,24 @@ def test_monthly_rebalance_dates():
     assert rebalance_dates(index, "monthly").equals(dates)
     with pytest.raises(ValueError):
         rebalance_dates(index, "daily")
+
+
+def test_excess_sharpe_is_net_of_costs():
+    """Review P2: costs used to lower equity but not the reported Sharpe."""
+    rng = np.random.default_rng(1)
+    idx = pd.bdate_range("2024-01-01", periods=120)
+    rets = pd.DataFrame(rng.normal(0.0005, 0.01, (120, 2)), index=idx, columns=["A", "B"])
+    flip = iter([pd.Series({"A": 1.0}), pd.Series({"B": 1.0})] * 60)
+    free = run_backtest(rets, lambda d: next(flip), idx[::5], cost_bps=0.0, no_trade_band=0.0)
+    flip = iter([pd.Series({"A": 1.0}), pd.Series({"B": 1.0})] * 60)
+    costly = run_backtest(rets, lambda d: next(flip), idx[::5], cost_bps=150.0,
+                          no_trade_band=0.0)
+    assert costly.equity.iloc[-1] < free.equity.iloc[-1]
+    assert costly.metrics["sharpe_excess"] < free.metrics["sharpe_excess"] - 0.5
+
+
+def test_first_day_cost_counts_in_returns():
+    rets = pd.DataFrame({"A": [0.0] * 10}, index=IDX[:10])
+    res = run_backtest(rets, lambda d: pd.Series({"A": 1.0}), IDX[:1], cost_bps=100.0)
+    assert res.equity.iloc[0] == pytest.approx(0.99)
+    assert res.metrics["ann_return"] < 0

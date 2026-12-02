@@ -116,8 +116,56 @@ function Alerts() {
   );
 }
 
+function FillTable({ trades, fills, setFill }) {
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th></th><th>Side</th><th>Symbol</th><th className="num">Amount</th>
+          <th className="num">Shares filled</th><th className="num">Fill price</th>
+          <th className="num">Now → target</th><th>PDT</th>
+        </tr>
+      </thead>
+      <tbody>
+        {trades.map((t) => (
+          <tr key={t.symbol} style={{ opacity: t.pdt?.allowed === false ? 0.5 : 1 }}>
+            <td>
+              <input type="checkbox" checked={!!fills[t.symbol]?.on}
+                onChange={(e) => setFill(t.symbol, { on: e.target.checked })} />
+            </td>
+            <td><span className={`pill ${t.side}`}>{t.side}</span></td>
+            <td><strong>{t.symbol}</strong></td>
+            <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
+            <td className="num">
+              <input className="cell" type="number" step="any" min="0"
+                value={fills[t.symbol]?.quantity ?? ""}
+                onChange={(e) => setFill(t.symbol, { quantity: e.target.value })} />
+            </td>
+            <td className="num">
+              <input className="cell" type="number" step="any" min="0"
+                value={fills[t.symbol]?.price ?? ""}
+                onChange={(e) => setFill(t.symbol, { price: e.target.value })} />
+            </td>
+            <td className="num muted">
+              {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
+            </td>
+            <td className="muted" style={{ maxWidth: 200 }}>
+              {t.pdt?.is_day_trade ? t.pdt.reason : "—"}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+const KIND_LABEL = {
+  rebalance: "REBALANCE", urgent: "URGENT REBALANCE", hold: "HOLD", quiet: "NO DECISION DUE",
+};
+
 export default function Execution({ onCashChange }) {
-  const [data, setData] = useState(null);
+  const [signal, setSignal] = useState(undefined);   // saved report: what the alert said
+  const [preview, setPreview] = useState(null);      // current optimizer output
   const [error, setError] = useState("");
   const [spread, setSpread] = useState(4);
   const [urgent, setUrgent] = useState(false);
@@ -127,18 +175,20 @@ export default function Execution({ onCashChange }) {
   const [recorded, setRecorded] = useState("");
 
   const load = useCallback(() => {
-    get("/api/suggestions")
-      .then((d) => {
-        setData(d);
-        // prefill one editable fill per trade; pre-select when actionable
+    get("/api/signals/latest")
+      .then((report) => {
+        setSignal(report);
+        // fill defaults come from the alert's own orders; pre-select only an
+        // actionable alert whose fills haven't been recorded yet
         const next = {};
-        d.trades.forEach((t) => {
-          next[t.symbol] = { on: t.actionable && t.pdt.allowed,
+        (report?.trades ?? []).forEach((t) => {
+          next[t.symbol] = { on: !report.recorded && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });
         setFills(next);
       })
       .catch((e) => setError(e.message));
+    get("/api/suggestions").then(setPreview).catch(() => setPreview(null));
   }, []);
   useEffect(load, [load]);
 
@@ -149,12 +199,16 @@ export default function Execution({ onCashChange }) {
   const setFill = (sym, patch) => setFills((f) => ({ ...f, [sym]: { ...f[sym], ...patch } }));
 
   const recordFills = async () => {
-    const trades = data.trades
+    const trades = (signal?.trades ?? [])
       .filter((t) => fills[t.symbol]?.on)
       .map((t) => ({ symbol: t.symbol, side: t.side,
                      quantity: Number(fills[t.symbol].quantity),
                      price: Number(fills[t.symbol].price) }));
     if (!trades.length) return;
+    if (trades.some((t) => !(t.quantity > 0) || !(t.price > 0))) {
+      setRecorded("Every selected fill needs shares and a price above zero.");
+      return;
+    }
     setRecording(true);
     setRecorded("");
     try {
@@ -171,102 +225,104 @@ export default function Execution({ onCashChange }) {
   };
 
   if (error) return <div className="error">{error}</div>;
-  if (!data) return <div className="notice">Loading suggestions…</div>;
+  if (signal === undefined) return <div className="notice">Loading the latest signal…</div>;
 
-  const pdt = data.pdt;
-  const selected = data.trades.filter((t) => fills[t.symbol]?.on).length;
-  const rebalance = data.action === "rebalance";
+  const pdt = preview?.pdt;
+  const orders = signal?.trades ?? [];
+  const actionable = ["rebalance", "urgent"].includes(signal?.kind) && orders.length > 0;
+  const selected = orders.filter((t) => fills[t.symbol]?.on).length;
 
   return (
     <>
       <section>
         <h2>What to do</h2>
-        <span className={`pill ${rebalance ? "buy" : "retired"}`} style={{ fontSize: 14 }}>
-          {rebalance ? "REBALANCE" : "HOLD"}
-        </span>
-        {data.smart_rule && (
-          <div className="sub" style={{ marginTop: 8 }}>
-            Smart trading rule: expected gain {data.smart_rule.expected_gain_bps} bps over{" "}
-            {data.smart_rule.horizon_days} days vs cost {data.smart_rule.cost_bps} bps
-            {" → net "}{data.smart_rule.net_benefit_bps} bps
-            {!data.smart_rule.enabled && " (advisory — trade_rule is band)"}
-          </div>
-        )}
-        <div className="sub">
-          Strategy capital {fmtUsd(data.capital)} (cash {fmtUsd(data.cash)}). Alerts follow
-          the backtested schedule: trades are only due on decision days or regime triggers.
-        </div>
-        {data.unmanaged.length > 0 && (
-          <div className="sub">
-            Outside the strategy: {data.unmanaged.map((u) => u.symbol).join(", ")} — not part
-            of the optimized universe, so excluded from sizing and never auto-traded.
-          </div>
-        )}
-      </section>
-
-      <section>
-        <h2>Suggested trades</h2>
-        {data.trades.length === 0 ? (
+        {!signal ? (
           <div className="notice">
-            Nothing to trade — the portfolio is within tolerance of target.
+            No signal yet — the first one is computed after the next close.
           </div>
         ) : (
           <>
+            <span className={`pill ${actionable ? "buy" : "retired"}`} style={{ fontSize: 14 }}>
+              {KIND_LABEL[signal.kind] ?? signal.kind.toUpperCase()}
+            </span>
+            <div className="sub" style={{ marginTop: 8 }}>
+              From the {signal.session} close
+              {signal.generated_at && ` (computed ${fmtDateTime(signal.generated_at)})`} —
+              the same signal the alert email carried.
+              {signal.smart_rule && ` Smart rule: +${signal.smart_rule.expected_gain_bps} bps ` +
+                `expected over ${signal.smart_rule.horizon_days} days vs ` +
+                `${signal.smart_rule.cost_bps} bps cost.`}
+            </div>
+            {(signal.notes ?? []).map((n, i) => <div key={i} className="sub">{n}</div>)}
+          </>
+        )}
+      </section>
+
+      {actionable && (
+        <section>
+          <h2>Orders from the {signal.session} signal</h2>
+          {signal.recorded && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Fills after this signal are already in the ledger — nothing is pre-selected.
+            </div>
+          )}
+          <FillTable trades={orders} fills={fills} setFill={setFill} />
+          <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14 }}>
+            <button className="primary" disabled={!selected || recording} onClick={recordFills}>
+              {recording ? "Recording…" : `Record ${selected} as executed`}
+            </button>
+            <span className="sub">
+              Sells are listed first — their proceeds fund the buys. Adjust shares and price
+              to your actual fills; cash updates automatically.
+            </span>
+          </div>
+          {recorded && <div className="sub" style={{ marginTop: 8 }}>{recorded}</div>}
+        </section>
+      )}
+
+      {preview && (
+        <section>
+          <h2>Preview: current optimizer output</h2>
+          <div className="sub" style={{ marginBottom: 8 }}>
+            Not a scheduled trade. Orders are due only on decision days or a regime trigger,
+            when an alert is sent; this shows where today's estimates would point
+            ({preview.action}). Strategy capital {fmtUsd(preview.capital)} (cash{" "}
+            {fmtUsd(preview.cash)}).
+          </div>
+          {preview.unmanaged.length > 0 && (
+            <div className="sub">
+              Outside the strategy: {preview.unmanaged.map((u) => u.symbol).join(", ")} — not
+              part of the optimized universe, so excluded from sizing and never auto-traded.
+            </div>
+          )}
+          {preview.trades.length === 0 ? (
+            <div className="notice">The portfolio is within tolerance of target.</div>
+          ) : (
             <table>
               <thead>
-                <tr>
-                  <th></th><th>Side</th><th>Symbol</th><th className="num">Amount</th>
-                  <th className="num">Shares filled</th><th className="num">Fill price</th>
-                  <th className="num">Now → target</th><th>PDT</th>
-                </tr>
+                <tr><th>Side</th><th>Symbol</th><th className="num">Amount</th>
+                  <th className="num">Now → target</th></tr>
               </thead>
               <tbody>
-                {data.trades.map((t) => (
-                  <tr key={t.symbol} style={{ opacity: t.actionable && t.pdt.allowed ? 1 : 0.5 }}>
-                    <td>
-                      <input type="checkbox" checked={!!fills[t.symbol]?.on}
-                        onChange={(e) => setFill(t.symbol, { on: e.target.checked })} />
-                    </td>
+                {preview.trades.map((t) => (
+                  <tr key={t.symbol}>
                     <td><span className={`pill ${t.side}`}>{t.side}</span></td>
                     <td><strong>{t.symbol}</strong></td>
                     <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
-                    <td className="num">
-                      <input className="cell" type="number" step="any" min="0"
-                        value={fills[t.symbol]?.quantity ?? ""}
-                        onChange={(e) => setFill(t.symbol, { quantity: e.target.value })} />
-                    </td>
-                    <td className="num">
-                      <input className="cell" type="number" step="any" min="0"
-                        value={fills[t.symbol]?.price ?? ""}
-                        onChange={(e) => setFill(t.symbol, { price: e.target.value })} />
-                    </td>
                     <td className="num muted">
                       {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
-                    </td>
-                    <td className="muted" style={{ maxWidth: 200 }}>
-                      {t.pdt.is_day_trade ? t.pdt.reason : "—"}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
-            <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14 }}>
-              <button className="primary" disabled={!selected || recording} onClick={recordFills}>
-                {recording ? "Recording…" : `Record ${selected} as executed`}
-              </button>
-              <span className="sub">
-                Sells are listed first — their proceeds fund the buys. Adjust shares and price
-                to your actual fills; cash updates automatically.
-              </span>
-            </div>
-            {recorded && <div className="sub" style={{ marginTop: 8 }}>{recorded}</div>}
-          </>
-        )}
-      </section>
+          )}
+        </section>
+      )}
 
       <Alerts />
 
-      <section>
+      {pdt && (<section>
         <h2>Pattern day trade budget</h2>
         <div className="stat-row">
           <div className="stat">
@@ -287,7 +343,7 @@ export default function Execution({ onCashChange }) {
             ))}
           </div>
         )}
-      </section>
+      </section>)}
 
       <section>
         <h2>Execution tactic</h2>

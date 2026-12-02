@@ -213,14 +213,15 @@ Separate **inference** (cheap, daily) from **refitting** (weekly) from **re-tuni
 | Update regime probabilities & forecasts with latest prices | Daily, after close | App scheduled job |
 | Reoptimize weights | **Weekly (weekend run → live Monday)** — monthly since 2026-12 (`rebalance_frequency`, section 12.7) | App scheduled job |
 | Event-driven reoptimization | When the market or a held asset's forecast regime flips with smoothed probability > 0.7 for 2 consecutive closes | App scheduled job |
+| Fit missing JM vintages (frozen hyperparameters): one new yearly fit per series each January, all of them when model settings change (section 13) | Checked weekly (Sat) and by catch-up before each daily run | App scheduled job |
+| Refit GBT forecasters (display only since section 12.4) | With the notebooks | Notebooks (manual) |
+| Re-tune λ, GBT hyperparameters via time-series CV | Monthly/quarterly, or after model-health alerts | **Notebooks (manual)** |
 
 The trigger's threshold (0.7) and smoothing window (2 closes) are config parameters
 (`config/strategy.yaml`), and the backtester sweeps them — the defaults are priors to
 be validated, not constants. Because the trigger evaluates on *closing* data, event
 trades execute the next morning, which also keeps them from becoming same-day round
 trips (see PDT guard, Section 10).
-| Refit JMs + GBT forecasters (frozen hyperparameters) | Weekly (weekend) | App scheduled job |
-| Re-tune λ, GBT hyperparameters via time-series CV | Monthly/quarterly, or after model-health alerts | **Notebooks (manual)** |
 
 Your weekly-plus-regime-trigger instinct is right; the only additions are (a) daily
 *inference* so the dashboard and trigger are always current, and (b) the 2-day smoothing
@@ -258,9 +259,15 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   with per-asset status badges.
 
 ### 6.3 Execution — Prescriptive
+- **What to do** comes from the saved signal, the report the daily job made for the
+  latest processed close, which is what the alert email carried (and the page says
+  whether it went out). Its orders prefill the fill form unless fills were already
+  recorded since. The optimizer's current output is shown below only as a
+  labelled preview: orders are due on decision days or a regime trigger, not
+  whenever today's estimates drift (section 13).
 - Suggested trades: ranked by marginal contribution to portfolio Sharpe
-  (∂Sharpe/∂w_i per dollar), filtered by no-trade bands; regime-trigger trades flagged
-  urgent.
+  (∂Sharpe/∂w_i per dollar), filtered by no-trade bands, buys funded by cash plus the
+  executing sells; regime-trigger trades flagged urgent.
 - Trade queue with per-trade execution tactic recommendation (below).
 - **PDT guard widget:** day trades used in the rolling 5-business-day window (X/3),
   with the date each one ages out; queued trades that *would* create a 4th day trade
@@ -313,12 +320,16 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
 
 - **Prices:** yfinance daily OHLCV (auto-adjusted), cached to `data/prices.parquet`;
   incremental daily pulls; `^GSPC`, `^VIX`, `^IRX` (13-week T-bill → risk-free rate)
-  alongside the universe.
+  alongside the universe. Each downloaded row carries `fetched_at` (UTC), which is
+  what tells a final close from an intraday quote (section 13).
 - **Ledger:** SQLite — `trades` (immutable rows), `lots` (FIFO state), `fills`
   (execution log), `snapshots` (daily portfolio value for the equity curve),
-  `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1).
-- **Model artifacts:** `data/models/{ticker}_cjm.joblib`, `{ticker}_gbt.joblib` +
-  `fit_metadata.json` (fit date, λ, CV scores, data range).
+  `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1),
+  `settings` (cash, alert preferences, the `trades_version` change counter).
+- **Model artifacts:** jump-model vintages in `data/models/vintages/<ticker>/`: a
+  `settings.txt` marker (λ, halflives, training start, K), one `<Jan 1>.joblib` per
+  yearly fit, and cached online probabilities for completed years (section 13).
+  Notebook-fitted `{ticker}_gbt.joblib` forecasters sit in `data/models/`.
 - **Robinhood sync:** the app stays broker-agnostic (no stable public Robinhood API).
   Primary input is CSV/manual entry; the Robinhood MCP (via Claude) can be used to
   spot-check that the local ledger matches actual positions.
@@ -413,9 +424,12 @@ subtle full-width banner tint rather than alarm-red UI.
 ## 12. Strategy review (2026-12-01)
 
 Walk-forward backtests through the production pipeline, reproducible with
-`python scripts/strategy_review.py` (to within ~0.02 Sharpe: the script aligns
-every series to the exchange calendar, the exploratory runs used each panel's own
-dates). Two conventions changed from section 11 and
+`python scripts/strategy_review.py`, which runs every group including the GBT
+comparison in 12.4 (to within ~0.03 Sharpe: the script aligns every series to the
+exchange calendar, the exploratory runs used each panel's own dates). Every figure is
+computed from the equity path, i.e. net of trading costs. (`BacktestResult.metrics`
+used to compute excess Sharpe from pre-cost returns — fixed; that affected
+`scripts/backtest_sweeps.py`, not these tables.) Two conventions changed from section 11 and
 apply to every number here: **fills land one session after the signal close**
 (what an after-close email acted on the next day achieves — lag 0 was an
 idealization), and **Sharpe is in excess of T-bills** (section 11's "Sharpe" was
@@ -430,11 +444,12 @@ terms the 2026-06 operating point reads 8.4% / Sharpe 0.80 / maxDD −16.3% over
 | | Backtest (validated) | Live app before | Now |
 |---|---|---|---|
 | Regime path for μ/σ estimation | online (causal) | **smoothed** (hindsight): bull−bear mean spread +48%/yr vs +6%/yr | online |
+| Regime-model vintages | one fit per year, on data before its Jan 1 | **the newest weekly refit relabelled all history** (parameters that had seen the later data) | the backtest's yearly vintages, fitted once and cached (section 13) |
 | Regime forecast | persistence | GBT, never walk-forward validated | persistence (GBT shown, not traded — 12.4) |
 | Universe | 21 ETFs | 35 incl. 14 single stocks | stocks excluded (12.2) |
 | Whether to trade | trade rule; smart = all deltas | smart verdict advisory, 2% band always | trade rule as configured |
 | Model fitting window | from 2008 | each series' full history (S&P from 1927) | `train_start` shared (12.6) |
-| Bars | daily closes | intraday partial bar during market hours | completed sessions only |
+| Bars | daily closes | intraday partial bar during market hours | final closes only (fetch-time stamps, section 13) |
 
 Also fixed: with a weekend-trading symbol cached (BTC-USD, the documented IBIT
 proxy) every Monday return was NaN under pandas 3 (`daily_returns` now works per
@@ -591,10 +606,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
                                                  │  FastAPI API + built React app
                                                  │  APScheduler (America/New_York)
                                                  │    16:35 Mon–Fri  daily job
-                                                 │    Sat 08:00      weekly refit
-                                                 │    every 20 min   catch-up (+ once at startup)
+                                                 │    Sat 08:00      refit (fit missing model vintages)
+                                                 │    every 20 min   catch-up: refit if due, then daily
                                                  ▼
-          run_daily: refresh ─► SignalReport ─► email (SMTP) ─► data/state.json
+   run_daily: refresh ─► final closes + models ready? ─► SignalReport ─► email ─► data/state.json
 ```
 
 - **One process, one URL.** The backend serves `frontend/dist` (built by
@@ -614,10 +629,31 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   (`scripts/make_icon.py`: matplotlib mathtext outlines, so no font dependency →
   SVG and 16–1024 px PNGs → `AppIcon.icns` via `build_icns`); the dashboard ships it
   as favicon, apple-touch-icon and web-app manifest, so Safari's *Add to Dock* matches.
-- **Completed sessions only.** `Services.close_prices()` cuts the panel at the
+- **Final closes only.** Every downloaded price row is stamped with its fetch time,
+  and a bar counts as a session's close only if it was fetched at or after 16:15 ET
+  on its own date (`core.data.final_mask`). An intraday quote cached at 3 pm never
+  becomes "the close" because the clock passed 16:35 or the next refresh failed.
+  Rows cached before stamps existed are trusted only where a later row proves they
+  were re-downloaded. `Services.close_prices()` reads final rows only, cut at the
   latest *completed* NYSE session (`core/calendar.py`: holidays incl. Good Friday and
-  observance rules, 16:35 ET cutoff). Yahoo's intraday partial bar never reaches the
-  models, so regimes/targets can't flicker during market hours.
+  observance rules, 1 pm early closes, 16:35 ET cutoff), so regimes and targets
+  can't flicker on intraday noise. A session is processed only when the market and
+  every symbol the orders are priced from have a final close for it (a position the
+  strategy doesn't manage can't hold an alert back); until then it stays pending and
+  is retried hourly, and a close still missing the next morning becomes a problem
+  email. Nothing is forward-filled into a decision.
+- **Live inference runs the backtest's models.** The regime paths the optimizer
+  conditions on are the walk-forward *vintages* the backtest validated: per series,
+  one jump model per year, fitted on data before that Jan 1 and labelling its year
+  online, with the yearly segments stitched (`core/regimes/vintages.py`, shared by
+  `core.backtest.pipeline` and `Services`; `tests/test_vintage_parity.py` pins the
+  live and backtest paths equal date for date). Before, live relabelled all history
+  with the newest weekly fit, whose parameters had seen the later data. Vintages live
+  in `data/models/vintages/<SYMBOL>/`, written atomically; inference only reads them.
+  The refit job fits whatever is missing: a new vintage per series each January, all
+  of them when model settings change. The daily job won't process a session until
+  the models are ready, so a model-less "hold" can't use up a decision period, and
+  catch-up refits first, then decides on the same tick.
 - **Decision schedule = backtest schedule.** A report is a *decision* the first time
   a session in a new period (`rebalance_frequency`: ISO week or month) is
   processed — the live twin of `rebalance_dates()`. Missed sessions (Mac asleep)
@@ -628,30 +664,59 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
 - **Idempotent, sleep-proof jobs.** `run_daily` processes each session at most once
   (state file + inter-process `flock`), so the cron fire, the catch-up timer, app
   startup and a manual `pfm daily` can't double-alert. A laptop asleep at 16:35 gets
-  the alert within 20 minutes of waking — typically before the next open.
+  the alert within 20 minutes of waking — typically before the next open. The
+  dashboard's *Recompute signal now* recomputes a processed session without emailing
+  it again; if it finds a session nothing has processed yet, it processes it
+  normally, alert included. A send-free run (`pfm daily --no-email`) over such a
+  session is only a preview: nothing is marked processed, so the scheduled job still
+  sends that session's alert.
 - **Alert policy.** Email when trades are due (decision day or regime trigger, and the
   trade rule says the gain beats the cost) with the exact orders (sells first, dollars
   and shares, PDT notes, execution timing); one check-in per period when nothing is
-  due (toggle); a note on market regime changes (toggle). Failures (Yahoo, refit)
-  email at most once a day while retrying; an email that fails to send is retried
-  for two days.
+  due (toggle); a note on market regime changes (toggle). **Orders are always
+  fundable:** buys never spend more than cash plus the proceeds of the alert's sells
+  that will execute (`core/execution/funding.py`). The band can drop the small sells
+  meant to fund a buy, and a PDT-blocked sell funds nothing, so buys are scaled to fit
+  and the email says so. The backtest engine instead funds such a buy by
+  renormalising, which trims every position pro rata — sub-band trades live would
+  have to place by hand. Replaying the adopted package (2014–2026, excess over BIL as
+  in 12.2–12.5) with live's rule, leftover proceeds earning nothing: Sharpe 0.81 vs
+  0.83, CAGR 8.6% vs 8.75%, same drawdown and turnover. That is noise-level (12.6), so section 12's tables keep the
+  engine's rule. Failures (Yahoo, refit) email at most once a day while
+  retrying. An email that fails to send is retried only while alerts are on, until its
+  deadline: for orders, the next session's close (1 pm on early-close days), after
+  which they're stale; two days for anything else. The retry slot never lets a problem
+  report or note displace a waiting trade alert, and state is saved on every run, so a
+  retry is never sent twice.
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
-  the password goes to the macOS Keychain (`pfm-smtp`) when available. Nothing
-  personal is in the repo — it's public.
+  the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
+  offer STARTTLS before the login or any order is sent (465 is TLS from the start).
+  Nothing personal is in the repo — it's public.
 - **Closing the loop.** Trade sizes come from the ledger, so keeping it right must
   be cheap. Four paths, from zero effort to exact:
-  *auto-record* (opt-in; `auto_record_fills`) books each alert's trades at the next
-  session's close as source `auto`, standing down if anything was recorded after the
-  alert; *Record as executed* books the suggested fills (editable) and moves cash;
-  the **Robinhood account-activity CSV import** (`core/portfolio/robinhood.py`) books
-  real fills and is the record for its date range — `Ledger.replace_trades` deletes
-  every trade dated in the range (manual, suggested, auto, sync, earlier imports),
-  inserts the file's trades and rebuilds lots/realized P&L by FIFO replay, atomically
-  (a file that sells shares the earlier history lacks changes nothing) — so
-  provisional rows are superseded and overlapping re-imports never double count;
+  *auto-record* (opt-in; `auto_record_fills`) books an alert's trades at the next
+  session's close as source `auto`, but only for an alert that actually went out
+  before its deadline (not a send-free recompute, paused or unconfigured email, or a
+  failed send). It stands down if any trade was recorded after the alert was
+  computed, whatever date that trade carries (`Ledger.trades_version`). It books only
+  sells the alert allowed, then buys budgeted against cash plus those proceeds at
+  fill prices. *Record as executed* books the fills the Execution page shows: the
+  saved signal's orders, the same ones the email carried, editable. The optimizer's
+  current output appears below it only as a labelled preview. The **Robinhood
+  account-activity CSV import** (`core/portfolio/robinhood.py`) books real fills and
+  is the record for its date range. `Ledger.replace_trades` deletes every trade dated
+  in the range (manual, suggested, auto, sync, earlier imports), inserts the file's
+  trades and rebuilds lots and realized P&L by FIFO replay, atomically, so
+  provisional rows are superseded and overlapping re-imports never double count. It
+  refuses rather than guesses: a file with any unreadable trade row or line is
+  rejected before anything is written, and so is one whose history no longer fits
+  trades recorded after its range (the error says which date to export through).
   *Sync with brokerage* reconciles positions to typed-in share counts (adjustments
   tagged `sync`). Cash moved server-side (`settings` table) so the background job
-  sizes trades with it.
+  sizes trades with it. The ledger's one SQLite connection is shared by request
+  threads and jobs, so every public `Ledger` method runs under one re-entrant lock as
+  a complete transaction: a failure rolls back what it started, and no one else's
+  commit can land inside an import's delete-and-replay.
 
 Not done, deliberately: a cloud runner (GitHub Actions) would also cover a Mac
 that's off for days, but this repo is public — Actions logs and any holdings

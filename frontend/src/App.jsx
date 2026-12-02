@@ -23,14 +23,18 @@ export default function App() {
     get("/api/prices/status").then(setStatus).catch(() => setStatus(null));
     get("/api/settings")
       .then((s) => {
-        // one-time migration of the old browser-only cash value
+        // one-time migration of the old browser-only cash value: forget it
+        // only once the server holds a value, so a failed save can't lose it
         const legacy = Number(localStorage.getItem("pfm.cash")) || 0;
         if (!s.cash && legacy > 0) {
-          put("/api/settings", { cash: legacy }).then((r) => setCash(r.cash)).catch(() => {});
+          setCash(legacy);
+          put("/api/settings", { cash: legacy })
+            .then((r) => { setCash(r.cash); localStorage.removeItem("pfm.cash"); })
+            .catch(() => {});  // keep the legacy value; retried on next load
         } else {
           setCash(s.cash);
+          if (s.cash) localStorage.removeItem("pfm.cash");
         }
-        localStorage.removeItem("pfm.cash");
       })
       .catch(() => {});
   }, []);

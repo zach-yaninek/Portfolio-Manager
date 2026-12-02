@@ -136,6 +136,11 @@ def build_report(services, last_processed: str | None = None,
     if last_trade:
         notes.append(f"Trade sizes assume the holdings recorded in the app "
                      f"(last recorded trade: {last_trade}).")
+    funding = sugg.get("funding") or {}
+    if sugg["trades"] and funding.get("scale", 1.0) < 0.999:
+        budget = funding["cash"] + funding["sell_proceeds"]
+        notes.append(f"Buys scaled to {funding['scale']:.0%} to fit your cash plus this "
+                     f"alert's sells (${budget:,.2f}); no order spends money you don't have.")
     if sugg["unmanaged"]:
         names = ", ".join(u["symbol"] for u in sugg["unmanaged"])
         notes.append(f"Held outside the strategy (not optimized, never auto-traded): {names}.")

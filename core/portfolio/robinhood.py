@@ -50,40 +50,67 @@ def parse_activity(raw: bytes) -> tuple[pd.DataFrame, dict]:
     trades: symbol, side, quantity, price, executed_at (ISO date), sorted by
     date with buys before sells inside a day. summary: counts, the activity
     date range the file covers, and skipped activity by transaction code.
+
+    Strict, because an import *replaces* the ledger for the dates it covers:
+    if any Buy/Sell row can't be read — a blank price, a bad date, or a line
+    the CSV reader can't parse — it raises ValueError before anything is
+    written, rather than importing the readable rows and silently dropping
+    the rest from history. Robinhood's disclaimer footer is the one
+    malformed line it tolerates.
     """
+    malformed: list[str] = []
+
+    def on_bad_line(fields: list[str]) -> None:
+        # the disclaimer footer: every field empty except a trailing note
+        if not any(str(f).strip() for f in fields[:-1]):
+            return None
+        malformed.append(", ".join(str(f) for f in fields)[:120])
+        return None
+
     frame = pd.read_csv(io.BytesIO(raw), dtype=str, engine="python",
-                        on_bad_lines="skip", encoding="utf-8-sig")
+                        on_bad_lines=on_bad_line, encoding="utf-8-sig")
     frame.columns = [str(c).strip() for c in frame.columns]
     missing = [m for m in HEADER_MARKERS if m not in frame.columns]
     if missing:
         raise ValueError(f"not a Robinhood activity CSV (missing {missing})")
 
-    dates = pd.to_datetime(frame["Activity Date"].str.strip(), format="%m/%d/%Y",
+    dates = pd.to_datetime(frame["Activity Date"].fillna("").str.strip(), format="%m/%d/%Y",
                            errors="coerce")
     codes = frame["Trans Code"].fillna("").str.strip()
-    rows = dates.notna()
-    is_trade = rows & codes.isin(TRADE_CODES)
+    side = codes.str.lower().map({k.lower(): v for k, v in TRADE_CODES.items()})
+    is_trade = side.notna()
     sub = frame[is_trade]
     trades = pd.DataFrame({
         # Yahoo spells share classes with a dash (BRK-B), Robinhood with a dot
         "symbol": sub["Instrument"].fillna("").str.strip().str.upper()
                   .str.replace(".", "-", regex=False),
-        "side": codes[is_trade].map(TRADE_CODES),
+        "side": side[is_trade],
         "quantity": sub["Quantity"].map(_number),
         "price": sub["Price"].map(_number),
-        "executed_at": dates[is_trade].dt.date.astype(str),
+        "executed_at": dates[is_trade],
     })
-    bad = (trades["symbol"].eq("") | trades["quantity"].isna() | trades["price"].isna()
-           | (trades["quantity"] <= 0))
-    trades = trades[~bad]
+    bad = (trades["executed_at"].isna() | trades["symbol"].eq("")
+           | trades["quantity"].isna() | trades["price"].isna()
+           | (trades["quantity"] <= 0) | (trades["price"] < 0))
+    if bad.any() or malformed:
+        problems = [f"{r['Activity Date']} {r['Trans Code']} {r['Instrument']} "
+                    f"qty={r['Quantity']!s} price={r['Price']!s}"
+                    for _, r in sub[bad.to_numpy()].fillna("").iterrows()]
+        problems += [f"unparseable line: {m}" for m in malformed]
+        raise ValueError(
+            f"refusing to import: {len(problems)} trade row(s) could not be read, and "
+            "importing the rest would drop them from your history. Nothing was "
+            "changed. Re-export the file from Robinhood. Problems: "
+            + "; ".join(problems[:5]) + (" …" if len(problems) > 5 else ""))
+    trades["executed_at"] = trades["executed_at"].dt.date.astype(str)
     trades = (trades.assign(_order=trades["side"].eq("sell"))
               .sort_values(["executed_at", "_order"], kind="stable")
               .drop(columns="_order").reset_index(drop=True))
+    rows = dates.notna()
     other = codes[rows & ~is_trade & codes.ne("")].value_counts().to_dict()
     covered = dates[rows]
     summary = {
         "trades": len(trades),
-        "unparsed_trade_rows": int(bad.sum()),
         "other_activity": {str(k): int(v) for k, v in other.items()},
         "start": str(covered.min().date()) if len(covered) else None,
         "end": str(covered.max().date()) if len(covered) else None,

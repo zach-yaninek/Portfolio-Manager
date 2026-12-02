@@ -28,7 +28,7 @@ from core.estimates import (
     regime_covariance,
 )
 from core.optimize import apply_market_blend, max_return_target_vol, max_sharpe_long_only
-from core.regimes import AssetRegimeModel
+from core.regimes.vintages import stitched_probs
 
 
 def stitched_online_probs(
@@ -37,23 +37,15 @@ def stitched_online_probs(
     cfg: StrategyConfig,
     min_history: int = 750,
 ) -> pd.DataFrame:
-    """Causal regime-probability path under periodic refits."""
-    pieces = []
-    boundaries = list(refit_dates) + [returns.index[-1] + pd.Timedelta(days=1)]
-    for start, end in zip(boundaries[:-1], boundaries[1:]):
-        train = returns.loc[: start - pd.Timedelta(days=1)]
-        if len(train) < min_history:
-            continue
-        model = AssetRegimeModel(
-            jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives
-        ).fit(train)
-        probs = model.regime_probabilities(
-            returns.loc[: end - pd.Timedelta(days=1)], online=True
-        )
-        pieces.append(probs.loc[start:])
-    if not pieces:
+    """Causal regime-probability path under periodic refits.
+
+    One implementation for backtest and live (core.regimes.vintages): live
+    inference stitches the same vintages from its on-disk store.
+    """
+    probs = stitched_probs(returns, refit_dates, cfg, min_history)
+    if probs is None:
         raise ValueError("insufficient history before the first refit date")
-    return pd.concat(pieces)
+    return probs
 
 
 def _stitched_or_none(args):

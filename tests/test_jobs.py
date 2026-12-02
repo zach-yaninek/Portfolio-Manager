@@ -130,6 +130,7 @@ def test_weekly_refit_due_logic(outbox, monkeypatch):
     monkeypatch.setattr(jobs, "weekly_refit", lambda services: calls.append(1))
     svc = FakeServices(regime_path(["bull"] * 10))
     key = jobs.model_settings_key(svc.cfg)
+    # (models_ready is True on the fake; missing vintages force a refit — tested below)
     sat = et("2026-11-14 08:00")
     state_mod.save_state({"last_refit_at": (sat - timedelta(days=3)).isoformat(),
                           "model_settings": key})
@@ -208,4 +209,169 @@ def test_auto_record_off_by_default_and_never_books_stale_alerts(outbox):
     jobs.run_daily(svc, now=et("2026-11-10 16:40"))
     assert "pending_fills" not in load_state()               # consumed, not booked
     assert svc.ledger.positions().set_index("symbol")["quantity"].to_dict() == {"TLT": 20.0}
+    svc.ledger.close()
+
+
+# ------------------------------------------- review follow-ups (PR #3, P1/P2)
+
+
+def test_recompute_without_email_never_arms_auto_record(outbox):
+    """P1: 'Recompute signal now' (send=False) used to queue fills that the
+    next close booked although no alert went out."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, force=True, send=False, now=et("2026-11-09 16:40"))
+    assert "pending_fills" not in load_state() and outbox == []
+    svc.advance_on_refresh = True
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert svc.ledger.positions().set_index("symbol")["quantity"].to_dict() == {"TLT": 20.0}
+    svc.ledger.close()
+
+
+def test_paused_or_unconfigured_email_never_arms_auto_record(outbox, monkeypatch):
+    svc = _real_ledger_services(auto=True)
+    svc.ledger.set_setting("email_enabled", "0")
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert "pending_fills" not in load_state()
+    svc.ledger.close()
+    svc = _real_ledger_services(auto=True)
+    monkeypatch.setattr(notify, "configured", lambda: False)
+    state_mod.save_state({})
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert "pending_fills" not in load_state()
+    svc.ledger.close()
+
+
+def _failing_then(monkeypatch, outbox, fail_times):
+    calls = {"n": 0}
+
+    def send(subject, text, html=None, **kw):
+        calls["n"] += 1
+        if calls["n"] <= fail_times:
+            raise OSError("smtp down")
+        outbox.append(subject)
+    monkeypatch.setattr(notify, "send_email", send)
+    return calls
+
+
+def test_retry_delivered_in_time_arms_fills_late_delivery_does_not(outbox, monkeypatch):
+    svc = _real_ledger_services(auto=True)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))            # send fails, queued
+    queued = load_state()["pending_email"]
+    assert queued["deadline"].startswith("2026-11-10T16:00")   # next session's close
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))            # retry succeeds pre-open
+    assert outbox and load_state()["pending_fills"]["alert_session"] == "2026-11-09"
+    svc.ledger.close()
+
+    svc = _real_ledger_services(auto=True)
+    state_mod.save_state({})
+    outbox.clear()
+    _failing_then(monkeypatch, outbox, fail_times=10)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    jobs.run_daily(svc, now=et("2026-11-10 17:00"))            # past the deadline
+    st = load_state()
+    assert "pending_email" not in st and "pending_fills" not in st and outbox == []
+    svc.ledger.close()
+
+
+def test_failed_retry_keeps_original_queue_time(outbox, monkeypatch):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    _failing_then(monkeypatch, outbox, fail_times=10)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    first = load_state()["pending_email"]["queued_at"]
+    jobs.run_daily(svc, now=et("2026-11-09 18:00"))
+    pending = load_state()["pending_email"]
+    assert pending["queued_at"] == first and pending["attempts"] == 2
+
+
+def test_queued_email_respects_send_false_and_paused_alerts(outbox, monkeypatch):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))            # queued
+    jobs.run_daily(svc, send=False, now=et("2026-11-09 17:00"))
+    assert outbox == [] and "pending_email" in load_state()
+    svc.ledger.set_setting("email_enabled", "0")
+    jobs.run_daily(svc, now=et("2026-11-09 17:30"))
+    assert outbox == [] and "pending_email" in load_state()
+
+
+def test_flush_during_backoff_is_persisted_no_double_send(outbox):
+    """P2: a retry sent during a back-off tick returned without saving state,
+    so the same alert went out again on the next tick."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=4)    # Monday's close not in yet
+    state_mod.save_state({
+        "last_processed_session": "2026-11-06",
+        "last_attempt_at": et("2026-11-09 16:40").isoformat(),
+        "last_attempt_for": "2026-11-09",
+        "pending_email": {"subject": "[PFM] Check-in", "text": "t", "html": None,
+                          "kind": "hold", "session": "2026-11-06",
+                          "queued_at": et("2026-11-09 08:00").isoformat(),
+                          "deadline": et("2026-11-11 08:00").isoformat(), "fills": None},
+    })
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:50"))["status"] == "backoff"
+    assert jobs.run_daily(svc, now=et("2026-11-09 17:00"))["status"] == "backoff"
+    assert outbox == ["[PFM] Check-in"]                       # once, not per tick
+    assert "pending_email" not in load_state()
+
+
+def test_models_not_ready_leaves_the_decision_pending(outbox):
+    """P2: a model-less decision-day 'hold' used to consume the period."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.ready = False
+    res = jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert res["status"] == "models_not_ready" and outbox == []
+    st = load_state()
+    assert "last_processed_session" not in st and "last_decision_period" not in st
+    svc.ready = True
+    res = jobs.run_daily(svc, force=True, now=et("2026-11-09 17:45"))
+    assert res["kind"] == "rebalance"                          # the decision still happens
+
+
+def test_catch_up_refits_before_deciding(outbox, monkeypatch):
+    order = []
+    monkeypatch.setattr(jobs, "run_weekly_refit", lambda s: order.append("refit"))
+    monkeypatch.setattr(jobs, "run_daily", lambda s: order.append("daily"))
+    jobs.catch_up(object())
+    assert order == ["refit", "daily"]
+
+
+def test_incomplete_closes_keep_the_session_retryable(outbox):
+    """P1: never finalize a session on missing/forward-filled closes."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.missing = ["TLT"]
+    res = jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert res["status"] == "incomplete_closes" and res["missing"] == ["TLT"]
+    assert "last_processed_session" not in load_state() and outbox == []
+    res = jobs.run_daily(svc, now=et("2026-11-10 08:00"))      # still missing next morning
+    assert "closing-price download" in load_state()["last_error"]["what"]
+    svc.missing = []
+    res = jobs.run_daily(svc, now=et("2026-11-10 09:15"))
+    assert res["status"] == "processed" and res["session"] == "2026-11-09"
+
+
+def test_an_older_bar_is_not_processed_as_the_expected_session(outbox):
+    """P1: when the expected close isn't final, don't decide on an older one."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=4)    # data through Fri 11-06
+    res = jobs.run_daily(svc, now=et("2026-11-09 16:40"))     # expected Mon 11-09
+    assert res["status"] == "no_new_bar" and res["latest"] == "2026-11-06"
+    assert "last_processed_session" not in load_state()
+
+
+def test_auto_record_skips_blocked_sells_and_never_books_unfunded_buys(outbox, monkeypatch):
+    """P1: the auto-recorder booked PDT-blocked sells and unfunded buys,
+    then floored the cash deficit to zero."""
+    import fakes
+    svc = _real_ledger_services(auto=True)
+    blocked = [dict(fakes.TRADES[0], pdt={"allowed": False, "is_day_trade": True,
+                                         "reason": "budget"}),
+               dict(fakes.TRADES[1], dollars=5000.0)]
+    monkeypatch.setattr(svc, "suggestions", lambda cash=None: {
+        **FakeServices.suggestions(svc), "trades": [dict(t, actionable=True) for t in blocked]})
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.advance_on_refresh = True
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    pos = svc.ledger.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos["TLT"] == 20.0                                  # blocked sell not booked
+    assert pos["SPY"] == pytest.approx(500.0 / 700.0)          # buy limited to the $500 cash
+    assert svc.ledger.cash == pytest.approx(0.0, abs=0.02)
     svc.ledger.close()

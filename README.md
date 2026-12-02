@@ -34,31 +34,38 @@ After that:
   `~/Applications` to your Dock, or find it with Spotlight/Launchpad. It starts the
   app if it isn't running, then opens http://localhost:8000. (Moved the repo? Rerun
   `pfm app install`.)
-- After each close (4:35 pm ET) it refreshes prices and runs the strategy. When the
-  strategy says to trade — on its decision day or a market-regime trigger, filtered by
-  the smart trading rule — you get an **email with the exact orders** (sells first,
-  dollar amounts and share counts). Quiet periods send one short check-in per decision
-  period (toggle in the dashboard). If the Mac was asleep at the close, the alert
-  arrives within ~20 minutes of waking.
+- After each close (4:35 pm ET) it refreshes prices and runs the strategy, once it
+  has the *final* closing price for everything it trades (it retries hourly and
+  emails you if a close is still missing the next morning). When the strategy says to
+  trade — on its decision day or a market-regime trigger, filtered by the smart trading
+  rule — you get an **email with the exact orders** (sells first, dollar amounts and
+  share counts). The buys never spend more than your cash plus that email's sells. Quiet
+  periods send one short check-in per decision period (toggle in the dashboard). If the
+  Mac was asleep at the close, the alert arrives within ~20 minutes of waking. An email
+  that fails to send is retried until its orders go stale (the next session's close).
 - Trade the next session. Trade sizes in alerts come from the holdings the app has on
   record, so keep them current — pick whichever is least effort:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The
-    app books each alert's trades at the next session's close, and stands down
-    automatically if you recorded fills yourself.
-  - **One click:** Execution → adjust to your actual fills → **Record as executed**
-    (cash updates automatically).
+    app books each emailed alert's trades at the next session's close, only for alerts
+    that actually reached you in time, and stands down automatically if you recorded
+    any fills yourself.
+  - **One click:** Execution shows the latest alert's orders (the same ones as the
+    email); adjust to your actual fills → **Record as executed** (cash updates
+    automatically). The optimizer's current output below it is just a preview.
   - **Exact, in bulk:** Robinhood → Account → Reports and statements → Reports →
     *Account activity* CSV → import it on the Portfolio page. Real fill prices; it becomes
     the record for its date range (replacing app-recorded or auto-booked trades there), so
-    re-importing overlapping ranges never double counts. Monthly is plenty.
+    re-importing overlapping ranges never double counts. Monthly is plenty. A file the app
+    can't fully read is refused with nothing changed, so a bad export can't drop a fill.
   - **Quick fix:** Portfolio → **Sync with brokerage…** → type the share counts and cash
     your Robinhood app shows.
 - If something breaks (Yahoo down, a failed refit), you get one email a day about it
   while the app keeps retrying.
 
 Handy commands (all optional): `pfm status` · `pfm email test` · `pfm daily --show`
-(recompute and print the latest signal) · `pfm service logs` · `pfm app install` ·
-`pfm service uninstall`.
+(print the latest signal) · `pfm daily --no-email --show` (preview a close the app
+hasn't processed yet, without using up its alert) · `pfm service logs` ·
+`pfm app install` · `pfm service uninstall`.
 
 ## Status
 
@@ -88,12 +95,12 @@ source .venv/bin/activate
 pip install -e ".[dev,app]"
 pytest -m "not slow"        # fast suite; plain `pytest` includes model-fitting tests
 
-# fit model artifacts (full CV workflow lives in notebooks/)
+# fit the walk-forward model vintages (the refit job does this too; CV lives in notebooks/)
 python scripts/fit_models.py
 
 # walk-forward parameter sweeps (CLI twin of notebooks/backtest.ipynb)
 python scripts/backtest_sweeps.py
-python scripts/strategy_review.py      # the 2026-12 review's experiments (DESIGN.md 12)
+python scripts/strategy_review.py      # every 2026-12 review experiment incl. GBT (DESIGN.md 12)
 
 # one-time: register the venv as a Jupyter kernel for the notebooks
 pip install -e ".[notebooks]"

@@ -5,9 +5,8 @@ pipeline the sweeps use, with fills one session after the signal (what an
 after-close email acted on the next day achieves) and Sharpe in excess of the
 T-bill rate (^IRX).
 
-    python scripts/strategy_review.py                 # all groups except gbt
+    python scripts/strategy_review.py                 # every group (~10-20 min cold)
     python scripts/strategy_review.py conditioning universe
-    python scripts/strategy_review.py gbt             # slow: ~270 XGBoost fits
 
 Groups:
   conditioning  bull-bear mean spread under same-day / lagged / smoothed regimes
@@ -73,8 +72,8 @@ class Data:
         self.etfs = [a["symbol"] for a in seed if a["category"] != "stock"]
         self.live_stocks = [a["symbol"] for a in seed if a["category"] == "stock"]
         needed = set(self.etfs + self.live_stocks + SECTORS + FACTORS + BONDS_X + EXANTE_2013)
-        update_price_cache(sorted(needed | {cfg.market_symbol, cfg.risk_free_symbol}),
-                           PRICES_PATH)
+        covariates = {cfg.market_symbol, cfg.risk_free_symbol, cfg.vix_symbol, "^TNX"}
+        update_price_cache(sorted(needed | covariates), PRICES_PATH)
         self.close = load_close_prices(PRICES_PATH)
         mkt_days = self.close[cfg.market_symbol].dropna().index
         self.close = self.close.loc[mkt_days]   # exchange calendar
@@ -292,7 +291,7 @@ GROUPS = {"conditioning": conditioning, "estimation": estimation, "universe": un
 
 def main() -> None:
     warnings.filterwarnings("ignore")
-    wanted = sys.argv[1:] or [g for g in GROUPS if g != "gbt"]
+    wanted = sys.argv[1:] or list(GROUPS)
     unknown = set(wanted) - set(GROUPS)
     if unknown:
         sys.exit(f"unknown group(s) {sorted(unknown)}; choose from {list(GROUPS)}")

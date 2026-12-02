@@ -147,8 +147,7 @@ export default function Portfolio({ onCashChange }) {
           .map(([code, n]) => `${n} ${code}`).join(", ");
         setImported(`Robinhood ${res.start} → ${res.end}: recorded ${res.imported} fills` +
           (res.replaced ? `, replacing ${res.replaced} app-recorded trades in that range` : "") +
-          (other ? ` · not booked: ${other}` : "") +
-          (res.unparsed_trade_rows ? ` · ${res.unparsed_trade_rows} unreadable rows` : ""));
+          (other ? ` · not booked: ${other}` : ""));
       } else {
         setImported(`Imported ${res.imported} trades.`);
       }

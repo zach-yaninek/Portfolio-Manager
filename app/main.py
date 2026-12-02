@@ -32,7 +32,6 @@ from core import __version__
 from core.config import MODELS_DIR, PROJECT_ROOT
 from core.data import fetch_history
 from core.portfolio import robinhood
-from core.regimes import AssetRegimeModel
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
@@ -148,9 +147,10 @@ def health():
     return {
         "version": __version__,
         "universe_size": int(len(uni)),
-        "fitted_cjms": len(list(MODELS_DIR.glob("*_cjm.joblib"))),
+        "vintage_series": len([d for d in (MODELS_DIR / "vintages").glob("*") if d.is_dir()])
+        if (MODELS_DIR / "vintages").exists() else 0,
         "fitted_forecasters": len(list(MODELS_DIR.glob("*_gbt.joblib"))),
-        "market_model": (MODELS_DIR / "market_cjm.joblib").exists(),
+        "models_ready": services.models_ready(),
     }
 
 
@@ -383,7 +383,12 @@ def alerts_test():
 
 @app.get("/api/signals/latest")
 def latest_signal():
-    return load_state().get("last_report")
+    """The saved signal — what the alert said — plus whether its fills have
+    been recorded since (any trade dated after the alert's session)."""
+    report = load_state().get("last_report")
+    if report:
+        report["recorded"] = services.ledger.has_trades_after(report["session"])
+    return report
 
 
 @app.post("/api/jobs/daily")
@@ -432,10 +437,10 @@ def add_asset(asset: AssetIn):
     services.ledger.add_asset(sym, asset.category, asset.proxy_symbol,
                               status="provisional")
     services.refresh_prices()
-    series = services._asset_series(sym)
-    AssetRegimeModel(jump_penalty=services.cfg.jump_penalty,
-                     halflives=services.cfg.feature_halflives) \
-        .fit(series, services.cfg.train_start).save(MODELS_DIR / f"{sym}_cjm.joblib")
+    # fit its walk-forward vintages in the background (tens of seconds); it
+    # stays provisional — out of the optimizer — until the refit job promotes it
+    threading.Thread(target=services.ensure_vintages, kwargs={"symbols": [sym], "n_jobs": 1},
+                     name=f"vintages-{sym}", daemon=True).start()
     warn = "under 10y of history — bear-regime estimates will be noisy" \
         if n_obs < 10 * 252 else None
     return {"symbol": sym, "status": "provisional", "observations": n_obs,

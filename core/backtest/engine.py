@@ -88,7 +88,6 @@ def run_backtest(
     rebalance_set = set(rebalance_dates)
     weights = pd.Series(dtype=float)          # start in cash
     equity = 1.0
-    daily_ret: list[float] = []
     equity_path: list[float] = []
     weight_rows: dict[pd.Timestamp, pd.Series] = {}
     rebalance_rows: list[dict] = []
@@ -132,7 +131,6 @@ def run_backtest(
         else:
             r_p = 0.0
         equity *= 1 + r_p
-        daily_ret.append(r_p)
 
         # fill an order whose lag has elapsed, at today's close
         if pending is not None and pending[0] <= i:
@@ -159,7 +157,10 @@ def run_backtest(
         equity_path.append(equity)
 
     equity_ser = pd.Series(equity_path, index=returns.index, name="equity")
-    ret_ser = pd.Series(daily_ret, index=returns.index)
+    # strategy returns net of costs, from the equity path itself (costs hit
+    # equity on rebalance days, including the first simulated day)
+    ret_ser = equity_ser.pct_change()
+    ret_ser.iloc[0] = equity_ser.iloc[0] - 1.0
     return BacktestResult(
         equity=equity_ser,
         weights=pd.DataFrame(weight_rows).T.fillna(0.0),
