@@ -829,6 +829,46 @@ def test_a_brokerage_sync_also_ends_the_wait_even_with_nothing_to_adjust(outbox,
     svc.ledger.close()
 
 
+def test_a_sync_the_next_morning_doesnt_mark_the_alert_it_releases_as_recorded(
+        outbox, monkeypatch):
+    """Check of the review-5 fix (P2): a brokerage sync dated the next morning
+    ended the hold, and the alert computed right after for the previous
+    session counted as already recorded (a trade dated after it): auto-record
+    stood down and the page hid its orders. The version decides, not dates."""
+    from asgi import ASGIClient
+
+    from app import main
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.sync_positions({"TLT": 5, "SPY": 1.7}, {"TLT": 80.0, "SPY": 700.0},
+                              "2026-11-17")                            # Tuesday morning
+    res = jobs.run_daily(svc, now=et("2026-11-17 09:30"))
+    assert res["status"] == "processed" and res["kind"] == "rebalance"   # alert C, 11-16
+    monkeypatch.setattr(main, "services", svc)
+    alert = ASGIClient(main.app).get("/api/signals/latest").json()["alert"]
+    assert alert["session"] == "2026-11-16" and alert["recorded"] is False
+    svc.pos = 11
+    jobs.run_daily(svc, now=et("2026-11-17 16:40"))
+    assert "2026-11-17" in _auto_days(svc)                            # C booked
+    svc.ledger.close()
+
+
+def test_an_unrelated_fill_doesnt_end_the_hold(outbox, monkeypatch):
+    """Check of the review-5 fix (P2): any recorded trade ended the hold, so
+    a fill in an unmanaged stock (or an import not covering the fill day)
+    released new orders that repeated the given-up alert's."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-16")])   # unrelated
+    svc.ledger.record_trades([("TLT", "buy", 1, 80.0, "2026-11-06")])     # before the fill day
+    assert jobs.run_daily(svc, now=et("2026-11-16 17:45"))["status"] == "awaiting_reconciliation"
+    svc.ledger.record_trades([("TLT", "sell", 15, 80.0, "2026-11-10")])   # the alert's own
+    assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
+    svc.ledger.close()
+
+
 def test_a_batch_booked_after_one_was_given_up_on_doesnt_end_the_wait(outbox, monkeypatch):
     """Auto-record's own booking of a later batch in the same pass moved the
     change counter, which read as you having reconciled the earlier one."""

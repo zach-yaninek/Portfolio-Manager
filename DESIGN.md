@@ -748,19 +748,21 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   session's close as source `auto`, but only for an alert that actually went out
   before its deadline (not a send-free recompute, paused or unconfigured email, or a
   failed send). It stands down if any trade was recorded after the alert was
-  computed, whatever date that trade carries (`Ledger.trades_version`). It books only
-  sells the alert allowed, then buys budgeted against cash plus those proceeds at
-  fill prices — booked in one transaction that first re-checks the ledger, so a fill
-  entered by hand meanwhile makes it stand down instead of booking twice, and cash
-  edited meanwhile makes it re-plan the buys it can afford. It books all of an
+  computed, whatever date that trade carries (`Ledger.trades_version`; the version
+  decides, not the date — a sync dated today is a day after an alert it released).
+  It books only sells the alert allowed, then buys budgeted against cash plus those
+  proceeds at fill prices — booked in one transaction that first re-checks the
+  ledger, so a fill entered by hand meanwhile makes it stand down instead of
+  booking twice, and cash edited meanwhile makes it re-plan the buys it can afford. It books all of an
   alert's legs or none: if a fill-day close is missing it waits for it (up to five
   days) rather than book half a rebalance, and says so on the Execution page and in
   the next email. The next decision waits with it — orders sized on a ledger
   missing fills you made would repeat them — until the batch is booked. If it is
   left to you instead (its close never came, or it couldn't be booked), your
   holdings are unknown, so no new orders go out until they are reconciled: fills
-  recorded or imported, a brokerage sync (which sets its cash in the same
-  transaction), or your word on the Execution page that you didn't trade. You are
+  entered or imported in that alert's symbols, dated from its fill session on (an
+  unrelated fill says nothing about them), a brokerage sync (which sets its cash in
+  the same transaction), or your word on the Execution page that you didn't trade. You are
   told once by email, and in the problem report each day it lasts. A newer alert's fills (one already sent) queue behind a waiting batch and
   are booked after it, in the order they were traded. A booking commits which
   alert it booked together with the fills, so a restart after a crash recognizes

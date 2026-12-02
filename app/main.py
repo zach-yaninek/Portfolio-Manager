@@ -448,9 +448,12 @@ def latest_signal():
 
 
 def _recorded_since(session: str, version: int | None, current: int) -> bool:
-    """Any trade entered after the signal was computed, or dated after it."""
-    return bool((version is not None and current != version)
-                or services.ledger.has_trades_after(session))
+    """Anything recorded since the signal was computed (its ledger version
+    says; a sync dated today is a day after the session of an alert it
+    released). A signal saved before versions: any trade dated after it."""
+    if version is not None:
+        return current != version
+    return bool(services.ledger.has_trades_after(session))
 
 
 @app.post("/api/jobs/daily")

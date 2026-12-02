@@ -282,7 +282,7 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
         info = _book_fills(services, state, pending, session, queue)
         _remember(state, done, info)        # at once: a later batch's error can't lose it
         if _holdings_unknown(info):
-            _hold_for_reconciliation(services, state, info)
+            _hold_for_reconciliation(services, state, info, pending)
         if info.get("waiting"):             # kept: the missing close may still come
             break
         if queue:                           # settled: the next alert's fills move up
@@ -293,12 +293,6 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
                 state.pop("queued_fills")
         else:
             state.pop("pending_fills")
-    if any(_holdings_unknown(o) for o in done):
-        # the hold counts changes from here: a batch booked later in this
-        # pass is auto-record's own doing, not you reconciling
-        hold = state["needs_reconciliation"]
-        hold["version"] = services.ledger.trades_version()
-        hold["confirmations"] = services.ledger.holdings_confirmations()
     return done
 
 
@@ -331,15 +325,25 @@ def _holdings_unknown(info: dict) -> bool:
         "fills were recorded by hand", "auto-record is off")
 
 
-def _hold_for_reconciliation(services: Services, state: dict, info: dict) -> None:
-    """No new orders until the holdings are known again: any fill recorded
-    since (trades_version moves), a brokerage sync or your word that you
-    didn't trade (holdings_confirmations moves) ends it."""
-    hold = state.setdefault("needs_reconciliation", {"alerts": [], "reasons": {}})
-    hold["alerts"] = sorted({*hold["alerts"], info["alert_session"]})
-    hold["reasons"][info["alert_session"]] = info["skipped"]
-    hold["version"] = services.ledger.trades_version()
-    hold["confirmations"] = services.ledger.holdings_confirmations()
+def _hold_for_reconciliation(services: Services, state: dict, info: dict,
+                             batch: dict) -> None:
+    """No new orders until the holdings are known again: a brokerage sync or
+    your word that you didn't trade (holdings_confirmations moves), or fills
+    entered or imported in the alert's symbols, dated from its fill session
+    on. An unrelated fill — or auto-record's own booking of a later batch —
+    says nothing about these trades."""
+    alert = info["alert_session"]
+    fill_day = next_trading_day(date.fromisoformat(alert)).isoformat()
+    if "needs_reconciliation" not in state:
+        state["needs_reconciliation"] = {
+            "alerts": [], "reasons": {}, "symbols": [], "from": fill_day,
+            "since": services.ledger.clock(),
+            "confirmations": services.ledger.holdings_confirmations()}
+    hold = state["needs_reconciliation"]
+    hold["alerts"] = sorted({*hold["alerts"], alert})
+    hold["reasons"][alert] = info["skipped"]
+    hold["symbols"] = sorted({*hold["symbols"], *(t["symbol"] for t in batch["trades"])})
+    hold["from"] = min(hold["from"], fill_day)
     hold.pop("notified", None)          # something new to tell you
     # the reconciliation notice says it; the report note would repeat it
     left = [o for o in state.get("auto_record_unreported", [])
@@ -354,8 +358,8 @@ def _reconciled(services: Services, state: dict) -> bool:
     hold = state.get("needs_reconciliation")
     if not hold:
         return True
-    if (services.ledger.trades_version() != hold["version"]
-            or services.ledger.holdings_confirmations() > hold["confirmations"]):
+    if (services.ledger.holdings_confirmations() > hold["confirmations"]
+            or services.ledger.recorded_since(hold["since"], hold["symbols"], hold["from"])):
         state.pop("needs_reconciliation")
         return True
     return False
@@ -428,8 +432,11 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
         state["last_auto_record"] = {"alert_session": alert, "fill_session": mark["day"],
                                      "count": mark["count"]}
         return state["last_auto_record"]
-    if (services.ledger.has_trades_after(alert)
-            or (version is not None and services.ledger.trades_version() != version)):
+    # anything recorded since the alert was computed (its version says):
+    # dates can't tell — a sync dated today is a day after an alert it released
+    recorded = (services.ledger.trades_version() != version if version is not None
+                else services.ledger.has_trades_after(alert))   # saved before versions
+    if recorded:
         return outcome(skipped="fills were recorded by hand")
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(alert)))
     day = fill_day.date().isoformat()

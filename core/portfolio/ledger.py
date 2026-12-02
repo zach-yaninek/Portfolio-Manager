@@ -902,6 +902,24 @@ class Ledger:
         self._conn.commit()
 
     @_serialized
+    def clock(self) -> str:
+        """This ledger's own clock (UTC), as trades' created_at reads it."""
+        return self._conn.execute("SELECT datetime('now') AS t").fetchone()["t"]
+
+    @_serialized
+    def recorded_since(self, since: str, symbols, dated_from: str) -> bool:
+        """Was a trade in ``symbols``, dated ``dated_from`` or later, entered
+        or imported (not by auto-record) at or after ``since`` (see clock)?"""
+        symbols = list(symbols)
+        if not symbols:
+            return False
+        marks = ",".join("?" * len(symbols))
+        return self._conn.execute(
+            "SELECT 1 FROM trades WHERE created_at >= ? AND source != 'auto'"
+            f" AND date(executed_at) >= date(?) AND symbol IN ({marks}) LIMIT 1",
+            (since, dated_from, *symbols)).fetchone() is not None
+
+    @_serialized
     def holdings_confirmations(self) -> int:
         """How many times the holdings were confirmed (syncs, your word)."""
         row = self._conn.execute(
