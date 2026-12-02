@@ -293,6 +293,12 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
                 state.pop("queued_fills")
         else:
             state.pop("pending_fills")
+    if any(_holdings_unknown(o) for o in done):
+        # the hold counts changes from here: a batch booked later in this
+        # pass is auto-record's own doing, not you reconciling
+        hold = state["needs_reconciliation"]
+        hold["version"] = services.ledger.trades_version()
+        hold["confirmations"] = services.ledger.holdings_confirmations()
     return done
 
 

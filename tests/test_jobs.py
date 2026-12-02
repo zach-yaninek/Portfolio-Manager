@@ -829,6 +829,18 @@ def test_a_brokerage_sync_also_ends_the_wait_even_with_nothing_to_adjust(outbox,
     svc.ledger.close()
 
 
+def test_a_batch_booked_after_one_was_given_up_on_doesnt_end_the_wait(outbox, monkeypatch):
+    """Auto-record's own booking of a later batch in the same pass moved the
+    change counter, which read as you having reconciled the earlier one."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    _queue_behind("2026-11-12")                                        # B: its closes are there
+    svc.pos = 10
+    res = jobs.run_daily(svc, now=et("2026-11-16 16:40"))
+    assert _auto_days(svc) == ["2026-11-13"]                          # B booked, A given up
+    assert res["status"] == "awaiting_reconciliation" and res["alerts"] == ["2026-11-09"]
+    svc.ledger.close()
+
+
 def test_arming_keeps_batches_in_alert_order():
     state = {}
     a, b, c = ({"alert_session": d, "trades": []} for d in ("2026-11-09", "2026-11-11", "2026-11-06"))
