@@ -120,19 +120,14 @@ function Alerts({ onRecomputed }) {
           assume I trade each alert (auto-record fills at the next close)
         </label>
       </div>
-      {status.last_auto_record && (
-        <div className="sub" style={{ marginTop: 8 }}>
-          {status.last_auto_record.skipped
-            ? `Auto-record skipped for the ${status.last_auto_record.alert_session} alert: ` +
-              status.last_auto_record.skipped + "."
-            : status.last_auto_record.waiting
-            ? `Auto-record is waiting to book the ${status.last_auto_record.alert_session} ` +
-              `alert's fills: ${status.last_auto_record.waiting}.`
-            : `Auto-recorded ${status.last_auto_record.count} fills from the ` +
-              `${status.last_auto_record.alert_session} alert at ` +
-              `${status.last_auto_record.fill_session} closes.`}
-        </div>
-      )}
+      {(status.auto_record_log ?? [])
+        // a batch still waiting means nothing once auto-record is switched off
+        .filter((r) => status.auto_record_fills || !r.waiting)
+        .map((r, i) => (
+          <div key={i} className="sub" style={{ marginTop: i ? 2 : 8 }}>
+            {autoRecordLine(r)}
+          </div>
+        ))}
       {msg && <div className="sub" style={{ marginTop: 8 }}>{msg}</div>}
     </section>
   );
@@ -181,6 +176,15 @@ function FillTable({ trades, fills, setFill }) {
   );
 }
 
+function autoRecordLine(r) {
+  if (r.skipped) return `Auto-record skipped for the ${r.alert_session} alert: ${r.skipped}.`;
+  if (r.waiting) {
+    return `Auto-record is waiting to book the ${r.alert_session} alert's fills: ${r.waiting}.`;
+  }
+  return `Auto-recorded ${r.count} fills from the ${r.alert_session} alert at ` +
+    `${r.fill_session} closes.`;
+}
+
 const EMAIL_NOTE = {
   sent: " — the signal your alert email carried.",
   queued: " — its alert email failed to send and is being retried.",
@@ -216,8 +220,9 @@ export default function Execution({ onCashChange }) {
         const next = {};
         (alert?.trades ?? []).forEach((t) => {
           // an alert whose email expired unsent was never yours to execute
+          // and orders auto-record will book are left to it
           next[t.symbol] = { on: !alert.recorded && alert.email !== "expired" &&
-                                 t.pdt?.allowed !== false,
+                                 !alert.auto_record && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });
         setFills(next);
@@ -319,6 +324,13 @@ export default function Execution({ onCashChange }) {
           {alert.recorded && (
             <div className="sub" style={{ marginBottom: 8 }}>
               Fills after this alert are already in the ledger — nothing is pre-selected.
+            </div>
+          )}
+          {!alert.recorded && alert.auto_record && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Auto-record will book these at the {alert.execution_date} closes, so nothing
+              is pre-selected. Record them here only to use your own fill prices (auto-record
+              then leaves them to you).
             </div>
           )}
           <FillTable trades={orders} fills={fills} setFill={setFill} />

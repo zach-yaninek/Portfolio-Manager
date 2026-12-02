@@ -91,6 +91,9 @@ class FakeServices:
     def missing_closes(self, session):
         return list(self.missing)
 
+    def refused_histories(self):
+        return {}
+
     def models_ready(self):
         return self.ready
 

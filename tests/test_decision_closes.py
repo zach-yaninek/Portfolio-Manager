@@ -72,3 +72,21 @@ def test_the_risk_free_rate_comes_from_a_final_quote(monkeypatch, tmp_path):
                                  fetched_at=pd.Timestamp.now(tz="UTC"))   # partial: today
     s = _services(monkeypatch, tmp_path, pd.concat([panel, irx, morning]))
     assert s.rf_annual() == pytest.approx(0.05)
+
+
+def test_a_symbol_whose_history_is_refused_keeps_holding_the_decision(monkeypatch, tmp_path):
+    """Verification of review round 5: a symbol frozen because its refreshed
+    history is refused stopped printing, and after six sessions the "halted"
+    rule let decisions go ahead without it. It now holds the decision, and
+    the problem email can say why."""
+    import json
+    idx = pd.bdate_range("2026-11-02", periods=8)
+    panel, _ = _panel(["^GSPC", *MODEL], days=8,
+                      missing={("TLT", d) for d in idx[1:]})          # quiet for 7 sessions
+    s = _services(monkeypatch, tmp_path, panel)
+    assert s.missing_closes(idx[-1]) == []                             # looks halted
+    (tmp_path / "prices.coverage.json").write_text(json.dumps({"TLT": {
+        "shape": "x", "since": "2026-11-03T22:00:00+00:00", "last": "2026-11-03",
+        "problem": "starts 2010-01-04, after the cached history (2002-07-30)"}}))
+    assert s.missing_closes(idx[-1]) == ["TLT"]
+    assert "starts 2010-01-04" in s.refused_histories()["TLT"]

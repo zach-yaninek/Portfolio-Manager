@@ -352,7 +352,7 @@ def test_a_same_day_fill_appends_and_a_failed_replay_names_the_earlier_trade():
     led.record_trade("SPY", "buy", 1, 600.0, "2026-11-10")
     led.record_trade("SPY", "buy", 1, 601.0, "2026-11-10")          # same day: appended
     assert led.position_quantity("SPY") == 2
-    with pytest.raises(ValueError, match="TLT on 2026-03-05.*an earlier trade, not this one"):
+    with pytest.raises(ValueError, match="TLT on 2026-03-05.*that older trade fails"):
         led.record_trade("SPY", "buy", 1, 590.0, "2026-11-02")       # backdated: replays
     assert led.position_quantity("SPY") == 2
     led.close()
@@ -389,4 +389,53 @@ def test_a_replay_puts_an_older_spreadsheet_date_on_its_day():
     led.record_trade("SPY", "buy", 1, 90.0, "2026-01-02")    # backdated: replays it all
     assert led.realized_pnl()["pnl"].tolist() == [pytest.approx(40.0)]   # the Jan 2 lot
     assert led.position_quantity("SPY") == 1
+    led.close()
+
+
+def test_a_same_day_fill_before_that_days_timed_trades_is_replayed():
+    """Verification of review round 5 (second pass): a date-only buy appended
+    to a day whose trades carry times sorts before them as FIFO orders lots,
+    so appending booked a different lot than any later replay would."""
+    led = Ledger(":memory:")
+    led.import_trades(pd.DataFrame([
+        {"symbol": "SPY", "side": "buy", "quantity": 5, "price": 100.0,
+         "executed_at": "2026-02-20 10:00"},
+        {"symbol": "SPY", "side": "sell", "quantity": 5, "price": 110.0,
+         "executed_at": "2026-02-20 15:00"}]))
+    led.record_trade("SPY", "buy", 5, 105.0, "2026-02-20")
+    booked = (led.realized_pnl()["pnl"].sum(), led.positions().iloc[0]["avg_cost"])
+    led.rebuild()
+    assert (led.realized_pnl()["pnl"].sum(), led.positions().iloc[0]["avg_cost"]) == booked
+    led.close()
+
+
+def test_a_backdated_sale_that_leaves_a_later_one_short_says_so():
+    """Verification of review round 5 (second pass): the error blamed the
+    later, valid sale as "an earlier trade"."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 10, 100.0, "2026-01-05")
+    led.record_trade("SPY", "sell", 10, 110.0, "2026-01-10")
+    with pytest.raises(ValueError, match="2026-01-10.*uses shares that later sale needed"):
+        led.record_trade("SPY", "sell", 5, 105.0, "2026-01-07")
+    led.close()
+
+
+@pytest.mark.parametrize("written, stored", [
+    ("2026-02-20", "2026-02-20"), ("2026/02/20", "2026-02-20"), ("2/20/2026", "2026-02-20"),
+    ("2/20/26", "2026-02-20"), ("2/20/2026 3:30 PM", "2026-02-20T15:30:00"),
+    ("Feb 20, 2026", "2026-02-20"), ("2026-02-20T00:00:00.000Z", "2026-02-20")])
+def test_dates_people_write_are_read(written, stored):
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, written)
+    assert [r[0] for r in led._conn.execute("SELECT executed_at FROM trades")] == [stored]
+    led.close()
+
+
+@pytest.mark.parametrize("written", ["20/02/2026", "2/20", "05.02.2026", "Feb 20", "someday"])
+def test_dates_that_would_be_guesses_are_refused(written):
+    """Verification of review round 5 (second pass): a day-first date was read
+    month-first or swapped, and a year-less one became year 1 or this year."""
+    led = Ledger(":memory:")
+    with pytest.raises(ValueError, match="unreadable date"):
+        led.record_trade("SPY", "buy", 1, 100.0, written)
     led.close()

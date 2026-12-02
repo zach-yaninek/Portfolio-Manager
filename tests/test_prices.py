@@ -311,26 +311,78 @@ def test_a_full_history_must_reach_the_newest_final_close(tmp_path, monkeypatch)
     assert kept["date"].max() == days[-1] and kept["close"].eq(100.0).all()
 
 
-def test_a_history_that_now_starts_later_is_accepted_once_it_persists(tmp_path, monkeypatch):
-    """Verification of review round 5: a full history that really starts
-    later than the cache (the provider dropped early bars) was refused on
-    every refresh, freezing the symbol for good. Served unchanged for a day,
-    it is the provider's history: accepted."""
-    cache = tmp_path / "prices.parquet"
+def _refusing_provider(monkeypatch, tmp_path, name, cached_days, served):
+    """A cache of ``cached_days`` and a provider whose full history is
+    ``served(until)``; returns refresh(hours_later, until) -> the cache."""
+    cache = tmp_path / f"{name}.parquet"
+    _rows(cached_days, [100.0] * len(cached_days), "2026-11-21 00:00").to_parquet(cache)
+    state = {"until": None, "now": pd.Timestamp("2026-11-25 22:00", tz="UTC")}
+
+    def fetch(symbols, start=None):          # re-based (a dividend): always "changed"
+        days = served(state["until"])
+        rows = _rows(days, [99.0] * len(days), "2026-11-30 22:00")
+        return rows if start is None else rows[rows["date"] >= pd.Timestamp(start)]
+
+    def refresh(hours_later, until):
+        state["now"] += pd.Timedelta(hours=hours_later)
+        state["until"] = until
+        monkeypatch.setattr(prices, "fetch_history", fetch)
+        monkeypatch.setattr(prices, "_utcnow", lambda: state["now"])
+        prices.update_price_cache(["BIL"], cache)
+        return pd.read_parquet(cache)
+    return refresh, cache
+
+
+def test_a_refused_history_is_taken_once_it_persists_grows_and_drops_little(
+        tmp_path, monkeypatch):
+    """Verification of review round 5: a provider that really dropped some
+    early bars kept being refused, freezing the symbol. The identical history,
+    served for a day and grown by a session since, is the provider's own:
+    accepted when it drops at most 2% of the cache. Served unchanged (over a
+    weekend) it never is."""
     days = pd.bdate_range("2008-01-02", "2026-11-20")
-    _rows(days, [100.0] * len(days), "2026-11-21 00:00").to_parquet(cache)
-    served = pd.bdate_range("2010-01-04", "2026-11-25")
-    _provider(monkeypatch, _rows(served, [99.0] * len(served), "2026-11-25 22:00"))
-    clock = {"now": pd.Timestamp("2026-11-25 22:00", tz="UTC")}
-    monkeypatch.setattr(prices, "_utcnow", lambda: clock["now"])
-    prices.update_price_cache(["BIL"], cache)                    # refused: kept, retried
-    assert pd.read_parquet(cache)["date"].min() == days[0]
-    clock["now"] += pd.Timedelta(hours=6)
-    prices.update_price_cache(["BIL"], cache)                    # the same, too soon
-    assert pd.read_parquet(cache)["date"].max() == days[-1]
-    clock["now"] += pd.Timedelta(hours=18)
-    prices.update_price_cache(["BIL"], cache)                    # a day of it: accepted
-    kept = pd.read_parquet(cache)
-    assert kept["date"].min() == served[0] and kept["date"].max() == served[-1]
-    assert kept["close"].eq(99.0).all()
-    assert not (tmp_path / "prices.coverage.json").exists()
+    trimmed = lambda until: pd.bdate_range("2008-03-03", until)     # ~1% of the history
+    weekend, _ = _refusing_provider(monkeypatch, tmp_path, "weekend", days, trimmed)
+    assert weekend(0, "2026-11-25")["date"].min() == days[0]          # refused, kept
+    assert weekend(48, "2026-11-25")["date"].min() == days[0]         # unchanged: never
+    changed, cache = _refusing_provider(monkeypatch, tmp_path, "changed", days, trimmed)
+    assert changed(0, "2026-11-25")["date"].min() == days[0]          # refused, kept
+    assert changed(6, "2026-11-26")["date"].min() == days[0]          # grew, but too soon
+    kept = changed(18, "2026-11-27")                                   # a day, and grown
+    assert kept["date"].min() == pd.Timestamp("2008-03-03") and kept["close"].eq(99.0).all()
+    assert prices.refused_histories(cache) == {}
+
+
+def test_a_truncated_history_is_never_taken_however_long_it_is_served(tmp_path, monkeypatch):
+    """Verification of review round 5 (reopening its P1): the round-5 reviewer's
+    "latest 12 rows" response, served unchanged from Friday to Saturday, was
+    accepted after 20 hours and replaced years of prices. A rolling window
+    moves its start with each session; and it would drop nearly everything."""
+    days = pd.bdate_range("2008-01-02", "2026-11-20")
+    latest_12 = lambda until: pd.bdate_range(end=until, periods=12)
+    refresh, cache = _refusing_provider(monkeypatch, tmp_path, "bil", days, latest_12)
+    for hours, until in [(0, "2026-11-25"), (21, "2026-11-25"), (24, "2026-11-26"),
+                         (24, "2026-11-27"), (72, "2026-11-30")]:
+        assert len(refresh(hours, until)) == len(days)                 # never taken
+    assert "would drop" in prices.refused_histories(cache)["BIL"]
+
+
+def test_a_different_hole_of_the_same_size_is_not_the_same_history(tmp_path, monkeypatch):
+    """Verification of review round 5: the refused history was keyed by its
+    start and the number of missing sessions, so a new hole of the same size
+    inherited the first one's clock and was accepted on first sight."""
+    days = pd.bdate_range("2020-01-01", "2026-11-20")
+    holes = {"first": ("2021-03-01", "2021-03-03"), "other": ("2023-06-05", "2023-06-07")}
+    which = {"hole": "first"}
+
+    def with_hole(until):
+        lo, hi = holes[which["hole"]]
+        served = pd.bdate_range("2020-01-01", until)
+        return served[(served < lo) | (served > hi)]                    # 3 sessions gone
+    refresh, _ = _refusing_provider(monkeypatch, tmp_path, "bil", days, with_hole)
+    assert len(refresh(0, "2026-11-25")) == len(days)                  # refused
+    which["hole"] = "other"
+    assert len(refresh(24, "2026-11-26")) == len(days)                 # another hole: anew
+    kept = refresh(24, "2026-11-27")                                    # that one persisted
+    assert kept["date"].max() == pd.Timestamp("2026-11-27")
+    assert not kept["date"].between("2023-06-05", "2023-06-07").any()

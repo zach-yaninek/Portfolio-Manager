@@ -9,6 +9,7 @@ adjusted (yfinance auto_adjust).
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -171,7 +172,8 @@ def _changed_history(cache: pd.DataFrame, fresh: pd.DataFrame) -> list[str]:
 
 
 REPLACE_SLACK = pd.Timedelta(days=10)       # a full history may start this much later
-PERSISTENT_AFTER = pd.Timedelta(hours=20)   # the same refused history this long: accepted
+PERSISTENT_AFTER = pd.Timedelta(hours=20)   # how long a refused history must persist...
+MAX_AUTO_DROP = 0.02                        # ...to be accepted, if it drops this little
 
 
 def _utcnow() -> pd.Timestamp:
@@ -186,11 +188,16 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
     final close, and holds every cached final date in between — a few isolated
     bars the provider dropped aside, never a run of sessions. Otherwise the
     old, coherent rows stay and the symbol is downloaded again on the next
-    refresh. A provider whose history really changed (it now starts later, or
-    dropped bars for good) serves the same history every time: once it has
-    done so for a day, that history is accepted rather than freeze the symbol.
-    ``memory`` (symbol -> the refused shape and when it was first seen) is
-    updated in place.
+    refresh (the decision waits for it).
+
+    A provider whose history really changed (it dropped a few early or
+    missing bars for good) keeps serving that same history, extended by each
+    new session. Once the identical history has been served for a day and has
+    grown by a session since, it is accepted — if it drops at most 2% of the
+    cached sessions. A bad response served unchanged (a weekend), a rolling
+    "latest rows" truncation, or anything dropping more is never taken
+    automatically. ``memory`` (symbol -> the refused history's shape, when it
+    was first seen, where it ended and what is wrong) is updated in place.
     """
     if replacement.empty:
         return replacement
@@ -211,8 +218,8 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
                         "keeping the cache, will retry", sym, last.date(), newest.date())
             continue
         inside = cached.loc[cached["date"] >= first, "date"].sort_values()
-        absent = (~inside.isin(rows["date"])).to_numpy()
-        missing, run = int(absent.sum()), _longest_run(absent)
+        absent = inside[~inside.isin(rows["date"]).to_numpy()]
+        missing, run = len(absent), _longest_run(~inside.isin(rows["date"]).to_numpy())
         oldest = cache.loc[cache["symbol"] == sym, "date"].min()
         if first > oldest + REPLACE_SLACK:
             problem = f"starts {first.date()}, after the cached history ({oldest.date()})"
@@ -222,17 +229,35 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
             keep.append(sym)
             memory.pop(sym, None)
             continue
-        shape, seen = f"{first.date()}|{missing}", memory.get(sym)
-        if seen and seen["shape"] == shape and now - pd.Timestamp(seen["since"]) >= PERSISTENT_AFTER:
+        dropped = (len(cached) - len(inside) + missing) / len(cached)
+        shape = f"{first.date()}|" + hashlib.sha1(
+            ",".join(d.strftime("%Y-%m-%d") for d in absent).encode()).hexdigest()[:12]
+        seen = memory.get(sym)
+        if (seen and seen["shape"] == shape and str(last.date()) > seen["last"]
+                and now - pd.Timestamp(seen["since"]) >= PERSISTENT_AFTER
+                and dropped <= MAX_AUTO_DROP):
             log.warning("full history for %s %s, as it has since %s: accepting the "
                         "provider's history", sym, problem, seen["since"][:16])
             keep.append(sym)
             memory.pop(sym)
             continue
         if not seen or seen["shape"] != shape:
-            memory[sym] = {"shape": shape, "since": now.isoformat()}
-        log.warning("full history for %s %s: keeping the cache, will retry", sym, problem)
+            memory[sym] = {"shape": shape, "since": now.isoformat(), "last": str(last.date())}
+        memory[sym]["problem"] = (problem if dropped <= MAX_AUTO_DROP else
+                                  f"{problem}, which would drop {dropped:.0%} of the cached "
+                                  "sessions")
+        log.warning("full history for %s %s: keeping the cache, will retry%s", sym, problem,
+                    "" if dropped <= MAX_AUTO_DROP else
+                    f" (it would drop {dropped:.0%} of the cached sessions, too much to "
+                    "accept automatically: if the provider's history really changed, delete "
+                    f"the price cache to download it afresh)")
     return replacement[replacement["symbol"].isin(keep)]
+
+
+def refused_histories(cache_path: Path) -> dict[str, str]:
+    """Symbols whose full-history download is being refused (their cached
+    rows are kept, so they get no new closes meanwhile), and why."""
+    return {sym: entry.get("problem", "") for sym, entry in _read_memory(cache_path).items()}
 
 
 def _longest_run(flags) -> int:

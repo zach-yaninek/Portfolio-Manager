@@ -334,9 +334,14 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   close, and hold every cached final date in between (a few isolated bars the
   provider dropped aside, never a run of sessions) — or the old coherent series is
   kept and the download retried: a short or gappy provider response can't erase
-  years. A provider whose history really changed serves the same refused history
-  on every try; once it has for a day, it is accepted (logged) rather than freeze
-  the symbol. A symbol still holding rows cached before fetch stamps existed is
+  years. Meanwhile the symbol gets no new closes, so a decision that needs it
+  waits (it is never mistaken for a halted symbol), and the problem email says
+  why. A provider whose history really changed keeps serving the identical history
+  (same start, same missing dates), extended by each new session: once it has for
+  a day and added a session since, it is accepted (logged), if that drops at most
+  2% of the cached sessions. A bad response served unchanged (a weekend), a
+  rolling "latest rows" truncation, or a bigger change is never taken
+  automatically; the email says to delete the price cache to download it afresh. A symbol still holding rows cached before fetch stamps existed is
   re-downloaded in full, retried until that succeeds. Refreshes run one at a time
   (a lock across threads and processes), the file is replaced atomically, and an
   unreadable cache is moved aside and rebuilt.
@@ -744,7 +749,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   alert's legs or none: if a fill-day close is missing it waits for it (up to ten
   days) rather than book half a rebalance, and says so on the Execution page and in
   the next email. A newer alert's fills queue behind a waiting batch and are booked
-  after it, in the order they were traded. *Record as
+  after it, in the order they were traded. Every batch it books, skips or stands
+  down for is named in the next email and on the Execution page, which doesn't
+  pre-select orders auto-record is set to book. *Record as
   executed* books the fills the Execution page shows — the last alert's orders, the
   same ones the email carried, editable — all or nothing, dated the session they were
   for (editable), with cash moved inside the same transaction, and refused if the
@@ -752,9 +759,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   version is read before its "already recorded" status). A fill dated before
   trades already recorded is placed by replaying FIFO over the whole history, so
   lots and realized P&L come out as if it had been entered on time (one dated the
-  same day as the latest trade simply appends). Trade dates are stored in ISO form,
-  whatever a file or form used (a spreadsheet's 2/20/2026 is Feb 20), so every
-  date comparison and replay puts them in the right order.
+  same day as the latest trade simply appends, unless that day's trades carry later
+  times). Trade dates are stored in ISO form, whatever a file or form used: ISO or
+  a US date (a spreadsheet's 2/20/2026 is Feb 20); a day-first, dotted or year-less
+  date is refused rather than guessed. So every date comparison and replay puts
+  them in the right order.
   Those orders stay on the page after quieter closes until they're recorded or a
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, expired, or recomputed and not emailed).

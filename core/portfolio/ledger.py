@@ -20,6 +20,7 @@ import re
 import sqlite3
 import threading
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -105,18 +106,41 @@ class OversellError(ValueError):
 _ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
+_YEAR_FIRST = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
+_US_DATE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?:[ T]+(\S.*))?$")
+_MONTH_NAME = re.compile(r"[A-Za-z]{3}")
+_FULL_YEAR = re.compile(r"\b(19|20)\d{2}\b")
+
+
 def _iso_when(value) -> str:
     """A trade's date (or date and time) in ISO 8601: what SQLite's date() and
-    FIFO's date order read. Accepts what people type or a spreadsheet writes
-    (2/20/2026 is Feb 20; 2026-02-20 15:30 keeps its time), and refuses what it
-    can't read rather than store a date nothing can put in order."""
-    text = "" if value is None else str(value).strip()
-    try:
-        ts = pd.Timestamp(text)
-    except (ValueError, TypeError, OverflowError):
+    FIFO's date order read. Accepts a date/datetime, ISO or another year-first
+    date (2026-02-20, 2026/02/20, with or without a time), a US date
+    (2/20/2026 or 2/20/26, optionally with a time) or one with a month name
+    and a year (Feb 20, 2026). Anything else is refused rather than guessed:
+    a day-first date (20/02/2026), a year-less one (2/20), a dotted one."""
+    if isinstance(value, (datetime, date)):   # pd.Timestamp too: nothing to guess
+        ts = pd.Timestamp(value)
+    else:
+        text = "" if value is None else str(value).strip()
         ts = pd.NaT
+        try:
+            if _YEAR_FIRST.match(text):
+                ts = pd.Timestamp(text)
+            elif match := _US_DATE.match(text):
+                month, day, year, clock = match.groups()
+                ts = pd.Timestamp(year=int(year) + (2000 if len(year) == 2 else 0),
+                                  month=int(month), day=int(day))
+                if clock:
+                    ts = pd.Timestamp(f"{ts.date().isoformat()} {clock}")
+            elif _MONTH_NAME.search(text) and _FULL_YEAR.search(text):
+                ts = pd.Timestamp(text)
+        except (ValueError, TypeError, OverflowError):
+            ts = pd.NaT
+        if pd.isna(ts):
+            raise ValueError(f"unreadable date {text!r} (use YYYY-MM-DD or M/D/YYYY)")
     if pd.isna(ts):
-        raise ValueError(f"unreadable date {text!r}")
+        raise ValueError(f"unreadable date {value!r}")
     if ts.tzinfo is not None:  # the date as written (a picker's UTC midnight stays that day)
         ts = ts.tz_localize(None)
     return ts.date().isoformat() if ts == ts.normalize() else ts.isoformat()
@@ -267,11 +291,11 @@ class Ledger:
 
     def _insert_rows(self, rows, source: str) -> list[int]:
         """Insert trades inside the caller's transaction, each validated and
-        dated in ISO first. Rows in date order and dated on or after every
-        recorded trade (a same-day fill too) extend FIFO incrementally; a row
-        dated before an existing trade — a backdated fill — is placed by
-        replaying the whole history in date order, so lots and realized P&L
-        come out as if it had been recorded on time."""
+        dated in ISO first. Rows in order and stamped at or after every
+        recorded trade (a same-day fill too, unless that day's trades carry
+        later times) extend FIFO incrementally; anything else — a backdated
+        fill — is placed by replaying the whole history in date order, so lots
+        and realized P&L come out as if it had been recorded on time."""
         clean = []
         for n, row in enumerate(rows, start=1):
             try:
@@ -283,9 +307,11 @@ class Ledger:
                                  else f"{what}: {exc}") from exc
         if not clean:
             return []
-        days = [at[:10] for *_, at in clean]
-        latest = self._latest_trade_day()
-        if days == sorted(days) and (latest is None or days[0] >= latest):
+        # whole stamps, as FIFO orders lots: a date-only stamp sorts before
+        # that day's timed ones, so it can't simply follow them
+        stamps = [at for *_, at in clean]
+        latest = self._latest_stamp()
+        if stamps == sorted(stamps) and (latest is None or stamps[0] >= latest):
             return [self._insert_trade(*row, source) for row in clean]
         ids = []
         for symbol, side, quantity, price, executed_at in clean:
@@ -299,23 +325,32 @@ class Ledger:
         except OversellError as exc:
             if exc.trade_id in ids:
                 raise
+            if (_day_of(exc.day) or "") < min(at[:10] for *_, at in clean):
+                raise ValueError(
+                    f"{exc}: that older trade fails when the history is replayed in date "
+                    "order to place this backdated fill (it was recorded out of order). "
+                    "Correct it, or re-import its dates, then record this fill.") from exc
             raise ValueError(
-                f"{exc}: an earlier trade, not this one, fails when the history is "
-                "replayed in date order to place this backdated fill. Correct that "
-                "trade (or re-import its dates), then record this fill.") from exc
+                f"{exc} once this backdated fill is placed in date order: it uses shares "
+                "that later sale needed.") from exc
         return ids
 
-    def _latest_trade_day(self) -> str | None:
+    def _latest_stamp(self) -> str | None:
+        """The newest executed_at, compared as FIFO orders lots (whole ISO
+        stamps); rows stored before dates were normalized (2/20/2026) count
+        as their normalized stamp."""
         row = self._conn.execute(
-            "SELECT MAX(date(executed_at)) AS d, COUNT(*) - COUNT(date(executed_at)) AS odd"
-            " FROM trades").fetchone()
+            "SELECT MAX(executed_at) AS d FROM trades WHERE date(executed_at) IS NOT NULL"
+        ).fetchone()
         latest = row["d"]
-        if row["odd"]:  # dates stored before they were normalized (e.g. 2/20/2026)
-            for r in self._conn.execute(
-                    "SELECT executed_at FROM trades WHERE date(executed_at) IS NULL"):
-                day = _day_of(r["executed_at"])
-                if day and (latest is None or day > latest):
-                    latest = day
+        for r in self._conn.execute(
+                "SELECT executed_at FROM trades WHERE date(executed_at) IS NULL"):
+            try:
+                stamp = _iso_when(r["executed_at"])
+            except ValueError:
+                continue
+            if latest is None or stamp > latest:
+                latest = stamp
         return latest
 
     def _insert_trade(self, symbol, side, quantity, price, executed_at, source) -> int:
@@ -503,9 +538,10 @@ class Ledger:
     @_serialized
     def import_trades(self, frame: pd.DataFrame, source: str = "csv") -> int:
         """Bulk import from a DataFrame with columns symbol, side, quantity, price,
-        executed_at — all of it or none. Dates may be ISO or what a spreadsheet
-        writes (2/20/2026). Rows are applied in date order (within a day, buys
-        first, as a replay would). Returns count."""
+        executed_at — all of it or none. Dates may be ISO or a US date
+        (2/20/2026, as a spreadsheet writes it); see _iso_when. Rows are applied
+        in date order (within a day, buys first, as a replay would). Returns
+        count."""
         required = {"symbol", "side", "quantity", "price", "executed_at"}
         missing = required - set(frame.columns)
         if missing:

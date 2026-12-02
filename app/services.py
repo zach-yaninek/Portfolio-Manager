@@ -37,6 +37,7 @@ from core.data import (
     daily_returns,
     final_mask,
     load_close_prices,
+    refused_histories,
     update_price_cache,
 )
 from core.estimates import (
@@ -264,20 +265,33 @@ class Services:
 
         A symbol that printed in the previous few sessions must print this one
         too; one that hasn't traded lately (halted, delisted) can't block the
-        alert forever. Prices are never forward-filled into a decision.
+        alert forever — unless it is only quiet because its refreshed history is
+        being refused (the cache is kept as is). Prices are never
+        forward-filled into a decision.
         """
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
+        refused = set(self.refused_histories())
         missing = []
         for sym in sorted(self.decision_symbols()):
-            if sym not in recent:
-                missing.append(sym)
+            if sym not in recent or sym in refused:
+                today = recent[sym].get(session) if sym in recent else None
+                if today is None or pd.isna(today):
+                    missing.append(sym)
                 continue
             col = recent[sym]
             today = col.get(session)
             if (today is None or pd.isna(today)) and col.iloc[:-1].notna().any():
                 missing.append(sym)
         return missing
+
+    def refused_histories(self) -> dict[str, str]:
+        """Why a symbol's refreshed price history is being refused, if it is:
+        its cached prices are kept, so it gets no new closes meanwhile."""
+        return {sym: (f"its full price history from the provider {problem}, so its cached "
+                      f"prices are kept; if that history really changed, delete {PRICES_PATH} "
+                      "to download every series afresh")
+                for sym, problem in refused_histories(PRICES_PATH).items()}
 
     def latest_session(self) -> pd.Timestamp | None:
         """Date of the newest market bar in the cache."""

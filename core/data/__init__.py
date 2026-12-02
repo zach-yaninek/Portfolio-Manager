@@ -3,6 +3,7 @@ from core.data.prices import (
     fetch_history,
     final_mask,
     load_close_prices,
+    refused_histories,
     risk_free_rate,
     update_price_cache,
 )
@@ -12,6 +13,7 @@ __all__ = [
     "fetch_history",
     "final_mask",
     "load_close_prices",
+    "refused_histories",
     "risk_free_rate",
     "update_price_cache",
 ]

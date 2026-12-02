@@ -380,6 +380,9 @@ def alerts_status():
         "last_refit_at": state.get("last_refit_at"),
         "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
         "last_auto_record": state.get("last_auto_record"),
+        # every batch the latest auto-record pass settled or kept waiting
+        "auto_record_log": state.get("last_auto_records")
+        or ([state["last_auto_record"]] if state.get("last_auto_record") else []),
         "last_report": {k: report.get(k) for k in
                         ("session", "kind", "action", "market", "generated_at")}
         if report else None,
@@ -416,6 +419,9 @@ def latest_signal():
               "recorded": _recorded_since(report["session"], meta.get("ledger_version"),
                                           current)}
     alert = state.get("last_alert")
+    armed = {b["alert_session"]
+             for b in [state.get("pending_fills"), *state.get("queued_fills", [])] if b}
+    auto_on = services.ledger.get_setting("auto_record_fills", "0") == "1"
     if alert:  # the last emailed orders, until recorded or replaced by a newer alert
         session = alert["report"]["session"]
         report["alert"] = {**alert["report"], "email": alert.get("email"),
@@ -423,7 +429,9 @@ def latest_signal():
                                                        current),
                            # the session its orders were for: the fills' date
                            "execution_date": next_trading_day(
-                               date.fromisoformat(session)).isoformat()}
+                               date.fromisoformat(session)).isoformat(),
+                           # auto-record will book these at that session's closes
+                           "auto_record": auto_on and session in armed}
     # what a fill form is filled against (Record as executed sends it back)
     report["ledger_version"] = current
     return report

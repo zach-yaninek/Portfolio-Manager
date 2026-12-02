@@ -256,23 +256,38 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
     """
     done = []
     while (pending := state.get("pending_fills")) and session > pending["alert_session"]:
-        queue = state.pop("queued_fills", [])
-        if not auto_record_enabled(services):
-            state.pop("pending_fills")      # switched off: armed batches are dropped
+        queue = state.get("queued_fills", [])
+        if not auto_record_enabled(services):   # switched off: armed batches are dropped
+            done += [_outcome(state, b["alert_session"], skipped="auto-record is off")
+                     for b in [pending, *queue]]
+            state.pop("pending_fills")
+            state.pop("queued_fills", None)
             break
+        # the queue stays in state until this batch is settled: an error while
+        # booking it (a locked database, say) loses nothing — the run retries
         info = _book_fills(services, state, pending, session, queue)
         done.append(info)
         if info.get("waiting"):             # kept: the missing close may still come
-            if queue:
-                state["queued_fills"] = queue
             break
         if queue:                           # settled: the next alert's fills move up
             state["pending_fills"] = queue[0]
             if queue[1:]:
                 state["queued_fills"] = queue[1:]
+            else:
+                state.pop("queued_fills")
         else:
             state.pop("pending_fills")
+    if done:
+        # what the dashboard lists, and what the next report must mention (kept
+        # until a report carries it, so a failed run can't swallow it)
+        state["last_auto_records"] = done
+        state.setdefault("auto_record_unreported", []).extend(done)
     return done
+
+
+def _outcome(state: dict, alert: str, **info) -> dict:
+    state["last_auto_record"] = {"alert_session": alert, "count": 0, **info}
+    return state["last_auto_record"]
 
 
 def _book_fills(services: Services, state: dict, pending: dict, session: str,
@@ -292,8 +307,7 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     version = pending.get("ledger_version")
 
     def outcome(**info) -> dict:
-        state["last_auto_record"] = {"alert_session": alert, "count": 0, **info}
-        return state["last_auto_record"]
+        return _outcome(state, alert, **info)
 
     if (services.ledger.has_trades_after(alert)
             or (version is not None and services.ledger.trades_version() != version)):
@@ -350,8 +364,11 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     else:
         return outcome(skipped="cash kept changing while booking")
     # the alerts queued behind this one were computed on the ledger it just
-    # changed: that change is auto-record's own, not a fill entered by hand
-    after = services.ledger.trades_version()
+    # changed: that change is auto-record's own, not a fill entered by hand.
+    # Each recorded trade advances the version by one inside the booking's
+    # transaction — read afterwards, a hand entry landing in between would
+    # pass for auto-record's own
+    after = seen + len(rows)
     for later in queue:
         if later.get("ledger_version") == seen:
             later["ledger_version"] = after
@@ -376,10 +393,17 @@ def _auto_record_note(info: dict) -> str | None:
     if info.get("waiting"):
         return (f"Auto-record is waiting to book the {alert} alert's trades "
                 f"({info['waiting']}); until it can, the positions here leave them out.")
-    if info.get("skipped") and info["skipped"] != "fills were recorded by hand":
+    if info.get("skipped") and info["skipped"] != "auto-record is off":
         return (f"Auto-record didn't book the {alert} alert's trades ({info['skipped']}). "
-                "If you made them, record them on the Execution page.")
+                "If you made them and they aren't recorded yet, enter them on the Portfolio "
+                "page or use Sync with brokerage.")
     return None
+
+
+def _refusal_detail(services: Services, symbols) -> str:
+    """Why these symbols' closes are stuck, when it's a refused history."""
+    refused = services.refused_histories()
+    return "".join(f". {sym}: {refused[sym]}" for sym in symbols if sym in refused)
 
 
 def run_daily(services: Services, *, force: bool = False, send: bool = True,
@@ -443,14 +467,16 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             # never decide on an older or partial bar — retry later
             _closing_data_overdue(state, expected, now, may_send,
                                   f"no final {services.cfg.market_symbol} close for "
-                                  f"{expected_iso}")
+                                  f"{expected_iso}"
+                                  + _refusal_detail(services, [services.cfg.market_symbol]))
             return {"status": "no_new_bar", "expected": expected_iso, "latest": session}
         if not force and last and session <= last:
             return {"status": "no_new_bar", "expected": expected_iso, "latest": session}
         missing = services.missing_closes(session_ts)
         if missing:
             _closing_data_overdue(state, expected, now, may_send,
-                                  f"no final close for {', '.join(missing)} on {session}")
+                                  f"no final close for {', '.join(missing)} on {session}"
+                                  + _refusal_detail(services, missing))
             return {"status": "incomplete_closes", "session": session, "missing": missing}
         if not services.models_ready():
             # don't spend the period's decision on a model-less "hold". No
@@ -464,7 +490,8 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 + (", ".join(missing_models) or services.cfg.market_symbol), what="model refit")
             return {"status": "models_not_ready", "session": session,
                     "missing": missing_models}
-        auto = [] if preview else _auto_record_fills(services, state, session)
+        if not preview:
+            _auto_record_fills(services, state, session)
         # what "recorded since this alert" is measured from: read before the
         # report is computed, so a trade entered meanwhile counts as after it
         version = services.ledger.trades_version()
@@ -477,7 +504,10 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                      "last_period": state.get("last_decision_period")}
         report = build_report(services, last_processed=prior["last_processed"],
                               last_period=prior["last_period"], now=now)
-        report.notes[:0] = [n for n in map(_auto_record_note, auto) if n]
+        if not preview:   # every batch settled since the last report, once each
+            outcomes = state.pop("auto_record_unreported", [])
+            report.notes[:0] = list(dict.fromkeys(
+                n for n in map(_auto_record_note, outcomes) if n))
     except Exception as exc:
         log.exception("daily job failed")
         _record_failure(state, "daily update", exc, now, may_send)
