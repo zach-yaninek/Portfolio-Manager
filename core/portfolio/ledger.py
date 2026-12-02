@@ -172,6 +172,27 @@ class Ledger:
         self._conn.commit()
         return trade_id
 
+    @_serialized
+    def record_trades(self, rows, source: str = "manual", cash: float | None = None
+                      ) -> list[int]:
+        """Record several trades, in the given order, as one transaction
+        (optionally setting cash in it too): all of them or — if any is
+        rejected, e.g. an oversell — none."""
+        ids = []
+        try:
+            for symbol, side, quantity, price, executed_at in rows:
+                ids.append(self._insert_trade(symbol, side, float(quantity), float(price),
+                                              str(executed_at), source))
+            if cash is not None:
+                if cash < 0:
+                    raise ValueError("cash cannot be negative")
+                self._write_setting("cash", repr(float(cash)))
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+        return ids
+
     def _insert_trade(self, symbol, side, quantity, price, executed_at, source) -> int:
         """record_trade without the commit (lets callers batch atomically)."""
         symbol = symbol.upper()
@@ -531,13 +552,17 @@ class Ledger:
 
     @_serialized
     def set_setting(self, key: str, value: str) -> None:
+        self._write_setting(key, value)
+        self._conn.commit()
+
+    def _write_setting(self, key: str, value: str) -> None:
+        """set_setting without the commit (part of a caller's transaction)."""
         self._conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
             " updated_at = datetime('now')",
             (key, str(value)),
         )
-        self._conn.commit()
 
     @property
     @_serialized

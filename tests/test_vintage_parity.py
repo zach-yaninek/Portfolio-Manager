@@ -80,3 +80,24 @@ def test_live_paths_equal_the_backtest_paths(monkeypatch, tmp_path):
     again.invalidate()
     assert again._asset_probs("AAA") is None
     assert "AAA" not in again.model_symbols()
+    # a refit cut short is not "ready": the decision waits for it
+    assert not again.models_ready()
+
+
+def test_a_proxied_member_does_not_drop_the_rest(monkeypatch, tmp_path):
+    """Re-verification: with any proxy_symbol in the universe, every other
+    row's proxy read as NaN, which is truthy, so their series lookups failed
+    and they silently left the strategy."""
+    cache = tmp_path / "prices.parquet"
+    monkeypatch.setattr(svc, "MODELS_DIR", tmp_path / "models")
+    monkeypatch.setattr(svc, "PRICES_PATH", cache)
+    monkeypatch.setattr(svc, "LEDGER_PATH", ":memory:")
+    seed = [{"symbol": "AAA", "category": "broad_equity"},
+            {"symbol": "WRAP", "category": "broad_equity", "proxy_symbol": "BBB"}]
+    monkeypatch.setattr(svc, "load_universe_seed", lambda: seed)
+    _panel().to_parquet(cache)
+    s = Services()
+    assert s._proxy("AAA") is None and s._proxy("WRAP") == "BBB"
+    s.ensure_vintages(n_jobs=1)
+    s.invalidate()
+    assert set(s.model_symbols()) == {"AAA", "WRAP"} and s.models_ready()

@@ -150,8 +150,17 @@ def health():
         "vintage_series": len([d for d in (MODELS_DIR / "vintages").glob("*") if d.is_dir()])
         if (MODELS_DIR / "vintages").exists() else 0,
         "fitted_forecasters": len(list(MODELS_DIR.glob("*_gbt.joblib"))),
-        "models_ready": services.models_ready(),
+        "models_ready": _models_ready(),
     }
+
+
+def _models_ready() -> bool | None:
+    """Health must answer whatever state the models are in (the app launcher
+    and `pfm status` read it to decide whether the server is up)."""
+    try:
+        return services.models_ready()
+    except Exception:  # noqa: BLE001 — health must answer whatever is broken
+        return None
 
 
 @app.get("/api/prices/status")
@@ -274,18 +283,18 @@ def record_executed(body: ExecutedIn):
     open-position check see the right state) and move cash accordingly."""
     when = body.executed_at or str(pd.Timestamp.now(tz="America/New_York").date())
     ordered = sorted(body.trades, key=lambda t: t.side != "sell")
-    cash = services.cash()
-    ids = []
-    try:
-        for t in ordered:
-            ids.append(services.ledger.record_trade(
-                t.symbol, t.side, t.quantity, t.price, when, source="suggestion"))
-            cash += t.quantity * t.price * (1 if t.side == "sell" else -1)
+    cash = None
+    if body.adjust_cash:
+        cash = services.cash() + sum(t.quantity * t.price * (1 if t.side == "sell" else -1)
+                                     for t in ordered)
+        cash = max(cash, 0.0)
+    try:  # all or nothing: a rejected row leaves nothing half-booked
+        ids = services.ledger.record_trades(
+            [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
+            source="suggestion", cash=cash)
     except ValueError as exc:
-        raise HTTPException(422, f"recorded {len(ids)} of {len(ordered)}: {exc}") from exc
+        raise HTTPException(422, f"nothing was recorded: {exc}") from exc
     finally:
-        if body.adjust_cash and ids:
-            services.ledger.set_cash(max(cash, 0.0))
         services.invalidate()
     return {"recorded": len(ids), "cash": services.cash()}
 
@@ -318,6 +327,9 @@ def sync_holdings(body: SyncIn):
 def _settings() -> dict:
     prefs = alert_prefs(services)
     return {"cash": services.cash(), **prefs,
+            # an explicit 0 is a value; only a never-set cash invites the
+            # browser's one-time migration of its old local value
+            "cash_set": services.ledger.get_setting("cash") is not None,
             "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1"}
 
 
@@ -388,18 +400,24 @@ def latest_signal():
     after its session) and whether its email went out (or is queued)."""
     state = load_state()
     report = state.get("last_report")
-    if report:
-        version = state.get("last_report_ledger_version")
-        report["recorded"] = bool(
-            services.ledger.has_trades_after(report["session"])
-            or (version is not None and services.ledger.trades_version() != version))
-        sent, queued = state.get("last_email") or {}, state.get("pending_email") or {}
-        report["email"] = ("sent" if sent.get("session") == report["session"]
-                           and sent.get("kind") == report["kind"]
-                           else "queued" if queued.get("session") == report["session"]
-                           and queued.get("kind") == report["kind"]
-                           else None)
+    if not report:
+        return report
+    meta = state.get("last_report_meta") or {
+        "ledger_version": state.get("last_report_ledger_version")}  # older state files
+    report = {**report, "email": meta.get("email"),
+              "recorded": _recorded_since(report["session"], meta.get("ledger_version"))}
+    alert = state.get("last_alert")
+    if alert:  # the last emailed orders, until recorded or replaced by a newer alert
+        report["alert"] = {**alert["report"], "email": alert.get("email"),
+                           "recorded": _recorded_since(alert["report"]["session"],
+                                                       alert.get("ledger_version"))}
     return report
+
+
+def _recorded_since(session: str, version: int | None) -> bool:
+    """Any trade entered after the signal was computed, or dated after it."""
+    return bool(services.ledger.has_trades_after(session)
+                or (version is not None and services.ledger.trades_version() != version))
 
 
 @app.post("/api/jobs/daily")

@@ -138,6 +138,11 @@ def build_report(services, last_processed: str | None = None,
                      f"(last recorded trade: {last_trade}).")
     funding = sugg.get("funding") or {}
     short = funding.get("buys_requested", 0.0) - funding.get("buys_funded", 0.0)
+    if sugg.get("unpriced"):
+        notes.append(f"No final close on {session.isoformat()} for "
+                     f"{', '.join(sugg['unpriced'])}: no order for "
+                     f"{'it' if len(sugg['unpriced']) == 1 else 'them'}, and "
+                     "not counted in the sizing.")
     if sugg["unmanaged"]:
         names = ", ".join(u["symbol"] for u in sugg["unmanaged"])
         notes.append(f"Held outside the strategy (not optimized, never auto-traded): {names}.")

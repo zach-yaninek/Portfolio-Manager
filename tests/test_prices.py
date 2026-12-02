@@ -71,12 +71,18 @@ def test_a_legacy_intraday_row_stays_unfinal_until_a_refresh_stamps_it(tmp_path,
     monday = _ts("2026-11-30 09:00")
     final = prices.load_close_prices(cache, final_only=True, now=monday)
     assert list(final.index) == [days[0]]
-    # the first successful refresh re-fetches from the last cached day and stamps it
-    monkeypatch.setattr(prices, "fetch_history",
-                        lambda symbols, start=None: legacy.iloc[[1]].assign(close=101.0))
+    # the first refresh after the upgrade re-downloads the full history once
+    # (the old code appended across dividend adjustments), stamped
+    calls = []
+
+    def full(symbols, start=None):
+        calls.append(start)
+        return legacy.assign(close=[100.5, 101.0])
+    monkeypatch.setattr(prices, "fetch_history", full)
     prices.update_price_cache(["SPY"], cache)
+    assert calls == [None]
     final = prices.load_close_prices(cache, final_only=True, now=monday)
-    assert final["SPY"].tolist() == [100.0, 101.0]
+    assert final["SPY"].tolist() == [100.5, 101.0]
 
 
 def test_zero_row_refresh_cannot_promote_an_intraday_row(tmp_path, monkeypatch):
@@ -98,3 +104,59 @@ def test_zero_row_refresh_cannot_promote_an_intraday_row(tmp_path, monkeypatch):
     prices.update_price_cache(["SPY"], cache)
     final = prices.load_close_prices(cache, final_only=True, now=_ts("2026-11-30 16:45"))
     assert list(final.index) == [day - pd.Timedelta(days=3)]   # 11-30 is not a close
+
+
+def _rows(dates, closes, fetched):
+    return pd.DataFrame({"date": pd.to_datetime(dates), "symbol": "BIL", "open": closes,
+                         "high": closes, "low": closes, "close": closes, "volume": 1.0,
+                         "fetched_at": pd.Timestamp(fetched, tz="UTC")})
+
+
+def test_a_dividend_is_not_lost_when_yahoo_back_adjusts_history(tmp_path, monkeypatch):
+    """yfinance rescales every earlier price for each new dividend. The cache
+    used to append the re-fetched window to rows on the old basis, so the day
+    before the ex-date showed a spurious drop that cancelled the dividend.
+    Now the cached history is re-based where final rows disagree."""
+    cache = tmp_path / "prices.parquet"
+    old_days = pd.bdate_range("2026-10-01", "2026-11-20")
+    old = _rows(old_days, [100.0] * len(old_days), "2026-11-21 00:00")
+    old.to_parquet(cache)
+    # Nov 24 ex-date, 1% dividend: Yahoo now serves every earlier close x0.99
+    window = pd.bdate_range("2026-11-10", "2026-11-25")
+    closes = [99.0 if d < pd.Timestamp("2026-11-24") else 100.0 for d in window]
+    monkeypatch.setattr(prices, "fetch_history",
+                        lambda symbols, start=None: _rows(window, closes, "2026-11-25 22:00")
+                        .loc[lambda f: f["date"] >= pd.Timestamp(start)])
+    prices.update_price_cache(["BIL"], cache)
+    close = prices.load_close_prices(cache)["BIL"]
+    rets = close.pct_change().dropna()
+    assert rets.loc["2026-11-24"] == pytest.approx(100 / 99 - 1)      # the dividend
+    assert rets.drop(pd.Timestamp("2026-11-24")).abs().max() < 1e-12  # nothing spurious
+
+
+def test_an_unreadable_cache_is_moved_aside_and_rebuilt(tmp_path, monkeypatch):
+    cache = tmp_path / "prices.parquet"
+    cache.write_bytes(b"PAR1 truncated by a crash")
+    fresh = _rows(["2026-11-27"], [100.0], "2026-11-27 22:00")
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None: fresh)
+    out = prices.update_price_cache(["BIL"], cache)
+    assert out["close"].tolist() == [100.0]
+    assert [p.name.split(".corrupt")[0] for p in tmp_path.glob("*.corrupt-*")] \
+        == ["prices.parquet"]
+
+
+def test_a_failed_write_leaves_the_previous_cache_intact(tmp_path, monkeypatch):
+    cache = tmp_path / "prices.parquet"
+    _rows(["2026-11-26"], [99.0], "2026-11-26 22:00").to_parquet(cache)
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None:
+                        _rows(["2026-11-27"], [100.0], "2026-11-27 22:00"))
+
+    def dies(self, path, **kw):
+        open(path, "wb").close()
+        raise OSError("disk full")
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", dies)
+    with pytest.raises(OSError):
+        prices.update_price_cache(["BIL"], cache)
+    monkeypatch.undo()
+    assert pd.read_parquet(cache)["close"].tolist() == [99.0]
+    assert not list(tmp_path.glob(".*.tmp"))

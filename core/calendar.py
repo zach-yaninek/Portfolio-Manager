@@ -5,8 +5,10 @@ The scheduler has to answer "has a session closed that I haven't processed?"
 without hitting Yahoo: a holiday must not look like a failed download, and the
 weekly rebalance decision must land on the first session of each week, exactly
 like ``core.backtest.weekly_rebalance_dates``. Unscheduled closures (national
-days of mourning, weather) are not encoded; the jobs tolerate them by simply
-processing the newest bar that actually exists.
+days of mourning, weather) are not encoded: the expected close never arrives, so
+the job keeps retrying and emails a problem report the next morning, then
+processes the next session normally (decision periods and the regime trigger
+are evaluated over every session since the last processed one).
 """
 
 from __future__ import annotations

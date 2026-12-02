@@ -321,7 +321,14 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
 - **Prices:** yfinance daily OHLCV (auto-adjusted), cached to `data/prices.parquet`;
   incremental daily pulls; `^GSPC`, `^VIX`, `^IRX` (13-week T-bill → risk-free rate)
   alongside the universe. Each downloaded row carries `fetched_at` (UTC), which is
-  what tells a final close from an intraday quote (section 13).
+  what tells a final close from an intraday quote (section 13). yfinance
+  back-adjusts history for every dividend and split, so each refresh re-fetches a
+  short overlap and, where a final row's price changed, rescales that symbol's
+  cached history onto the new basis; appending as before lost every dividend and
+  turned splits into crashes. A cache written before fetch stamps existed is
+  re-downloaded once. Refreshes run one at a time (a lock across threads and
+  processes), the file is replaced atomically, and an unreadable cache is moved
+  aside and rebuilt.
 - **Ledger:** SQLite — `trades` (immutable rows), `lots` (FIFO state), `fills`
   (execution log), `snapshots` (daily portfolio value for the equity curve),
   `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1),
@@ -641,7 +648,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   every symbol the orders are priced from have a final close for it (a position the
   strategy doesn't manage can't hold an alert back); until then it stays pending and
   is retried hourly, and a close still missing the next morning becomes a problem
-  email. Nothing is forward-filled into a decision.
+  email. Nothing is forward-filled into a decision: orders are priced from the
+  session's own closes, so a strategy asset that stopped printing (halted, delisted)
+  gets no order and isn't counted in the sizing. When to re-fetch is decided in New
+  York time, whatever the Mac's own time zone.
 - **Live inference runs the backtest's models.** The regime paths the optimizer
   conditions on are the walk-forward *vintages* the backtest validated: per series,
   one jump model per year, fitted on data before that Jan 1 and labelling its year
@@ -651,9 +661,16 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   with the newest weekly fit, whose parameters had seen the later data. Vintages live
   in `data/models/vintages/<SYMBOL>/`, written atomically; inference only reads them.
   The refit job fits whatever is missing: a new vintage per series each January, all
-  of them when model settings change. The daily job won't process a session until
-  the models are ready, so a model-less "hold" can't use up a decision period, and
-  catch-up refits first, then decides on the same tick.
+  of them when model settings or the model code change (`MODEL_FORMAT`), and
+  `pfm refit` refits everything from scratch. "Ready" means the market and *every*
+  eligible asset have their vintages, so a refit cut short (a crash, a restart in
+  January) can't let a decision run on a subset of the universe. An asset that can't
+  be fitted (too little history, no prices) leaves the optimizer instead of blocking
+  it, a series whose fit fails is reported without stopping the others, and an
+  unreadable vintage file is discarded and refitted. The daily job won't process a
+  session until the models are ready, so a model-less "hold" can't use up a decision
+  period. Catch-up refits first, then decides on the same tick, and a decision still
+  waiting on models the next morning becomes a problem email.
 - **Decision schedule = backtest schedule.** A report is a *decision* the first time
   a session in a new period (`rebalance_frequency`: ISO week or month) is
   processed — the live twin of `rebalance_dates()`. Missed sessions (Mac asleep)
@@ -687,7 +704,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   deadline: for orders, the next session's close (1 pm on early-close days), after
   which they're stale; two days for anything else. The retry slot never lets a problem
   report or note displace a waiting trade alert, and state is saved on every run, so a
-  retry is never sent twice.
+  retry is never sent twice. "In time" is judged when the email actually goes out,
+  not when the job started (a Mac can sleep mid-job).
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).
@@ -700,9 +718,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   failed send). It stands down if any trade was recorded after the alert was
   computed, whatever date that trade carries (`Ledger.trades_version`). It books only
   sells the alert allowed, then buys budgeted against cash plus those proceeds at
-  fill prices. *Record as executed* books the fills the Execution page shows: the
-  saved signal's orders, the same ones the email carried, editable. The optimizer's
-  current output appears below it only as a labelled preview. The **Robinhood
+  fill prices. *Record as executed* books the fills the Execution page shows — the
+  last alert's orders, the same ones the email carried, editable — all or nothing.
+  Those orders stay on the page after quieter closes until they're recorded or a
+  newer alert replaces them; the page says whether their email went out (the outcome
+  is stored with the signal: sent, queued, expired, or recomputed and not emailed).
+  The optimizer's current output appears below only as a labelled preview. The **Robinhood
   account-activity CSV import** (`core/portfolio/robinhood.py`) books real fills and
   is the record for its date range. `Ledger.replace_trades` deletes every trade dated
   in the range (manual, suggested, auto, sync, earlier imports), inserts the file's

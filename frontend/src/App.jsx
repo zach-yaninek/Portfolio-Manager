@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { get, post, put, fmtDateTime } from "./api.js";
 import Portfolio from "./pages/Portfolio.jsx";
 import Analytics from "./pages/Analytics.jsx";
@@ -10,6 +10,8 @@ export default function App() {
   const [page, setPage] = useState("Portfolio");
   // cash lives server-side so the background alert job sizes trades with it
   const [cash, setCash] = useState(0);
+  const savedCash = useRef(null);       // what the server holds, to skip no-op saves
+  const [cashError, setCashError] = useState("");
   const [regimes, setRegimes] = useState(null);
   const [status, setStatus] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -23,18 +25,25 @@ export default function App() {
     get("/api/prices/status").then(setStatus).catch(() => setStatus(null));
     get("/api/settings")
       .then((s) => {
-        // one-time migration of the old browser-only cash value: forget it
-        // only once the server holds a value, so a failed save can't lose it
+        setCash(s.cash);
+        savedCash.current = s.cash;
+        // one-time migration of the old browser-only cash value, only if the
+        // server never had one (an explicit 0 counts); forgotten only once
+        // the server holds it, so a failed save can't lose it
         const legacy = Number(localStorage.getItem("pfm.cash")) || 0;
-        if (!s.cash && legacy > 0) {
-          setCash(legacy);
-          put("/api/settings", { cash: legacy })
-            .then((r) => { setCash(r.cash); localStorage.removeItem("pfm.cash"); })
-            .catch(() => {});  // keep the legacy value; retried on next load
-        } else {
-          setCash(s.cash);
-          if (s.cash) localStorage.removeItem("pfm.cash");
+        if (s.cash_set || legacy <= 0) {
+          localStorage.removeItem("pfm.cash");
+          return;
         }
+        put("/api/settings", { cash: legacy })
+          .then((r) => {
+            setCash(r.cash);
+            savedCash.current = r.cash;
+            localStorage.removeItem("pfm.cash");
+          })
+          .catch((err) => setCashError(
+            "Couldn't move your saved cash (" + legacy + ") to the server (" +
+            err.message + "); it will retry on the next load."));
       })
       .catch(() => {});
   }, []);
@@ -54,10 +63,19 @@ export default function App() {
   };
 
   const updateCash = (value) => setCash(value);
-  const saveCash = () =>
-    put("/api/settings", { cash: Math.max(Number(cash) || 0, 0) })
-      .then((r) => { setCash(r.cash); setDataVersion((v) => v + 1); })
-      .catch(() => {});
+  const saveCash = () => {
+    const value = Math.max(Number(cash) || 0, 0);
+    if (value === savedCash.current) return;   // a blur without an edit saves nothing
+    put("/api/settings", { cash: value })
+      .then((r) => {
+        setCash(r.cash);
+        savedCash.current = r.cash;
+        localStorage.removeItem("pfm.cash");
+        setCashError("");
+        setDataVersion((v) => v + 1);
+      })
+      .catch((err) => setCashError("Cash not saved: " + err.message));
+  };
 
   const market = regimes?.market;
   const Page = PAGES[page];
@@ -105,6 +123,7 @@ export default function App() {
       </header>
 
       {refreshError && <div className="error">Refresh failed: {refreshError}</div>}
+      {cashError && <div className="error">{cashError}</div>}
 
       {market && (
         <div className={`banner ${market.regime}`}>
@@ -119,7 +138,11 @@ export default function App() {
       )}
 
       <Page key={dataVersion} cash={Number(cash) || 0} regimes={regimes}
-        onCashChange={(c) => { setCash(c); setDataVersion((v) => v + 1); }} />
+        onCashChange={(c) => {
+          setCash(c);
+          savedCash.current = c;
+          setDataVersion((v) => v + 1);
+        }} />
     </div>
   );
 }

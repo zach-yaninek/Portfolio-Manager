@@ -94,6 +94,12 @@ class FakeServices:
     def models_ready(self):
         return self.ready
 
+    def eligible_symbols(self):
+        return ["SPY", "TLT"]
+
+    def model_symbols(self):
+        return ["SPY", "TLT"] if self.ready else ["SPY"]
+
     def ensure_vintages(self, symbols=None, n_jobs=-1):
         self.refits += 1
         self.ready = True

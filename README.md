@@ -124,18 +124,21 @@ the previous one's artifacts from `data/models/`:
 
 | # | Notebook | Produces | Consumed by |
 |---|---|---|---|
-| 1 | `market_regime.ipynb` | `market_cjm.joblib` (+ chosen λ → `config/strategy.yaml`) | 2, 3, app |
-| 2 | `asset_regimes.ipynb` | `{SYMBOL}_cjm.joblib` per asset | 3, app |
-| 3 | `forecasters.ipynb` | `{SYMBOL}_gbt.joblib` per asset | app (GBT forecasts replace persistence) |
+| 1 | `market_regime.ipynb` | `market_cjm.joblib` (+ chosen λ → `config/strategy.yaml`) | 2, 3; the app via λ |
+| 2 | `asset_regimes.ipynb` | `{SYMBOL}_cjm.joblib` per asset | 3 |
+| 3 | `forecasters.ipynb` | `{SYMBOL}_gbt.joblib` per asset | app: shown in Analytics, not traded (`forecast_source: persistence`) |
 | 4 | `backtest.ipynb` | chosen cap/band/trigger → `config/strategy.yaml` | app |
 
 Notes:
 - If notebook 1 changes λ, re-run 2 and 3 (their models embed it) and delete
   `data/backtests/regime_paths.joblib` so notebook 4 refits its walk-forward paths.
-- The app picks up new artifacts automatically (`/api/prices/refresh` or restart
-  clears its cache); `fit_metadata.json` records provenance for the model-health view.
-- The weekly job refits 1–2 with *frozen* hyperparameters; re-tuning is manual,
-  in these notebooks, by design.
+- The app doesn't load notebooks 1–2's `*_cjm.joblib`: it fits the backtest's own
+  walk-forward vintages (`data/models/vintages/`, DESIGN.md section 13) from the
+  settings in `config/strategy.yaml`, so changing λ there refits them all. The refit
+  job fits missing ones (a new one each January) with *frozen* hyperparameters;
+  `pfm refit` refits all of them from scratch. Re-tuning stays manual, here.
+- `forecasters.ipynb` builds its features from notebook 1's full-history fit; before
+  GBT forecasts could be traded again they'd need the stitched vintage paths.
 
 ## Quick taste
 

@@ -61,7 +61,7 @@ def test_suggestions_never_emit_an_unfunded_buy(monkeypatch):
     monkeypatch.setattr(s, "estimates", lambda: {"mu": mu, "sigma": sigma})
     monkeypatch.setattr(s, "optimal", lambda: {"weights": {"A": 0.331, "B": 0.331,
                                                            "C": 0.338}})
-    monkeypatch.setattr(s, "latest_prices", lambda: pd.Series(100.0, index=assets))
+    monkeypatch.setattr(s, "session_prices", lambda: pd.Series(100.0, index=assets))
     monkeypatch.setattr(s, "rf_daily", lambda: 0.0)
     res = s.suggestions()
     buys = sum(t["dollars"] for t in res["trades"] if t["side"] == "buy")
@@ -98,11 +98,33 @@ def test_a_pdt_blocked_sell_alone_is_not_a_rebalance(monkeypatch):
         sigma.loc[a, a] = 1e-4
     monkeypatch.setattr(s, "estimates", lambda: {"mu": mu, "sigma": sigma})
     monkeypatch.setattr(s, "optimal", lambda: {"weights": {"A": 0.0, "C": 1.0}})
-    monkeypatch.setattr(s, "latest_prices", lambda: pd.Series(100.0, index=assets))
+    monkeypatch.setattr(s, "session_prices", lambda: pd.Series(100.0, index=assets))
     monkeypatch.setattr(s, "rf_daily", lambda: 0.0)
     monkeypatch.setattr(svc, "check_sell", lambda *a, **k: {
         "allowed": False, "is_day_trade": True, "reason": "PDT budget used"})
     res = s.suggestions()
     assert [t["side"] for t in res["trades"]] == ["sell"]
     assert res["action"] == "hold" and res["wanted_trade"] is True
+    s.ledger.close()
+
+
+def test_an_asset_without_a_close_this_session_gets_no_stale_priced_order(monkeypatch):
+    """Re-verification: after five silent sessions a halted asset stopped
+    blocking the alert, and its order was priced at a forward-filled close."""
+    monkeypatch.setattr(svc, "LEDGER_PATH", ":memory:")
+    s = Services()
+    s.cfg = s.cfg.__class__(**{**s.cfg.__dict__, "trade_rule": "band",
+                               "no_trade_band": 0.01, "min_trade_dollars": 10.0})
+    s.ledger.record_trade("A", "buy", 100.0, 100.0, "2026-01-02")
+    s.ledger.set_cash(1000.0)
+    assets = ["A", "B"]
+    mu = pd.Series(0.001, index=assets)
+    sigma = pd.DataFrame([[1e-4, 0.0], [0.0, 1e-4]], index=assets, columns=assets)
+    monkeypatch.setattr(s, "estimates", lambda: {"mu": mu, "sigma": sigma})
+    monkeypatch.setattr(s, "optimal", lambda: {"weights": {"A": 0.5, "B": 0.5}})
+    monkeypatch.setattr(s, "session_prices", lambda: pd.Series({"A": 100.0, "B": float("nan")}))
+    monkeypatch.setattr(s, "rf_daily", lambda: 0.0)
+    res = s.suggestions()
+    assert res["unpriced"] == ["B"]
+    assert "B" not in {t["symbol"] for t in res["trades"]}
     s.ledger.close()

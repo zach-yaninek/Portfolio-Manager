@@ -6,6 +6,7 @@ captured, never sent.
 
 from datetime import datetime, timedelta
 
+import pandas as pd
 import pytest
 from fakes import FakeServices, regime_path
 
@@ -127,7 +128,8 @@ def test_email_preferences_respected(outbox):
 
 def test_weekly_refit_due_logic(outbox, monkeypatch):
     calls = []
-    monkeypatch.setattr(jobs, "weekly_refit", lambda services: calls.append(1))
+    monkeypatch.setattr(jobs, "weekly_refit",
+                        lambda services, refit_all=False: calls.append(1) or [])
     svc = FakeServices(regime_path(["bull"] * 10))
     key = jobs.model_settings_key(svc.cfg)
     # (models_ready is True on the fake; missing vintages force a refit — tested below)
@@ -532,3 +534,62 @@ def test_a_send_free_run_never_delays_the_scheduled_job(outbox):
     svc.advance_on_refresh = True                                     # the close lands
     res = jobs.run_daily(svc, now=et("2026-11-09 17:00"))
     assert res["status"] == "processed" and res["emailed"]
+
+
+def test_a_refit_that_fails_for_a_series_reports_it_and_keeps_its_status(outbox, monkeypatch):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    statuses = {"AAA": "active", "BBB": "active", "CCC": "provisional", "DDD": "active"}
+    svc.universe = lambda: pd.DataFrame({"symbol": list(statuses),
+                                         "status": list(statuses.values())})
+    svc.ledger.set_asset_status = lambda sym, st: statuses.__setitem__(sym, st)
+    # AAA fitted, BBB failed, CCC too short, DDD: no prices cached at all
+    svc.ensure_vintages = lambda symbols=None, n_jobs=-1, refit_all=False: {
+        "AAA": True, "BBB": None, "CCC": False}
+    res = jobs.run_weekly_refit(svc, force=True, now=et("2026-11-14 08:00"))
+    assert res["status"] == "error" and "BBB" in res["error"]
+    assert statuses == {"AAA": "active", "BBB": "active", "CCC": "insufficient-history",
+                        "DDD": "insufficient-history"}
+    assert outbox == ["[PFM] Problem: model refit failed"]
+
+
+def test_a_decision_stuck_on_models_is_reported_the_next_morning(outbox):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.ready = False
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["missing"] == ["TLT"]
+    assert outbox == []                                        # quietly retried at first
+    jobs.run_daily(svc, now=et("2026-11-10 07:00"))
+    assert outbox == ["[PFM] Problem: model refit failed"]
+
+
+def test_an_alert_that_goes_out_after_its_deadline_arms_nothing(outbox, monkeypatch):
+    """Re-verification: the 'delivered in time' check used the job's start
+    time; a Mac asleep mid-job could arm fills for orders it delivered late."""
+    svc = _real_ledger_services(auto=True)
+    wall = {"t": 0.0}
+    monkeypatch.setattr(jobs, "_wall_seconds", lambda: wall["t"])
+
+    def slow_send(subject, text, html=None, **kw):
+        wall["t"] += 3 * 24 * 3600                   # asleep for three days mid-send
+        outbox.append(subject)
+    monkeypatch.setattr(notify, "send_email", slow_send)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))       # orders for Tue's session
+    st = load_state()
+    assert "pending_fills" not in st and st["last_email"]["at"].startswith("2026-11-12")
+    svc.ledger.close()
+
+
+def test_the_email_outcome_is_stored_on_the_signal(outbox, monkeypatch):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))            # send fails: queued
+    st = load_state()
+    assert st["last_report_meta"]["email"] == "queued" and st["last_alert"]["email"] == "queued"
+    res = jobs.run_daily(svc, now=et("2026-11-09 17:00"))      # the retry goes out
+    st = load_state()
+    assert st["last_report_meta"]["email"] == "sent" and st["last_alert"]["email"] == "sent"
+    assert res["email_sent"].startswith("[PFM] Rebalance")
+    svc.advance_on_refresh = True                               # a quiet close follows
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    st = load_state()
+    assert st["last_report"]["kind"] == "quiet"
+    assert st["last_alert"]["report"]["session"] == "2026-11-09"  # orders kept

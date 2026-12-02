@@ -407,7 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--show", action="store_true", help="print the latest report")
     p.set_defaults(func=cmd_daily)
 
-    sub.add_parser("refit", help="refit jump models now").set_defaults(func=cmd_refit)
+    sub.add_parser("refit", help="refit every model vintage from scratch (after a data "
+                   "correction or a model-code change)").set_defaults(func=cmd_refit)
 
     p = sub.add_parser("email", help="configure or test email alerts")
     p.add_argument("action", choices=["setup", "test"])

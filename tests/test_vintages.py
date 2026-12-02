@@ -43,3 +43,11 @@ def test_vintages_from_other_settings_are_stale(tmp_path):
     assert fresh.get(B) is None and not fresh.dir.exists()
     fresh.put(B, {"model": 3})
     assert fresh.get(B) == {"model": 3}
+
+
+def test_an_unreadable_vintage_reads_as_missing_and_is_discarded(tmp_path):
+    store = VintageStore(tmp_path, "SPY", "k1")
+    store.put(B, {"model": 1})
+    (store.dir / f"{B.date()}.joblib").write_bytes(b"not a pickle")
+    assert store.get(B) is None                          # the refit job refits it
+    assert not (store.dir / f"{B.date()}.joblib").exists()

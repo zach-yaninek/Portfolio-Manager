@@ -17,6 +17,7 @@ year is recomputed on each refresh.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import uuid
@@ -29,6 +30,9 @@ import pandas as pd
 from core.regimes.cjm import AssetRegimeModel
 
 MIN_HISTORY = 750   # ~3 years of daily data before a vintage may be fitted
+# bump whenever features, the jump-model fit or the stitching change: fitted
+# vintages then no longer match the code and are all refitted
+MODEL_FORMAT = 1
 
 
 def refit_boundaries(index: pd.DatetimeIndex, freq: str = "YS") -> pd.DatetimeIndex:
@@ -39,7 +43,7 @@ def refit_boundaries(index: pd.DatetimeIndex, freq: str = "YS") -> pd.DatetimeIn
 def settings_key(cfg) -> str:
     """Everything baked into a fitted vintage; a change makes them stale."""
     return (f"lambda={cfg.jump_penalty}|halflives={list(cfg.feature_halflives)}|"
-            f"train_start={cfg.train_start}|k={cfg.n_regimes}")
+            f"train_start={cfg.train_start}|k={cfg.n_regimes}|format={MODEL_FORMAT}")
 
 
 def _fingerprint(returns: pd.Series) -> str:
@@ -92,7 +96,19 @@ class VintageStore:
         if not self._check():
             return None
         path = self.dir / f"{boundary.date()}.joblib"
-        return joblib.load(path) if path.exists() else None
+        if not path.exists():
+            return None
+        try:
+            return joblib.load(path)
+        except Exception:  # corrupt, or pickled by an incompatible library version
+            logging.getLogger("pfm.vintages").exception(
+                "unreadable vintage %s: discarding it (the refit job refits it)", path)
+            path.unlink(missing_ok=True)
+            return None
+
+    def clear(self) -> None:
+        """Forget every vintage and cached segment of this series."""
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def put(self, boundary: pd.Timestamp, model: AssetRegimeModel) -> None:
         if not self._check():

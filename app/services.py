@@ -16,6 +16,8 @@ informational (e.g. GBT forecasts are still shown, not traded on).
 
 from __future__ import annotations
 
+import logging
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,12 +71,20 @@ VAR_LEVELS = (0.05, 0.01)
 VAR_HORIZONS = (1, 10)
 
 
-def _fit_vintages(args) -> tuple[str, bool]:
-    """Process-pool worker: fit (and cache) every missing vintage of one series."""
-    name, series, boundaries, cfg, root = args
+def _fit_vintages(args) -> tuple[str, bool | None]:
+    """Process-pool worker: fit (and cache) every missing vintage of one
+    series. True: ready; False: too little history; None: the fit failed
+    (logged) — one bad series must not abort the others."""
+    name, series, boundaries, cfg, root, refit_all = args
     store = VintageStore(Path(root), name, settings_key(cfg))
-    return name, stitched_probs(series, boundaries, cfg, store=store,
-                                fit_missing=True) is not None
+    try:
+        if refit_all:
+            store.clear()
+        return name, stitched_probs(series, boundaries, cfg, store=store,
+                                    fit_missing=True) is not None
+    except Exception:
+        logging.getLogger("pfm.services").exception("fitting %s vintages failed", name)
+        return name, None
 
 
 def _annualize(mu_daily: float, vol_daily: float, rf_daily: float = 0.0) -> dict:
@@ -91,6 +101,8 @@ class Services:
         if self.ledger.universe().empty:
             self.ledger.seed_universe(load_universe_seed())
         self._memo: dict = {}
+        self._memo_lock = threading.Lock()
+        self._generation = 0   # bumped by every invalidation
 
     # ------------------------------------------------------------------ data
 
@@ -100,28 +112,37 @@ class Services:
     def universe(self) -> pd.DataFrame:
         return self.ledger.universe()
 
-    def model_symbols(self) -> list[str]:
-        """Universe members that are optimizer-eligible and have fitted vintages.
+    def eligible_symbols(self) -> list[str]:
+        """Active universe members the optimizer trades.
 
         Categories in ``cfg.exclude_categories`` (default config: single
         stocks, which added no out-of-sample edge — DESIGN.md section 12) stay
         in the universe for analytics but are not optimized over.
         """
         uni = self.universe()
-        eligible = uni[(uni["status"] == "active")
-                       & ~uni["category"].isin(self.cfg.exclude_categories)]["symbol"]
-        return [s for s in eligible if self._asset_probs(s) is not None]
+        return list(uni[(uni["status"] == "active")
+                        & ~uni["category"].isin(self.cfg.exclude_categories)]["symbol"])
+
+    def model_symbols(self) -> list[str]:
+        """Eligible symbols whose walk-forward vintages are all fitted."""
+        return [s for s in self.eligible_symbols() if self._asset_probs(s) is not None]
 
     def models_ready(self) -> bool:
-        """Vintages exist for the market and at least one tradeable asset."""
-        return self._market_probs() is not None and bool(self.model_symbols())
+        """The market and *every* eligible asset have their vintages through
+        the newest boundary. A refit cut short (a crash, a restart in
+        January) is not ready: the decision waits for the refit to finish
+        instead of running on whatever subset got fitted. Assets that can't
+        be fitted at all are demoted by the refit, so they don't block."""
+        eligible = self.eligible_symbols()
+        return (self._market_probs() is not None and bool(eligible)
+                and len(self.model_symbols()) == len(eligible))
 
     def refresh_prices(self, extra: list[str] | None = None) -> None:
         held = set(self.ledger.positions()["symbol"]) | set(extra or [])
         symbols = sorted(set(self.universe()["symbol"]) | set(self.indicator_symbols()) | held)
         proxies = self.universe()["proxy_symbol"].dropna().tolist()
         update_price_cache(sorted(set(symbols + proxies)), PRICES_PATH)
-        self._memo.clear()
+        self.invalidate()
 
     def prices_status(self) -> dict:
         """Cache freshness: latest bar date, last refresh wall-clock, symbol count.
@@ -146,7 +167,9 @@ class Services:
         }
 
     def invalidate(self) -> None:
-        self._memo.clear()
+        with self._memo_lock:
+            self._generation += 1
+            self._memo.clear()
 
     def _latest_expected_close(self) -> pd.Timestamp:
         """Most recent session whose close should be cached (tz-naive date).
@@ -169,9 +192,20 @@ class Services:
         return False
 
     def _cached(self, key: str, fn):
-        if key not in self._memo:
-            self._memo[key] = fn()
-        return self._memo[key]
+        """Memoize per price-cache state. Requests and jobs share this object
+        across threads: a value computed while a refresh landed is returned
+        to its caller but never stored, so it can't outlive the data it was
+        computed from (e.g. feed the daily alert the previous session's
+        targets)."""
+        with self._memo_lock:
+            if key in self._memo:
+                return self._memo[key]
+            generation = self._generation
+        value = fn()
+        with self._memo_lock:
+            if self._generation == generation:
+                self._memo.setdefault(key, value)
+        return value
 
     def close_prices(self) -> pd.DataFrame:
         """Closes through the latest *completed* session only.
@@ -249,9 +283,8 @@ class Services:
         return series.index[-1] if len(series) else None
 
     def _asset_series(self, symbol: str) -> pd.Series:
-        uni = self.universe().set_index("symbol")
-        proxy = uni.loc[symbol, "proxy_symbol"] if symbol in uni.index else None
-        return self.returns()[proxy or symbol].dropna()
+        """The symbol's returns — or its proxy's (e.g. BTC-USD for IBIT)."""
+        return self.returns()[self._proxy(symbol) or symbol].dropna()
 
     # ---------------------------------------------------------------- regimes
 
@@ -275,13 +308,20 @@ class Services:
         return stitched_probs(self._training_window(series), self._boundaries(), self.cfg,
                               store=self._vintage_store(name), fit_missing=fit_missing)
 
-    def ensure_vintages(self, symbols: list[str] | None = None, n_jobs: int = -1) -> dict:
+    def ensure_vintages(self, symbols: list[str] | None = None, n_jobs: int = -1,
+                        refit_all: bool = False) -> dict:
         """Fit any missing vintages (market + universe); the refit job's work.
 
-        Returns {name: fitted?}. Assets without enough history are skipped.
+        Returns {name: True (ready) | False (too little history) | None (the
+        fit failed)}; a symbol with no cached prices is absent. Every series
+        that can be fitted is, whatever happens to the others — including a
+        worker process dying (the pool's survivors are kept, the rest are
+        fitted in-process). ``refit_all`` discards existing vintages first
+        (``pfm refit``: after a data correction or a model-code change).
         """
         import os
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        from concurrent.futures.process import BrokenProcessPool
 
         if symbols is None:
             uni = self.universe()
@@ -291,16 +331,28 @@ class Services:
         for sym in symbols:
             try:
                 jobs.append((sym, self._asset_series(sym)))
-            except KeyError:  # no prices cached for it (or its proxy) yet
-                continue
+            except KeyError:
+                logging.getLogger("pfm.services").warning(
+                    "no prices cached for %s%s: not fitted", sym,
+                    f" (proxy {self._proxy(sym)})" if self._proxy(sym) else "")
         args = [(name, self._training_window(series), self._boundaries(), self.cfg,
-                 str(MODELS_DIR / "vintages")) for name, series in jobs]
+                 str(MODELS_DIR / "vintages"), refit_all) for name, series in jobs]
         workers = (os.cpu_count() or 1) if n_jobs == -1 else max(n_jobs, 1)
+        done: dict = {}
         if workers > 1 and len(args) > 1:
-            with ProcessPoolExecutor(min(workers, len(args))) as pool:
-                done = dict(pool.map(_fit_vintages, args))
-        else:
-            done = dict(map(_fit_vintages, args))
+            try:
+                with ProcessPoolExecutor(min(workers, len(args))) as pool:
+                    for future in as_completed([pool.submit(_fit_vintages, a) for a in args]):
+                        name, ok = future.result()
+                        done[name] = ok
+            except BrokenProcessPool:
+                logging.getLogger("pfm.services").exception(
+                    "vintage worker died; fitting the rest in-process")
+        for a in args:
+            if a[0] not in done:
+                # in-process; a refit_all already cleared what the pool reached
+                name, ok = _fit_vintages(a[:-1] + (False,) if a[0] in done else a)
+                done[name] = ok
         self.invalidate()
         return done
 
@@ -490,7 +542,14 @@ class Services:
     # -------------------------------------------------------------- portfolio
 
     def latest_prices(self) -> pd.Series:
+        """Each symbol's last close (forward-filled): for valuing holdings."""
         return self.close_prices().ffill().iloc[-1]
+
+    def session_prices(self) -> pd.Series:
+        """Closes on the newest session only, NaN where a symbol didn't print:
+        what orders are priced from — never a forward-filled stale close."""
+        close = self.close_prices()
+        return close.iloc[-1] if len(close) else pd.Series(dtype=float)
 
     def current_weights(self, cash: float | None = None) -> tuple[pd.Series, float]:
         cash = self.cash() if cash is None else cash
@@ -624,10 +683,13 @@ class Services:
         if opt is None or est is None:
             return result
 
-        prices = self.latest_prices()
+        prices = self.session_prices()
         qty = self.ledger.positions().set_index("symbol")["quantity"]
         values = qty * prices.reindex(qty.index)
         managed = set(est["mu"].index)
+        # a strategy asset that didn't print this session (halted, delisted):
+        # no order and no part in the sizing, rather than a stale price
+        result["unpriced"] = sorted(s for s in managed if not prices.get(s, 0) > 0)
         for sym, value in values.items():
             if sym not in managed:
                 result["unmanaged"].append({
@@ -664,6 +726,8 @@ class Services:
         orders = []
         for sym, row in trades.iterrows():
             price = float(prices.get(sym, float("nan")))
+            if not price > 0:
+                continue
             qty_trade = abs(row["dollars"]) / price
             check = ({"allowed": True, "is_day_trade": False, "reason": ""}
                      if row["side"] == "buy"

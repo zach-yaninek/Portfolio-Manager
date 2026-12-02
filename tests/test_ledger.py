@@ -261,3 +261,16 @@ def test_trades_version_counts_every_trade_change():
         led.record_trade("TLT", "sell", 1.0, 80.0, "2026-11-12")       # rejected: no change
     assert led.trades_version() == 2
     led.close()
+
+
+def test_record_trades_is_one_transaction_with_its_cash():
+    led = Ledger(":memory:")
+    led.record_trade("TLT", "buy", 10, 90.0, "2026-11-02")
+    with pytest.raises(ValueError):
+        led.record_trades([("TLT", "sell", 10, 91.0, "2026-11-10"),
+                           ("IEF", "sell", 5, 95.0, "2026-11-10")], cash=1405.0)
+    assert led.position_quantity("TLT") == 10 and led.cash == 0.0
+    ids = led.record_trades([("TLT", "sell", 10, 91.0, "2026-11-10"),
+                             ("SPY", "buy", 1, 700.0, "2026-11-10")], cash=210.0)
+    assert len(ids) == 2 and led.cash == 210.0 and led.position_quantity("SPY") == 1
+    led.close()

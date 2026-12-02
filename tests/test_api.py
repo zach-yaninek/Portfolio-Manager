@@ -44,13 +44,17 @@ def test_record_executed_orders_sells_first_and_moves_cash(client):
     assert pos == {"SPY": 1.0}
 
 
-def test_record_executed_rejects_oversell_but_keeps_earlier_fills(client):
+def test_record_executed_is_all_or_nothing(client):
+    """A rejected row (here an oversell) books nothing and moves no cash, so
+    the user can fix it and resubmit without double booking the rest."""
     main.services.ledger.record_trade("TLT", "buy", 1, 90.0, "2026-11-02")
     res = client.post("/api/trades/executed", json={
         "trades": [{"symbol": "TLT", "side": "sell", "quantity": 1.0, "price": 91.0},
                    {"symbol": "IEF", "side": "sell", "quantity": 5.0, "price": 95.0}]})
-    assert res.status_code == 422 and "recorded 1 of 2" in res.json()["detail"]
-    assert main.services.cash() == pytest.approx(91.0)
+    assert res.status_code == 422 and "nothing was recorded" in res.json()["detail"]
+    assert main.services.ledger.positions().set_index("symbol")["quantity"].to_dict() \
+        == {"TLT": 1.0}
+    assert main.services.cash() == 0.0
 
 
 def test_alerts_status_shape(client, monkeypatch):
@@ -107,17 +111,52 @@ def test_foreign_origins_and_hosts_are_refused(client):
 
 def test_saved_signal_reports_recorded_fills_and_email_delivery(client):
     report = {"session": "2026-11-27", "kind": "rebalance", "trades": []}
-    state_mod.save_state({"last_report": report})
+    meta = {"ledger_version": main.services.ledger.trades_version(), "email": None}
+    state_mod.save_state({"last_report": report, "last_report_meta": meta})
     body = client.get("/api/signals/latest").json()
     assert body["recorded"] is False and body["email"] is None      # never emailed
-    state_mod.save_state({"last_report": report, "pending_email": {
-        "session": "2026-11-27", "kind": "rebalance", "subject": "s"}})
-    assert client.get("/api/signals/latest").json()["email"] == "queued"
-    state_mod.save_state({"last_report": report, "last_email": {
-        "session": "2026-11-27", "kind": "rebalance", "subject": "s", "at": "x"}})
+    state_mod.save_state({"last_report": report,
+                          "last_report_meta": {**meta, "email": "sent"},
+                          # a later problem email doesn't relabel the signal
+                          "last_email": {"kind": "error", "session": None, "subject": "s"}})
     assert client.get("/api/signals/latest").json()["email"] == "sent"
-    main.services.ledger.record_trade("TLT", "buy", 1, 90.0, "2026-11-30")
+    # a fill recorded on the alert's own evening (dated that day) counts
+    main.services.ledger.record_trade("TLT", "buy", 1, 90.0, "2026-11-27")
     assert client.get("/api/signals/latest").json()["recorded"] is True
+
+
+def test_the_last_alert_outlives_a_quieter_close(client):
+    """Re-verification: Monday's emailed orders vanished from the Execution
+    page once Tuesday's quiet close was processed, so they couldn't be
+    recorded there Tuesday evening."""
+    monday = {"session": "2026-11-09", "kind": "rebalance",
+              "trades": [{"symbol": "SPY", "side": "buy", "dollars": 100.0}]}
+    tuesday = {"session": "2026-11-10", "kind": "quiet", "trades": []}
+    v = main.services.ledger.trades_version()
+    state_mod.save_state({"last_report": tuesday,
+                          "last_report_meta": {"ledger_version": v, "email": None},
+                          "last_alert": {"report": monday, "ledger_version": v,
+                                         "email": "sent"}})
+    body = client.get("/api/signals/latest").json()
+    assert body["kind"] == "quiet"
+    assert body["alert"]["session"] == "2026-11-09" and body["alert"]["email"] == "sent"
+    assert body["alert"]["recorded"] is False
+    main.services.ledger.record_trade("SPY", "buy", 0.1, 700.0, "2026-11-10")
+    assert client.get("/api/signals/latest").json()["alert"]["recorded"] is True
+
+
+def test_settings_say_whether_cash_was_ever_set(client):
+    assert client.get("/api/settings").json()["cash_set"] is False
+    client.put("/api/settings", json={"cash": 0})                    # an explicit 0
+    assert client.get("/api/settings").json()["cash_set"] is True
+
+
+def test_health_answers_even_when_models_cannot_be_read(client, monkeypatch):
+    def broken():
+        raise ModuleNotFoundError("oldlib")
+    monkeypatch.setattr(main.services, "models_ready", broken)
+    res = client.get("/api/health")
+    assert res.status_code == 200 and res.json()["models_ready"] is None
 
 
 def test_negative_cash_override_is_rejected(client):

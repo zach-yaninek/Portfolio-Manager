@@ -8,10 +8,20 @@ adjusted (yfinance auto_adjust).
 
 from __future__ import annotations
 
+import fcntl
+import logging
+import os
+import threading
+import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
+
+log = logging.getLogger("pfm.prices")
+_REFRESH_LOCK = threading.Lock()
 
 FIELDS = ["open", "high", "low", "close", "volume"]
 MARKET_TZ = "America/New_York"
@@ -79,16 +89,104 @@ def _stamped(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
+@contextmanager
+def _one_refresh_at_a_time(cache_path: Path):
+    """Serialize refreshes of one cache across threads (scheduler, dashboard
+    requests) and processes (a hand-run ``pfm``/script next to the service)."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with _REFRESH_LOCK, open(cache_path.with_name(cache_path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _read_cache(cache_path: Path) -> pd.DataFrame | None:
+    """The cached panel; an unreadable file (truncated by a crash before
+    writes were atomic) is moved aside and rebuilt rather than failing every
+    refresh forever."""
+    if not cache_path.exists():
+        return None
+    try:
+        return pd.read_parquet(cache_path)
+    except (OSError, ValueError) as exc:
+        aside = cache_path.with_name(f"{cache_path.name}.corrupt-{int(time.time())}")
+        os.replace(cache_path, aside)
+        log.warning("price cache unreadable (%s): moved to %s, rebuilding", exc, aside.name)
+        return None
+
+
+def _write_cache(frame: pd.DataFrame, cache_path: Path) -> None:
+    """Atomic: readers (the dashboard, mid-refresh) see the old file or the
+    new one, never half of one."""
+    tmp = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        frame.to_parquet(tmp, index=False)
+        os.replace(tmp, cache_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     """Incrementally refresh the parquet cache and return the full panel.
 
     New symbols get full history; known symbols get rows since their last
     cached date. Failed downloads leave existing cache rows untouched. Every
-    downloaded row is stamped with ``fetched_at`` (UTC).
+    downloaded row is stamped with ``fetched_at`` (UTC). One refresh at a
+    time; the file is replaced atomically.
     """
-    cache = pd.read_parquet(cache_path) if cache_path.exists() else None
+    with _one_refresh_at_a_time(cache_path):
+        return _refresh(symbols, cache_path)
 
-    if cache is None or cache.empty:
+
+OVERLAP = pd.Timedelta(days=10)   # re-fetched window: includes final rows to compare
+
+
+def _rebased(cache: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
+    """Bring cached history onto the fresh download's adjustment basis.
+
+    yfinance back-adjusts every earlier price for each new dividend and split,
+    so rows cached before the event sit on an older basis than the re-fetched
+    ones. Appending as-is would lose every dividend (a spurious drop the day
+    before the ex-date) and turn a split into a crash. Where a re-fetched row
+    and the cached *final* row for the same date disagree, the symbol's whole
+    cached history is rescaled by the ratio (prices only; returns before that
+    date are unchanged by a uniform factor).
+    """
+    if fresh.empty or cache.empty:
+        return cache
+    final = cache[final_mask(cache).to_numpy()]
+    both = final[["date", "symbol", "close"]].merge(
+        fresh[["date", "symbol", "close"]], on=["date", "symbol"], suffixes=("_old", "_new"))
+    both = both[(both["close_old"] > 0) & (both["close_new"] > 0)]
+    if both.empty:
+        return cache
+    latest = both.sort_values("date").groupby("symbol").tail(1).set_index("symbol")
+    ratio = latest["close_new"] / latest["close_old"]
+    ratio = ratio[(ratio - 1).abs() > 1e-6]
+    if ratio.empty:
+        return cache
+    log.info("re-basing cached prices for %s (dividend/split adjustments)",
+             ", ".join(f"{sym} x{r:.6f}" for sym, r in ratio.items()))
+    cache = cache.copy()
+    factor = cache["symbol"].map(ratio).fillna(1.0)
+    for col in ("open", "high", "low", "close"):
+        if col in cache:
+            cache[col] = cache[col] * factor
+    return cache
+
+
+def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
+    cache = _read_cache(cache_path)
+    if cache is not None and not cache.empty and "fetched_at" not in cache:
+        # cached before fetch stamps existed, by code that appended across
+        # dividend adjustments: download the requested history once, afresh
+        log.warning("price cache predates fetch stamps: re-downloading full history")
+        fresh = _stamped(fetch_history(symbols))
+        frames = [cache[~cache["symbol"].isin(set(fresh["symbol"]))], fresh]
+        merged = pd.concat([f for f in frames if not f.empty], ignore_index=True)
+    elif cache is None or cache.empty:
         fresh = _stamped(fetch_history(symbols))
         merged = fresh
     else:
@@ -100,12 +198,16 @@ def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
         if new_symbols:
             frames.append(_stamped(fetch_history(new_symbols)))
         if not stale.empty:
-            # re-fetch from the last cached day (not +1): if that bar was cached
-            # intraday it's partial, and the fresh row wins in the dedupe below
+            # re-fetch from before the last cached day: a bar cached intraday
+            # is partial (the fresh row wins in the dedupe below), and final
+            # rows in the overlap reveal adjustment changes (_rebased).
+            # Decided in market time: the Mac's own clock may be in another zone
+            now_et = pd.Timestamp.now(tz=MARKET_TZ)
             start = stale.min()
-            if start < pd.Timestamp.today().normalize() or pd.Timestamp.now().hour >= 16:
-                frames.append(_stamped(fetch_history(list(stale.index),
-                                                     start=start.strftime("%Y-%m-%d"))))
+            if start < now_et.normalize().tz_localize(None) or now_et.hour >= 16:
+                fresh = _stamped(fetch_history(
+                    list(stale.index), start=(start - OVERLAP).strftime("%Y-%m-%d")))
+                frames = [_rebased(cache, fresh), *frames[1:], fresh]
         merged = pd.concat([f for f in frames if not f.empty], ignore_index=True)
 
     if "fetched_at" in merged:
@@ -115,8 +217,7 @@ def update_price_cache(symbols: list[str], cache_path: Path) -> pd.DataFrame:
         .sort_values(["symbol", "date"])
         .reset_index(drop=True)
     )
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    merged.to_parquet(cache_path, index=False)
+    _write_cache(merged, cache_path)
     return merged
 
 

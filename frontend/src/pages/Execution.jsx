@@ -1,7 +1,26 @@
 import { useCallback, useEffect, useState } from "react";
 import { fmtDateTime, fmtNum, fmtPct, fmtUsd, get, post, put } from "../api.js";
 
-function Alerts() {
+const RECOMPUTE_MSG = {
+  processed: (r) => `Recomputed the ${r.session} signal: ${r.kind}.`,
+  no_new_bar: (r) => `The ${r.expected} close isn't final yet, so there is nothing new to ` +
+    "compute; it is retried automatically.",
+  incomplete_closes: (r) => `Waiting for final closes: ${(r.missing ?? []).join(", ")}.`,
+  models_not_ready: (r) => "Regime models are still being fitted" +
+    (r.missing?.length ? ` (${r.missing.join(", ")})` : "") + "; try again in a few minutes.",
+  error: (r) => `Failed: ${r.error}`,
+};
+
+function recomputeMessage(r) {
+  const base = (RECOMPUTE_MSG[r.status] ?? (() => `Done (${r.status}).`))(r);
+  return base + (r.email_sent ? ` Emailed: ${r.email_sent}.` : "");
+}
+
+function signed(x) {
+  return `${x >= 0 ? "+" : ""}${x}`;
+}
+
+function Alerts({ onRecomputed }) {
   const [status, setStatus] = useState(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -83,8 +102,7 @@ function Alerts() {
         </button>
         <button className="ghost" disabled={busy}
           onClick={() => act(() => post("/api/jobs/daily?force=true", {}),
-            (r) => `Recomputed (${r.status}${r.kind ? `: ${r.kind}` : ""})` +
-              (r.emailed ? " and sent its alert." : "; no email sent."))}>
+            (r) => { onRecomputed?.(); return recomputeMessage(r); })}>
           Recompute signal now
         </button>
         {[["email_checkin", "check-in email when nothing to do"],
@@ -163,7 +181,9 @@ function FillTable({ trades, fills, setFill }) {
 const EMAIL_NOTE = {
   sent: " — the signal your alert email carried.",
   queued: " — its alert email failed to send and is being retried.",
-  none: " — no alert email went out for it (alerts off or email not set up).",
+  expired: " — its alert email couldn't be sent before the orders expired.",
+  recomputed: " — recomputed after the alert: these orders were not emailed.",
+  none: " — no alert email went out for it.",
 };
 
 const KIND_LABEL = {
@@ -185,11 +205,13 @@ export default function Execution({ onCashChange }) {
     get("/api/signals/latest")
       .then((report) => {
         setSignal(report);
-        // fill defaults come from the alert's own orders; pre-select only an
-        // actionable alert whose fills haven't been recorded yet
+        // fill defaults come from the last alert's own orders (they stay here
+        // after a quieter close, until recorded or replaced by a newer alert);
+        // pre-select only if nothing was recorded since that alert
+        const alert = report?.alert;
         const next = {};
-        (report?.trades ?? []).forEach((t) => {
-          next[t.symbol] = { on: !report.recorded && t.pdt?.allowed !== false,
+        (alert?.trades ?? []).forEach((t) => {
+          next[t.symbol] = { on: !alert.recorded && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });
         setFills(next);
@@ -206,7 +228,7 @@ export default function Execution({ onCashChange }) {
   const setFill = (sym, patch) => setFills((f) => ({ ...f, [sym]: { ...f[sym], ...patch } }));
 
   const recordFills = async () => {
-    const trades = (signal?.trades ?? [])
+    const trades = (signal?.alert?.trades ?? [])
       .filter((t) => fills[t.symbol]?.on)
       .map((t) => ({ symbol: t.symbol, side: t.side,
                      quantity: Number(fills[t.symbol].quantity),
@@ -220,12 +242,10 @@ export default function Execution({ onCashChange }) {
     setRecorded("");
     try {
       const res = await post("/api/trades/executed", { trades, adjust_cash: true });
-      setRecorded(`Recorded ${res.recorded} fill${res.recorded === 1 ? "" : "s"}; ` +
-                  `cash is now ${fmtUsd(res.cash)}.`);
-      onCashChange?.(res.cash);
+      onCashChange?.(res.cash);   // remounts the page with the recorded state
     } catch (err) {
+      // nothing was booked (all or nothing): keep the edits so the row can be fixed
       setRecorded(err.message);
-      load();
     } finally {
       setRecording(false);
     }
@@ -235,8 +255,13 @@ export default function Execution({ onCashChange }) {
   if (signal === undefined) return <div className="notice">Loading the latest signal…</div>;
 
   const pdt = preview?.pdt;
-  const orders = signal?.trades ?? [];
-  const actionable = ["rebalance", "urgent"].includes(signal?.kind) && orders.length > 0;
+  const actionable = ["rebalance", "urgent"].includes(signal?.kind) &&
+    (signal?.trades ?? []).length > 0;
+  const alert = signal?.alert;
+  const orders = alert?.trades ?? [];
+  // the last alert's orders: until fills are recorded (then only while it's
+  // still the newest signal, to show what was booked)
+  const showOrders = orders.length > 0 && (!alert.recorded || alert.session === signal.session);
   const selected = orders.filter((t) => fills[t.symbol]?.on).length;
 
   return (
@@ -256,7 +281,7 @@ export default function Execution({ onCashChange }) {
               From the {signal.session} close
               {signal.generated_at && ` (computed ${fmtDateTime(signal.generated_at)})`}
               {EMAIL_NOTE[signal.email] ?? (actionable ? EMAIL_NOTE.none : ".")}
-              {signal.smart_rule && ` Smart rule: +${signal.smart_rule.expected_gain_bps} bps ` +
+              {signal.smart_rule && ` Smart rule: ${signed(signal.smart_rule.expected_gain_bps)} bps ` +
                 `expected over ${signal.smart_rule.horizon_days} days vs ` +
                 `${signal.smart_rule.cost_bps} bps cost.`}
             </div>
@@ -265,12 +290,18 @@ export default function Execution({ onCashChange }) {
         )}
       </section>
 
-      {actionable && (
+      {showOrders && (
         <section>
-          <h2>Orders from the {signal.session} signal</h2>
-          {signal.recorded && (
+          <h2>Orders from the {alert.session} alert</h2>
+          {alert.session !== signal.session && (
             <div className="sub" style={{ marginBottom: 8 }}>
-              Fills after this signal are already in the ledger — nothing is pre-selected.
+              From the {alert.session} close{EMAIL_NOTE[alert.email] ?? EMAIL_NOTE.none} They
+              were for the next session: record what you actually executed.
+            </div>
+          )}
+          {alert.recorded && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Fills after this alert are already in the ledger — nothing is pre-selected.
             </div>
           )}
           <FillTable trades={orders} fills={fills} setFill={setFill} />
@@ -327,7 +358,7 @@ export default function Execution({ onCashChange }) {
         </section>
       )}
 
-      <Alerts />
+      <Alerts onRecomputed={load} />
 
       {pdt && (<section>
         <h2>Pattern day trade budget</h2>
