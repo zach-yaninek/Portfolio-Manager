@@ -124,8 +124,12 @@ def final_mask(panel: pd.DataFrame, now: pd.Timestamp | None = None) -> pd.Serie
     """True for rows that are a session's final close.
 
     A row is final when it was fetched at/after FINAL_AFTER ET on its own date.
-    Rows cached before fetch stamps existed (fetched_at missing) are trusted
-    only for dates before today, so a legacy intraday row is never final.
+
+    Rows cached before fetch stamps existed (fetched_at missing) are final only
+    if they are not their symbol's newest row: the old refresh re-downloaded
+    from each symbol's last cached day, so every earlier row was re-fetched
+    after its session ended, while the newest one may be an intraday quote. The
+    first successful refresh re-fetches and stamps it.
     """
     dates = pd.to_datetime(panel["date"])
     cutoff = ((dates + FINAL_AFTER).dt.tz_localize(MARKET_TZ, nonexistent="shift_forward",
@@ -137,7 +141,9 @@ def final_mask(panel: pd.DataFrame, now: pd.Timestamp | None = None) -> pd.Serie
         fetched = pd.Series(pd.NaT, index=panel.index, dtype="datetime64[ns, UTC]")
     now = (now or pd.Timestamp.now(tz="UTC")).tz_convert(MARKET_TZ)
     today = now.normalize().tz_localize(None)
-    return (fetched.isna() & (dates < today)) | (fetched >= cutoff)
+    newest = dates.groupby(panel["symbol"].to_numpy()).transform("max")
+    legacy_final = fetched.isna() & (dates < today) & (dates < newest)
+    return legacy_final | (fetched >= cutoff)
 
 
 def load_close_prices(cache_path: Path, symbols: list[str] | None = None,

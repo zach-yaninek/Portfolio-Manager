@@ -8,8 +8,10 @@ from core.calendar import (
     is_trading_day,
     latest_completed_session,
     next_trading_day,
+    nyse_early_closes,
     nyse_holidays,
     previous_trading_day,
+    session_close,
     week_key,
 )
 
@@ -67,3 +69,14 @@ def test_first_session_of_week_matches_backtest_schedule():
     assert is_first_session_of_week(date(2026, 1, 20))      # Tuesday after MLK
     assert not is_first_session_of_week(date(2026, 1, 19))  # the holiday itself
     assert week_key(date(2026, 11, 30)) == "2026-W49"
+
+
+def test_early_closes():
+    # NYSE published schedules: 1:00 pm closes
+    assert nyse_early_closes(2025) == {date(2025, 7, 3), date(2025, 11, 28), date(2025, 12, 24)}
+    # 2026: July 3 is the observed Independence Day holiday, not a half day
+    assert nyse_early_closes(2026) == {date(2026, 11, 27), date(2026, 12, 24)}
+    # 2021: Christmas Eve was the observed holiday (Christmas on a Saturday)
+    assert nyse_early_closes(2021) == {date(2021, 11, 26)}
+    assert session_close(date(2026, 11, 27)).hour == 13
+    assert session_close(date(2026, 11, 30)).hour == 16

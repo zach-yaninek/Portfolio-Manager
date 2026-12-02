@@ -103,3 +103,23 @@ def test_foreign_origins_and_hosts_are_refused(client):
     assert ok.status_code == 200
     assert client.put("/api/settings", json={"cash": 2.0}).status_code == 200
 
+
+
+def test_saved_signal_reports_recorded_fills_and_email_delivery(client):
+    report = {"session": "2026-11-27", "kind": "rebalance", "trades": []}
+    state_mod.save_state({"last_report": report})
+    body = client.get("/api/signals/latest").json()
+    assert body["recorded"] is False and body["email"] is None      # never emailed
+    state_mod.save_state({"last_report": report, "pending_email": {
+        "session": "2026-11-27", "kind": "rebalance", "subject": "s"}})
+    assert client.get("/api/signals/latest").json()["email"] == "queued"
+    state_mod.save_state({"last_report": report, "last_email": {
+        "session": "2026-11-27", "kind": "rebalance", "subject": "s", "at": "x"}})
+    assert client.get("/api/signals/latest").json()["email"] == "sent"
+    main.services.ledger.record_trade("TLT", "buy", 1, 90.0, "2026-11-30")
+    assert client.get("/api/signals/latest").json()["recorded"] is True
+
+
+def test_negative_cash_override_is_rejected(client):
+    for path in ("/api/suggestions", "/api/portfolio", "/api/risk"):
+        assert client.get(f"{path}?cash=-1").status_code == 422

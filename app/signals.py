@@ -137,10 +137,7 @@ def build_report(services, last_processed: str | None = None,
         notes.append(f"Trade sizes assume the holdings recorded in the app "
                      f"(last recorded trade: {last_trade}).")
     funding = sugg.get("funding") or {}
-    if sugg["trades"] and funding.get("scale", 1.0) < 0.999:
-        budget = funding["cash"] + funding["sell_proceeds"]
-        notes.append(f"Buys scaled to {funding['scale']:.0%} to fit your cash plus this "
-                     f"alert's sells (${budget:,.2f}); no order spends money you don't have.")
+    short = funding.get("buys_requested", 0.0) - funding.get("buys_funded", 0.0)
     if sugg["unmanaged"]:
         names = ", ".join(u["symbol"] for u in sugg["unmanaged"])
         notes.append(f"Held outside the strategy (not optimized, never auto-traded): {names}.")
@@ -152,6 +149,18 @@ def build_report(services, last_processed: str | None = None,
         kind = "hold"
     else:
         kind = "quiet"
+
+    if short >= 0.01 and (decision_day or urgent):
+        budget = max(funding["cash"] + funding["sell_proceeds"], 0.0)
+        if kind in ("rebalance", "urgent"):
+            notes.append(f"Buys trimmed by ${short:,.2f} to fit your cash plus this "
+                         f"alert's sells (${budget:,.2f}): no order spends money you "
+                         "don't have.")
+        elif sugg.get("wanted_trade"):
+            notes.append(f"The target calls for ${funding['buys_requested']:,.2f} of buys, "
+                         f"but your cash plus the sells worth placing cover only "
+                         f"${budget:,.2f}, so there is nothing to place. Add cash to let "
+                         "it rebalance.")
 
     top = []
     if opt:

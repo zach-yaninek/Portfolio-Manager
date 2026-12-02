@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from core.calendar import latest_completed_session
+from core.calendar import latest_completed_session, next_trading_day
 from core.config import (
     LEDGER_PATH,
     MODELS_DIR,
@@ -211,9 +211,14 @@ class Services:
         return self.ledger.cash
 
     def decision_symbols(self) -> set[str]:
-        """Everything a trade decision reads a price for."""
-        held = set(self.ledger.positions()["symbol"])
-        return set(self.model_symbols()) | held | {self.cfg.market_symbol}
+        """Everything a trade decision reads a price for: the market and the
+        optimizer's universe (which includes every held position it sizes).
+        Holdings outside the strategy are never priced into orders, so a halt
+        or missing quote there must not hold back the alert."""
+        symbols = set(self.model_symbols()) | {self.cfg.market_symbol}
+        if self.cfg.market_blend > 0:   # the core sleeve is ordered even off-model
+            symbols.add(self.cfg.market_blend_symbol)
+        return symbols
 
     def missing_closes(self, session: pd.Timestamp) -> list[str]:
         """Decision symbols without a final close for ``session``.
@@ -596,7 +601,14 @@ class Services:
         cash = self.cash() if cash is None else cash
         opt = self.optimal()
         est = self.estimates()
-        as_of = str(pd.Timestamp.today().date())
+        # orders execute in the session after the newest close (tomorrow, for
+        # an after-close alert): PDT is judged as of that session
+        try:
+            last = self.latest_session()
+        except (FileNotFoundError, KeyError):   # no price cache yet
+            last = None
+        as_of = str(next_trading_day(last.date()) if last is not None
+                    else pd.Timestamp.today().date())
         status = pdt_status(self.ledger, as_of, self.cfg.pdt_day_trade_budget,
                             self.cfg.pdt_window_business_days)
         result = {
@@ -672,7 +684,13 @@ class Services:
         # never suggest spending more than cash + the sells that will execute
         orders, funding = fund_buys(orders, cash, self.cfg.min_trade_dollars)
         result["funding"] = funding
-        rebalance = (decision["trade"] if smart else True) and bool(orders)
+        for o in orders:
+            if o["side"] == "buy" and funding["scale"] < 1.0:   # the weight it reaches
+                o["target_weight"] = round(o["current_weight"] + o["dollars"] / capital, 4)
+        result["wanted_trade"] = bool(decision["trade"] if smart else True)
+        # a list of nothing but PDT-blocked sells is not a rebalance
+        executable = any(o["side"] == "buy" or o["pdt"]["allowed"] for o in orders)
+        rebalance = result["wanted_trade"] and executable
         result["action"] = "rebalance" if rebalance else "hold"
         result["trades"] = [{**o, "actionable": rebalance} for o in orders]
         return result

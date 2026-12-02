@@ -214,3 +214,50 @@ def test_replace_is_isolated_from_a_concurrent_writer():
     assert led.positions().set_index("symbol")["quantity"].to_dict() == {"SPY": 1.0}
     assert led.cash == 5.0                                      # the writer still ran
     led.close()
+
+
+def test_a_failed_write_never_leaves_its_transaction_open(tmp_path):
+    """Re-verification: a duplicate add_asset raised with its INSERT still
+    pending, holding SQLite's write lock and letting the next caller's commit
+    persist half of it."""
+    import sqlite3
+    path = tmp_path / "ledger.sqlite"
+    led = Ledger(path)
+    led.add_asset("AAA", "broad_equity")
+    with pytest.raises(sqlite3.IntegrityError):
+        led.add_asset("AAA", "broad_equity")
+    assert not led._conn.in_transaction
+    other = sqlite3.connect(path, timeout=0.1)          # another process can write
+    other.execute("INSERT INTO settings (key, value) VALUES ('x', '1')")
+    other.commit()
+    other.close()
+    led.close()
+
+
+def test_plain_import_is_all_or_nothing():
+    import pandas as pd
+    led = Ledger(":memory:")
+    frame = pd.DataFrame({"symbol": ["SPY", "TLT", "IEF"], "side": ["buy", "buy", "sell"],
+                          "quantity": [1.0, 2.0, 5.0], "price": [600.0, 80.0, 95.0],
+                          "executed_at": ["2026-11-10", "2026-11-11", "2026-11-12"]})
+    with pytest.raises(ValueError, match="row 3 .*Nothing was imported"):
+        led.import_trades(frame)
+    assert led.positions().empty and led.trades_version() == 0
+    led.close()
+
+
+def test_trades_version_counts_every_trade_change():
+    import pandas as pd
+    led = Ledger(":memory:")
+    assert led.trades_version() == 0
+    led.record_trade("SPY", "buy", 1.0, 600.0, "2026-11-10")
+    led.set_cash(100.0)                                   # not a trade
+    assert led.trades_version() == 1
+    led.replace_trades(pd.DataFrame({"symbol": ["SPY"], "side": ["buy"], "quantity": [1.5],
+                                     "price": [600.0], "executed_at": ["2026-11-10"]}),
+                       "2026-11-01", "2026-11-30")
+    assert led.trades_version() == 2
+    with pytest.raises(ValueError):
+        led.record_trade("TLT", "sell", 1.0, 80.0, "2026-11-12")       # rejected: no change
+    assert led.trades_version() == 2
+    led.close()

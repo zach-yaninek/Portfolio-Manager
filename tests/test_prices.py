@@ -46,16 +46,37 @@ def _ts(s):
 
 def test_final_mask_separates_closes_from_intraday_quotes():
     panel = pd.DataFrame({
-        "date": pd.to_datetime(["2026-11-30", "2026-11-30", "2026-11-27", "2026-11-30"]),
-        "symbol": ["A", "B", "C", "D"],
-        "close": [1.0, 1.0, 1.0, 1.0],
+        "date": pd.to_datetime(["2026-11-30", "2026-11-30", "2026-11-25", "2026-11-27",
+                                "2026-11-30"]),
+        "symbol": ["A", "B", "C", "C", "D"],
+        "close": 1.0,
         "fetched_at": [_ts("2026-11-30 14:00").tz_convert("UTC"),   # intraday quote
                        _ts("2026-11-30 16:40").tz_convert("UTC"),   # after the close
-                       pd.NaT,                                       # legacy, past date
-                       pd.NaT],                                      # legacy, today
+                       pd.NaT,    # legacy, re-downloaded when a later day was cached
+                       pd.NaT,    # legacy newest row: may have been cached intraday
+                       pd.NaT],   # legacy, today
     })
     mask = prices.final_mask(panel, now=_ts("2026-11-30 18:00"))
-    assert mask.tolist() == [False, True, True, False]
+    assert mask.tolist() == [False, True, True, False, False]
+
+
+def test_a_legacy_intraday_row_stays_unfinal_until_a_refresh_stamps_it(tmp_path, monkeypatch):
+    """Upgrade path: the old code cached Friday's 3pm quote without a stamp. A
+    failed refresh on Monday must not let it pass as Friday's close."""
+    cache = tmp_path / "prices.parquet"
+    days = pd.to_datetime(["2026-11-26", "2026-11-27"])
+    legacy = pd.DataFrame({"date": days, "symbol": "SPY", "open": 1.0, "high": 1.0,
+                           "low": 1.0, "close": [100.0, 99.0], "volume": 1.0})
+    legacy.to_parquet(cache)                             # no fetched_at column at all
+    monday = _ts("2026-11-30 09:00")
+    final = prices.load_close_prices(cache, final_only=True, now=monday)
+    assert list(final.index) == [days[0]]
+    # the first successful refresh re-fetches from the last cached day and stamps it
+    monkeypatch.setattr(prices, "fetch_history",
+                        lambda symbols, start=None: legacy.iloc[[1]].assign(close=101.0))
+    prices.update_price_cache(["SPY"], cache)
+    final = prices.load_close_prices(cache, final_only=True, now=monday)
+    assert final["SPY"].tolist() == [100.0, 101.0]
 
 
 def test_zero_row_refresh_cannot_promote_an_intraday_row(tmp_path, monkeypatch):

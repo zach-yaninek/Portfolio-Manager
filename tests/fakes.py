@@ -27,6 +27,9 @@ class FakeLedger:
     def last_trade_date(self):
         return self.last_trade
 
+    def trades_version(self):
+        return 0
+
     def record_snapshot(self, date, total_value, cash=0.0):
         self.snapshots.append((date, total_value, cash))
 

@@ -1,4 +1,5 @@
-"""NYSE trading calendar (regular full-day holidays) for the unattended jobs.
+"""NYSE trading calendar (full-day holidays and 1 pm early closes) for the
+unattended jobs.
 
 The scheduler has to answer "has a session closed that I haven't processed?"
 without hitting Yahoo: a holiday must not look like a failed download, and the
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 ET = ZoneInfo("America/New_York")
 # Yahoo's daily bar is final shortly after the 16:00 close; give it a margin.
 CLOSE_PROCESSING_TIME = time(16, 35)
+REGULAR_CLOSE, EARLY_CLOSE = time(16, 0), time(13, 0)
 
 
 def _easter(year: int) -> date:
@@ -77,6 +79,21 @@ def nyse_holidays(year: int) -> frozenset[date]:
 
 def is_trading_day(day: date) -> bool:
     return day.weekday() < 5 and day not in nyse_holidays(day.year)
+
+
+@lru_cache(maxsize=64)
+def nyse_early_closes(year: int) -> frozenset[date]:
+    """Scheduled 1:00 pm ET closes: the day after Thanksgiving, and Christmas
+    Eve and July 3 when they are regular sessions (not weekends or observed
+    holidays)."""
+    days = {_nth_weekday(year, 11, 3, 4) + timedelta(days=1),
+            date(year, 12, 24), date(year, 7, 3)}
+    return frozenset(d for d in days if is_trading_day(d))
+
+
+def session_close(day: date) -> time:
+    """When the session on ``day`` closes (ET)."""
+    return EARLY_CLOSE if day in nyse_early_closes(day.year) else REGULAR_CLOSE
 
 
 def previous_trading_day(day: date) -> date:

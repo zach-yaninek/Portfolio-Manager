@@ -18,6 +18,7 @@ footer row (an extra field) are all tolerated.
 
 from __future__ import annotations
 
+import csv
 import io
 import re
 
@@ -58,14 +59,25 @@ def parse_activity(raw: bytes) -> tuple[pd.DataFrame, dict]:
     the rest from history. Robinhood's disclaimer footer is the one
     malformed line it tolerates.
     """
+    # pandas' python engine silently drops a line with a stray or unclosed
+    # quote (and a file cut off inside a quoted field); a strict pass doesn't
+    reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+    try:
+        for _ in reader:
+            pass
+    except csv.Error as exc:
+        raise ValueError(
+            f"refusing to import: line {reader.line_num} of the file can't be read ({exc}), "
+            "and importing the rest would drop it from your history. Nothing was "
+            "changed. Re-export the file from Robinhood.") from None
+
     malformed: list[str] = []
 
     def on_bad_line(fields: list[str]) -> None:
         # the disclaimer footer: every field empty except a trailing note
         if not any(str(f).strip() for f in fields[:-1]):
-            return None
+            return
         malformed.append(", ".join(str(f) for f in fields)[:120])
-        return None
 
     frame = pd.read_csv(io.BytesIO(raw), dtype=str, engine="python",
                         on_bad_lines=on_bad_line, encoding="utf-8-sig")

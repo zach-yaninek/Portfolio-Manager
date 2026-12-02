@@ -327,6 +327,34 @@ def test_models_not_ready_leaves_the_decision_pending(outbox):
     assert res["kind"] == "rebalance"                          # the decision still happens
 
 
+def test_models_ready_after_a_refit_are_used_on_the_same_tick(outbox):
+    """No back-off after models_not_ready: the catch-up tick that refits
+    decides right away instead of an hour later."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.ready = False
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["status"] == "models_not_ready"
+    svc.ready = True                                           # the refit ran
+    res = jobs.run_daily(svc, now=et("2026-11-09 17:00"))
+    assert res["status"] == "processed" and len(outbox) == 1
+
+
+def test_a_recompute_never_emails_but_a_new_session_alerts_as_usual(outbox):
+    """'Recompute signal now' sends send=true: recomputing a processed session
+    stays quiet, while a session nothing has processed yet gets its alert."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))           # Monday: rebalance alert
+    assert len(outbox) == 1
+    res = jobs.run_daily(svc, force=True, now=et("2026-11-09 18:00"))
+    assert res["kind"] == "rebalance" and res["emailed"] is None and len(outbox) == 1
+    # the next week's first close lands before the 16:35 job: the button
+    # processes it, and its decision-day alert still goes out
+    svc.mp = regime_path(["bull"] * 15)
+    svc.pos = 10
+    res = jobs.run_daily(svc, force=True, now=et("2026-11-16 16:50"))
+    assert res["session"] == "2026-11-16" and res["kind"] == "rebalance"
+    assert len(outbox) == 2 and res["emailed"]
+
+
 def test_catch_up_refits_before_deciding(outbox, monkeypatch):
     order = []
     monkeypatch.setattr(jobs, "run_weekly_refit", lambda s: order.append("refit"))
@@ -375,3 +403,132 @@ def test_auto_record_skips_blocked_sells_and_never_books_unfunded_buys(outbox, m
     assert pos["SPY"] == pytest.approx(500.0 / 700.0)          # buy limited to the $500 cash
     assert svc.ledger.cash == pytest.approx(0.0, abs=0.02)
     svc.ledger.close()
+
+
+# ---------------------------------------------- follow-ups from re-verification
+
+
+def test_a_problem_email_never_displaces_a_queued_trade_alert(outbox, monkeypatch):
+    """Friday's urgent alert fails to send; Saturday's refit fails while SMTP
+    is still down, then again once it's back. The trade alert must survive
+    both and go out before its Monday deadline."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=4)          # Fri 11-06
+    calls = _failing_then(monkeypatch, outbox, fail_times=2)
+    jobs.run_daily(svc, now=et("2026-11-06 16:40"))                 # alert queued
+    queued = load_state()["pending_email"]["subject"]
+    assert queued.startswith("[PFM] Rebalance")
+
+    def broken(services):
+        raise ConnectionError("yahoo unreachable")
+    monkeypatch.setattr(jobs, "weekly_refit", broken)
+    jobs.run_weekly_refit(svc, force=True, now=et("2026-11-07 08:00"))   # error email fails too
+    assert load_state()["pending_email"]["subject"] == queued
+    jobs.run_weekly_refit(svc, force=True, now=et("2026-11-07 08:20"))   # SMTP back: error sent
+    assert outbox == ["[PFM] Problem: model refit failed"]
+    assert load_state()["pending_email"]["subject"] == queued
+    jobs.run_daily(svc, now=et("2026-11-07 08:21"))                  # the flush delivers it
+    assert outbox[-1] == queued and "pending_email" not in load_state()
+    assert calls["n"] == 4
+
+
+def test_flushing_a_queued_problem_email_starts_the_once_a_day_clock(outbox, monkeypatch):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.refresh_error = ConnectionError("yahoo unreachable")
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                  # error email queued
+    jobs.run_daily(svc, now=et("2026-11-09 17:00"))                  # back-off tick flushes it
+    jobs.run_daily(svc, now=et("2026-11-09 17:45"))                  # fails again: no 2nd email
+    assert outbox == ["[PFM] Problem: daily update failed"]
+
+
+def test_refit_failures_respect_paused_alerts(outbox, monkeypatch):
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.ledger.set_setting("email_enabled", "0")
+
+    def broken(services):
+        raise ConnectionError("yahoo unreachable")
+    monkeypatch.setattr(jobs, "weekly_refit", broken)
+    assert jobs.run_weekly_refit(svc, force=True, now=et("2026-11-07 08:00"))["status"] == "error"
+    assert outbox == []
+
+
+def test_a_trade_alert_queued_by_the_old_code_expires_at_its_orders_deadline(outbox):
+    """Upgrade path: entries queued before deadlines were stored."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    state_mod.save_state({"last_processed_session": "2026-11-09", "pending_email": {
+        "subject": "[PFM] Rebalance: 2 trades", "text": "t", "html": None,
+        "kind": "rebalance", "session": "2026-11-06", "queued_at": "2026-11-09T09:00:00-05:00"}})
+    jobs.run_daily(svc, now=et("2026-11-10 10:00"))     # Friday's orders were for Monday
+    assert outbox == [] and "pending_email" not in load_state()
+
+
+def test_trade_alert_deadline_is_the_early_close(outbox, monkeypatch):
+    """Wednesday-before-Thanksgiving alert: its orders are for Friday's 1 pm
+    close; delivering it at 2 pm would be too late to trade or auto-record."""
+    assert jobs.execution_deadline("2026-11-25") == et("2026-11-27 13:00")
+    svc = FakeServices(regime_path(["bull"] * 10, start="2026-11-16"), upto=7)   # Wed 11-25
+    _failing_then(monkeypatch, outbox, fail_times=99)
+    jobs.run_daily(svc, now=et("2026-11-25 16:40"))
+    _failing_then(monkeypatch, outbox, fail_times=0)
+    jobs.run_daily(svc, now=et("2026-11-27 14:00"))
+    assert outbox == [] and "pending_fills" not in load_state()
+
+
+def test_fills_recorded_on_the_alert_evening_stop_auto_record(outbox):
+    """Record as executed dates fills 'today' — the alert's own session date —
+    so a date comparison missed them and auto-record booked the trades twice."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                  # alert delivered, armed
+    svc.ledger.record_trade("TLT", "sell", 15, 80.0, "2026-11-09", "suggestion")
+    svc.ledger.record_trade("SPY", "buy", 1.7, 700.0, "2026-11-09", "suggestion")
+    svc.advance_on_refresh = True
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    pos = svc.ledger.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == pytest.approx({"TLT": 5.0, "SPY": 1.7})           # nothing booked twice
+    assert load_state()["last_auto_record"]["skipped"].startswith("fills were recorded")
+    svc.ledger.close()
+
+
+def test_a_send_free_run_over_a_new_session_is_only_a_preview(outbox):
+    """`pfm daily --no-email` (or an old dashboard's send=false recompute) on a
+    session nothing has processed must not swallow its alert."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=4)
+    jobs.run_daily(svc, now=et("2026-11-06 16:40"))                  # Friday processed
+    svc.pos = 5                                                       # Monday's close lands
+    res = jobs.run_daily(svc, force=True, send=False, now=et("2026-11-09 17:00"))
+    assert res["status"] == "preview" and res["report"]["kind"] == "rebalance"
+    st = load_state()
+    assert st["last_processed_session"] == "2026-11-06"
+    assert st["pending_fills"]["alert_session"] == "2026-11-06"     # untouched by the preview
+    res = jobs.run_daily(svc, now=et("2026-11-09 17:20"))            # the scheduled run
+    assert res["status"] == "processed" and res["emailed"]
+    assert outbox[-1].startswith("[PFM] Rebalance")
+
+
+def test_auto_record_books_no_dust_when_a_fill_is_unfundable(outbox, monkeypatch):
+    """The sell can't be booked (no close for it on the fill day) and $0.37 of
+    cash would have become a 0.0005-share 'auto' buy."""
+    svc = _real_ledger_services(auto=True)
+    svc.ledger.set_cash(0.37)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.advance_on_refresh = True
+    real_closes = svc.close_prices
+    monkeypatch.setattr(svc, "close_prices",
+                        lambda: real_closes().assign(TLT=float("nan")))
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    pos = svc.ledger.positions().set_index("symbol")["quantity"].to_dict()
+    assert pos == {"TLT": 20.0} and svc.ledger.cash == pytest.approx(0.37)
+    svc.ledger.close()
+
+
+def test_a_send_free_run_never_delays_the_scheduled_job(outbox):
+    """`pfm daily --no-email` while Monday's close isn't final yet must not put
+    the 17:00 catch-up into an hour's back-off."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=4)
+    jobs.run_daily(svc, now=et("2026-11-06 16:40"))                  # Friday processed
+    res = jobs.run_daily(svc, send=False, now=et("2026-11-09 16:45"))
+    assert res["status"] == "no_new_bar"
+    assert load_state()["last_attempt_for"] == "2026-11-06"           # untouched
+    svc.advance_on_refresh = True                                     # the close lands
+    res = jobs.run_daily(svc, now=et("2026-11-09 17:00"))
+    assert res["status"] == "processed" and res["emailed"]

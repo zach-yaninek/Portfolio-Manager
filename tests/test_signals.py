@@ -87,3 +87,37 @@ def test_html_is_escaped():
     report.trades[0]["symbol"] = "<b>X</b>"
     _, _, html = render_email(report)
     assert "<b>X</b>" not in html and "&lt;b&gt;X&lt;/b&gt;" in html
+
+
+def _funding_report(action, wanted, funding, trades=()):
+    from fakes import FakeServices, regime_path
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5, action=action)
+    base = FakeServices.suggestions(svc)
+    svc.suggestions = lambda cash=None: {
+        **base, "action": action, "wanted_trade": wanted, "funding": funding,
+        "trades": [dict(t, actionable=action == "rebalance") for t in trades]}
+    from app.signals import build_report
+    return build_report(svc, last_processed=None, last_period=None)
+
+
+def test_unfundable_decision_says_why_nothing_is_placed():
+    funding = {"cash": 0.0, "sell_proceeds": 0.0, "buys_requested": 1800.0,
+               "buys_funded": 0.0, "scale": 0.0}
+    report = _funding_report("hold", True, funding)
+    assert report.kind == "hold"
+    assert any("calls for $1,800.00 of buys" in n and "Add cash" in n for n in report.notes)
+
+
+def test_no_funding_note_when_the_smart_rule_said_hold():
+    funding = {"cash": 500.0, "sell_proceeds": 0.0, "buys_requested": 2000.0,
+               "buys_funded": 500.0, "scale": 0.25}
+    report = _funding_report("hold", False, funding)
+    assert not any("buys" in n.lower() for n in report.notes)
+
+
+def test_trimmed_buys_are_reported_in_dollars():
+    from fakes import TRADES
+    funding = {"cash": 0.0, "sell_proceeds": 1200.0, "buys_requested": 1240.0,
+               "buys_funded": 1200.0, "scale": 0.967742}
+    report = _funding_report("rebalance", True, funding, TRADES)
+    assert any("Buys trimmed by $40.00" in n for n in report.notes)

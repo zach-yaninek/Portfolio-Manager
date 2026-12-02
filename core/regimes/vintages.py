@@ -17,7 +17,9 @@ year is recomputed on each refresh.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import uuid
 from pathlib import Path
 
 import joblib
@@ -46,42 +48,73 @@ def _fingerprint(returns: pd.Series) -> str:
     return hashlib.md5(stamp + values.tobytes()).hexdigest()[:16]
 
 
+def _atomic_write(path: Path, write) -> None:
+    """Write via a temp file in the same directory, then rename into place: a
+    reader (the dashboard, while the refit job writes) sees the old file or
+    the new one, never half of one — and a crash leaves no corrupt artifact."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class VintageStore:
     """Fitted vintages (and completed-segment probabilities) for one series.
 
     Layout: ``<root>/<NAME>/settings.txt``, ``<boundary>.joblib`` per vintage,
-    ``<boundary>__<fingerprint>.parquet`` per completed segment.
+    ``<boundary>__<fingerprint>.parquet`` per completed segment. Writes are
+    atomic; the settings marker is written before any vintage, so a store
+    whose marker is missing holds nothing usable yet.
     """
 
     def __init__(self, root: Path, name: str, key: str):
         self.dir = Path(root) / name.replace("/", "_")
         self.key = key
 
-    def _check(self) -> None:
-        marker = self.dir / "settings.txt"
-        if self.dir.exists() and (not marker.exists() or marker.read_text() != self.key):
-            shutil.rmtree(self.dir)   # settings changed: every vintage is stale
+    def _marker(self) -> str | None:
+        try:
+            return (self.dir / "settings.txt").read_text()
+        except FileNotFoundError:
+            return None
+
+    def _check(self) -> bool:
+        """True when the store holds vintages for these settings. Vintages
+        fitted under other settings are stale: wiped."""
+        marker = self._marker()
+        if marker is not None and marker != self.key:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            return False
+        return marker == self.key
 
     def get(self, boundary: pd.Timestamp) -> AssetRegimeModel | None:
-        self._check()
+        if not self._check():
+            return None
         path = self.dir / f"{boundary.date()}.joblib"
         return joblib.load(path) if path.exists() else None
 
     def put(self, boundary: pd.Timestamp, model: AssetRegimeModel) -> None:
-        self._check()
-        self.dir.mkdir(parents=True, exist_ok=True)
-        (self.dir / "settings.txt").write_text(self.key)
-        joblib.dump(model, self.dir / f"{boundary.date()}.joblib")
+        if not self._check():
+            self.dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write(self.dir / "settings.txt", lambda p: p.write_text(self.key))
+        _atomic_write(self.dir / f"{boundary.date()}.joblib", lambda p: joblib.dump(model, p))
 
     def segment(self, boundary: pd.Timestamp, fingerprint: str) -> pd.DataFrame | None:
+        if not self._check():
+            return None
         path = self.dir / f"{boundary.date()}__{fingerprint}.parquet"
         return pd.read_parquet(path) if path.exists() else None
 
     def put_segment(self, boundary: pd.Timestamp, fingerprint: str,
                     probs: pd.DataFrame) -> None:
+        if not self._check():
+            return   # no vintages under these settings: nothing to cache against
+        keep = f"{boundary.date()}__{fingerprint}.parquet"
+        _atomic_write(self.dir / keep, probs.to_parquet)
         for old in self.dir.glob(f"{boundary.date()}__*.parquet"):
-            old.unlink()
-        probs.to_parquet(self.dir / f"{boundary.date()}__{fingerprint}.parquet")
+            if old.name != keep:
+                old.unlink(missing_ok=True)
 
 
 def stitched_probs(

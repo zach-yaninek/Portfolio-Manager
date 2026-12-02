@@ -34,7 +34,13 @@ def _synthetic_panel(periods=800, seed=7):
     frames.append(pd.DataFrame({"date": idx, "symbol": "^IRX", "close": 5.0}))
     frames.append(pd.DataFrame({"date": idx, "symbol": "^VIX",
                                 "close": 15 + 10 * (vol > 0.01)}))
-    return pd.concat(frames, ignore_index=True)
+    return _downloaded(pd.concat(frames, ignore_index=True))
+
+
+def _downloaded(panel: pd.DataFrame) -> pd.DataFrame:
+    """Stamp rows the way a refresh after each close would (final closes)."""
+    return panel.assign(fetched_at=(panel["date"] + pd.Timedelta(hours=17))
+                        .dt.tz_localize("America/New_York").dt.tz_convert("UTC"))
 
 
 def _append_bar(panel: pd.DataFrame) -> pd.DataFrame:
@@ -44,7 +50,7 @@ def _append_bar(panel: pd.DataFrame) -> pd.DataFrame:
     last = panel[panel["date"] == last_date].copy()
     last["date"] = new_date
     last["close"] = last["close"] * 1.001
-    return pd.concat([panel, last], ignore_index=True)
+    return pd.concat([panel, _downloaded(last)], ignore_index=True)
 
 
 def test_outputs_reflect_latest_bar_only_after_invalidation(monkeypatch, tmp_path):

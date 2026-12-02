@@ -8,7 +8,7 @@ from core.portfolio.robinhood import looks_like_activity_csv, parse_activity
 # shape of Robinhood's export: newest first, money with $ and (), a multi-line
 # quoted description, non-trade activity, an option trade and the disclaimer
 # footer row with an extra field
-SAMPLE = '''"Activity Date","Process Date","Settle Date","Instrument","Description","Trans Code","Quantity","Price","Amount"
+SAMPLE = b'''"Activity Date","Process Date","Settle Date","Instrument","Description","Trans Code","Quantity","Price","Amount"
 "11/20/2026","11/20/2026","11/21/2026","TLT","iShares 20+ Year Treasury Bond ETF
 CUSIP: 464287432","Sell","10","$81.25","$812.50"
 "11/20/2026","11/20/2026","11/21/2026","BRK.B","Berkshire Hathaway
@@ -19,7 +19,7 @@ CUSIP: 78462F103","Buy","1.25","$1,000.40","($1,250.50)"
 "11/03/2026","11/03/2026","11/03/2026","","ACH Deposit","ACH","","","$500.00"
 "11/02/2026","11/02/2026","11/03/2026","SPY","SPY 12/18/2026 Put $650.00","BTO","1","$4.10","($410.00)"
 "","","","","","","","","","The data provided is for informational purposes only."
-'''.encode()
+'''
 
 
 def test_detects_and_parses_activity_csv():
@@ -50,8 +50,9 @@ def test_import_replaces_app_records_in_range():
 
 
 def test_import_endpoint_reports_robinhood_summary(monkeypatch):
-    import app.main as main
     from asgi import ASGIClient
+
+    import app.main as main
 
     ledger = Ledger(":memory:")
     ledger.record_trade("TLT", "buy", 10, 90.0, "2026-06-01")
@@ -77,10 +78,10 @@ def test_rejects_file_with_an_unreadable_trade_row_before_any_write():
     existing SPY fill it covers while importing only the readable TLT row."""
     led = Ledger(":memory:")
     led.record_trade("SPY", "buy", 2, 600.0, "2026-11-10", "suggestion")
-    bad = '''"Activity Date","Process Date","Settle Date","Instrument","Description","Trans Code","Quantity","Price","Amount"
+    bad = b'''"Activity Date","Process Date","Settle Date","Instrument","Description","Trans Code","Quantity","Price","Amount"
 "11/12/2026","11/12/2026","11/13/2026","TLT","iShares","Buy","3","$80.00","($240.00)"
 "11/10/2026","11/10/2026","11/11/2026","SPY","SPDR","Buy","2","","($1,200.00)"
-'''.encode()
+'''
     with pytest.raises(ValueError, match="1 trade row"):
         parse_activity(bad)
     pos = led.positions().set_index("symbol")["quantity"].to_dict()
@@ -99,18 +100,19 @@ def test_rejects_lines_the_csv_reader_cannot_parse_but_tolerates_the_footer():
 
 
 def test_import_endpoint_refuses_incomplete_export(monkeypatch):
-    import app.main as main
     from asgi import ASGIClient
+
+    import app.main as main
 
     ledger = Ledger(":memory:")
     ledger.record_trade("SPY", "buy", 2, 600.0, "2026-11-10")
     monkeypatch.setattr(main.services, "ledger", ledger)
     monkeypatch.setattr(main.services, "_memo", {})
-    bad = ('"Activity Date","Process Date","Settle Date","Instrument","Description",'
-           '"Trans Code","Quantity","Price","Amount"\n'
-           '"11/12/2026","11/12/2026","11/13/2026","TLT","x","Buy","3","$80.00","($240.00)"\n'
-           '"11/10/2026","11/10/2026","11/11/2026","SPY","x","Buy","2","","($1,200.00)"\n'
-           ).encode()
+    bad = (b'"Activity Date","Process Date","Settle Date","Instrument","Description",'
+           b'"Trans Code","Quantity","Price","Amount"\n'
+           b'"11/12/2026","11/12/2026","11/13/2026","TLT","x","Buy","3","$80.00","($240.00)"\n'
+           b'"11/10/2026","11/10/2026","11/11/2026","SPY","x","Buy","2","","($1,200.00)"\n'
+           )
     boundary = "pfmboundary"
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
             f"filename=\"activity.csv\"\r\nContent-Type: text/csv\r\n\r\n").encode() \
@@ -121,3 +123,48 @@ def test_import_endpoint_refuses_incomplete_export(monkeypatch):
     assert res.status_code == 422 and "Nothing was changed" in res.json()["detail"]
     assert ledger.positions().set_index("symbol")["quantity"].to_dict() == {"SPY": 2.0}
     ledger.close()
+
+
+H = ('"Activity Date","Process Date","Settle Date","Instrument","Description",'
+     '"Trans Code","Quantity","Price","Amount"\n')
+TLT = '"11/12/2026","11/12/2026","11/13/2026","TLT","iShares","Buy","3","$80.00","($240.00)"\n'
+SPY = '"11/10/2026","11/10/2026","11/11/2026","SPY","SPDR","Buy","2","$600.00","($1,200.00)"\n'
+FOOT = '"","","","","","","","","","The data provided is for informational purposes only."\n'
+
+
+@pytest.mark.parametrize("text", [
+    H + TLT + SPY.replace('"SPDR"', '"SPDR "500" ETF"') + FOOT,          # stray quote
+    H + TLT + SPY.replace('"SPDR"', '"SPDR') + FOOT,                     # unclosed quote
+    H + TLT + SPY + '"11/09/2026","11/09/2026","11/10/2026","IEF","iShares 7-10',  # cut off
+])
+def test_rejects_quoting_errors_the_csv_reader_would_silently_drop(text):
+    """Re-verification: pandas' python engine dropped these rows without a
+    trace, so the import still replaced history with a file missing a fill."""
+    with pytest.raises(ValueError, match="refusing to import"):
+        parse_activity(text.encode())
+
+
+@pytest.mark.parametrize("text", [
+    "﻿" + H + TLT + SPY + FOOT,                                      # BOM
+    (H + TLT.replace('"iShares"', '"iShares 20+\nCUSIP: 464287432"') + SPY + FOOT)
+    .replace("\n", "\r\n"),                                               # CRLF, multi-line
+    H + TLT.replace('"iShares"', '"iShares ""20+"""') + SPY + FOOT,       # escaped quotes
+    H + TLT + SPY + FOOT + "\n\n",                                        # trailing blanks
+])
+def test_strictness_still_accepts_real_export_variants(text):
+    trades, _ = parse_activity(text.encode())
+    assert sorted(trades["symbol"]) == ["SPY", "TLT"]
+
+
+def test_refusal_explains_later_app_trades_sized_on_the_replaced_history():
+    """Auto-record bought 10 SPY on 11/11 (dollars / close) and sold all 10 on
+    12/05; the November export says the fill was 9.98 shares."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 10.0, 600.0, "2026-11-11", "auto")
+    led.record_trade("SPY", "sell", 10.0, 610.0, "2026-12-05", "auto")
+    trades, _ = parse_activity((H + SPY.replace('"2"', '"9.98"').replace(
+        "11/10/2026", "11/11/2026")).encode())
+    with pytest.raises(ValueError, match="export through 2026-12-05"):
+        led.replace_trades(trades, "2026-11-01", "2026-11-30")
+    assert led.positions().empty                                         # unchanged
+    led.close()

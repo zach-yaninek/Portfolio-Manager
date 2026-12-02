@@ -81,6 +81,15 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+class OversellError(ValueError):
+    """A sell beyond the open position (no shorting in v1)."""
+
+    def __init__(self, symbol: str, quantity: float, day: str, open_qty: float):
+        super().__init__(f"sell of {quantity} {symbol} on {day} exceeds open position "
+                         f"of {open_qty}")
+        self.symbol, self.day = symbol, day
+
+
 def _serialized(method):
     """Run the method holding the ledger's lock.
 
@@ -89,13 +98,28 @@ def _serialized(method):
     thread: without this, any thread's commit could commit another thread's
     half-finished work (e.g. a cash update landing between a Robinhood
     import's delete and its replay). Every public operation therefore runs as
-    one complete, uninterleaved transaction scope. Re-entrant, so methods can
-    call each other.
+    one complete, uninterleaved transaction scope: if the outermost call
+    fails, whatever it left uncommitted is rolled back before the lock is
+    released (so no other caller's commit can persist half of it, and the
+    database's write lock isn't held open). Re-entrant, so methods can call
+    each other.
     """
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lock:
-            return method(self, *args, **kwargs)
+            self._depth += 1
+            try:
+                return method(self, *args, **kwargs)
+            except BaseException:
+                if self._depth == 1:
+                    try:
+                        if self._conn.in_transaction:
+                            self._conn.rollback()
+                    except sqlite3.ProgrammingError:  # connection already closed
+                        pass
+                raise
+            finally:
+                self._depth -= 1
     return wrapper
 
 
@@ -108,6 +132,7 @@ class DayTrade:
 class Ledger:
     def __init__(self, path: Path | str = ":memory:"):
         self._lock = threading.RLock()
+        self._depth = 0   # nesting of _serialized calls (only touched under the lock)
         if str(path) != ":memory:":
             # fresh clones have no data/ yet (it's gitignored)
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -156,16 +181,31 @@ class Ledger:
             (symbol, side, quantity, price, executed_at, source),
         )
         self._apply_fifo(cur.lastrowid, symbol, side, quantity, price, executed_at)
+        self._bump_trades_version()
         return cur.lastrowid
+
+    def _bump_trades_version(self) -> None:
+        """Count every change to the trades table, inside the caller's
+        transaction: "was anything recorded since X?" must not depend on the
+        dates people type in (fills recorded on the alert's own evening are
+        dated that day) or on row ids, which SQLite reuses after deletes."""
+        self._conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('trades_version', '1')"
+            " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1,"
+            " updated_at = datetime('now')")
+
+    @_serialized
+    def trades_version(self) -> int:
+        """Monotonic counter of trade inserts and replacements."""
+        row = self._conn.execute(
+            "SELECT value FROM settings WHERE key = 'trades_version'").fetchone()
+        return int(row["value"]) if row else 0
 
     def _apply_fifo(self, trade_id, symbol, side, quantity, price, executed_at) -> None:
         if side == "sell":
             open_qty = self.position_quantity(symbol)
             if quantity > open_qty + _QTY_EPS:
-                raise ValueError(
-                    f"sell of {quantity} {symbol} on {str(executed_at)[:10]} exceeds "
-                    f"open position of {open_qty}"
-                )
+                raise OversellError(symbol, quantity, str(executed_at)[:10], open_qty)
             self._consume_lots_fifo(symbol, quantity, price, executed_at)
         else:
             self._conn.execute(
@@ -199,7 +239,19 @@ class Ledger:
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (str(row.symbol).upper(), row.side, float(row.quantity),
                      float(row.price), str(row.executed_at), source))
-            self._replay()
+            self._bump_trades_version()
+            try:
+                self._replay()
+            except OversellError as exc:
+                later = self._conn.execute(
+                    "SELECT MAX(date(executed_at)) AS d FROM trades WHERE date(executed_at) >"
+                    " date(?) AND source != ?", (end, source)).fetchone()["d"]
+                if later is None or exc.day <= str(end)[:10]:
+                    raise
+                raise ValueError(
+                    f"{exc}. Trades recorded in the app after {end} (through {later}) were "
+                    f"sized on the history this file replaces: export through {later} so "
+                    "they are replaced too. Nothing was changed.") from exc
         except Exception:
             self._conn.rollback()
             raise
@@ -309,11 +361,17 @@ class Ledger:
         if missing:
             raise ValueError(f"missing columns: {sorted(missing)}")
         ordered = frame.sort_values("executed_at")
-        for row in ordered.itertuples(index=False):
-            self.record_trade(
-                row.symbol, row.side, float(row.quantity), float(row.price),
-                str(row.executed_at), source=source,
-            )
+        # all or nothing: a bad row must not leave the rows before it booked
+        # (re-importing the corrected file would then double count them)
+        for n, row in enumerate(ordered.itertuples(index=False), start=1):
+            try:
+                self._insert_trade(row.symbol, row.side, float(row.quantity),
+                                   float(row.price), str(row.executed_at), source)
+            except (ValueError, sqlite3.IntegrityError) as exc:
+                self._conn.rollback()
+                raise ValueError(f"row {n} ({row.symbol} {row.side} {row.quantity} on "
+                                 f"{row.executed_at}): {exc}. Nothing was imported.") from exc
+        self._conn.commit()
         return len(ordered)
 
     # --------------------------------------------------------------- positions

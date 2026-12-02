@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -169,7 +169,7 @@ def refresh_prices():
 
 
 @app.get("/api/portfolio")
-def portfolio(cash: float | None = None):
+def portfolio(cash: float | None = Query(None, ge=0)):
     return services.portfolio_summary(cash)
 
 
@@ -227,7 +227,7 @@ def optimal():
 
 
 @app.get("/api/risk")
-def risk(cash: float | None = None):
+def risk(cash: float | None = Query(None, ge=0)):
     result = services.risk(cash)
     if result is None:
         raise HTTPException(409, "no fitted models — run the notebooks or weekly refit")
@@ -264,7 +264,7 @@ def download_covariance():
 
 
 @app.get("/api/suggestions")
-def suggestions(cash: float | None = None):
+def suggestions(cash: float | None = Query(None, ge=0)):
     return services.suggestions(cash)
 
 
@@ -383,11 +383,22 @@ def alerts_test():
 
 @app.get("/api/signals/latest")
 def latest_signal():
-    """The saved signal — what the alert said — plus whether its fills have
-    been recorded since (any trade dated after the alert's session)."""
-    report = load_state().get("last_report")
+    """The saved signal — what the alert said — plus whether fills have been
+    recorded since (any trade entered after the signal was computed, or dated
+    after its session) and whether its email went out (or is queued)."""
+    state = load_state()
+    report = state.get("last_report")
     if report:
-        report["recorded"] = services.ledger.has_trades_after(report["session"])
+        version = state.get("last_report_ledger_version")
+        report["recorded"] = bool(
+            services.ledger.has_trades_after(report["session"])
+            or (version is not None and services.ledger.trades_version() != version))
+        sent, queued = state.get("last_email") or {}, state.get("pending_email") or {}
+        report["email"] = ("sent" if sent.get("session") == report["session"]
+                           and sent.get("kind") == report["kind"]
+                           else "queued" if queued.get("session") == report["session"]
+                           and queued.get("kind") == report["kind"]
+                           else None)
     return report
 
 

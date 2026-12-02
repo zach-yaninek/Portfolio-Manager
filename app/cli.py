@@ -107,11 +107,12 @@ def cmd_daily(args) -> None:
         _setup_logging(to_file=True)
         from app.jobs import run_daily
         result = run_daily(_services(), force=args.force, send=not args.no_email)
+    preview = result.pop("report", None)   # --no-email over an unprocessed session
     _print(result)
     if args.show:
         from app.signals import SignalReport, render_text
         from app.state import load_state
-        report = load_state().get("last_report")
+        report = preview or load_state().get("last_report")
         if report:
             print("\n" + render_text(SignalReport(**report)))
 
@@ -401,7 +402,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("daily", help="run the after-close update now")
     p.add_argument("--force", action="store_true", help="reprocess even if up to date")
-    p.add_argument("--no-email", action="store_true", help="compute only, send nothing")
+    p.add_argument("--no-email", action="store_true",
+                   help="preview: send nothing; a new session stays for the scheduled job")
     p.add_argument("--show", action="store_true", help="print the latest report")
     p.set_defaults(func=cmd_daily)
 

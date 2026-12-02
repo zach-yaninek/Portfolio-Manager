@@ -82,8 +82,9 @@ function Alerts() {
           Send test email
         </button>
         <button className="ghost" disabled={busy}
-          onClick={() => act(() => post("/api/jobs/daily?force=true&send=false", {}),
-            (r) => `Recomputed (${r.status}${r.kind ? `: ${r.kind}` : ""}); no email sent.`)}>
+          onClick={() => act(() => post("/api/jobs/daily?force=true", {}),
+            (r) => `Recomputed (${r.status}${r.kind ? `: ${r.kind}` : ""})` +
+              (r.emailed ? " and sent its alert." : "; no email sent."))}>
           Recompute signal now
         </button>
         {[["email_checkin", "check-in email when nothing to do"],
@@ -158,6 +159,12 @@ function FillTable({ trades, fills, setFill }) {
     </table>
   );
 }
+
+const EMAIL_NOTE = {
+  sent: " — the signal your alert email carried.",
+  queued: " — its alert email failed to send and is being retried.",
+  none: " — no alert email went out for it (alerts off or email not set up).",
+};
 
 const KIND_LABEL = {
   rebalance: "REBALANCE", urgent: "URGENT REBALANCE", hold: "HOLD", quiet: "NO DECISION DUE",
@@ -247,8 +254,8 @@ export default function Execution({ onCashChange }) {
             </span>
             <div className="sub" style={{ marginTop: 8 }}>
               From the {signal.session} close
-              {signal.generated_at && ` (computed ${fmtDateTime(signal.generated_at)})`} —
-              the same signal the alert email carried.
+              {signal.generated_at && ` (computed ${fmtDateTime(signal.generated_at)})`}
+              {EMAIL_NOTE[signal.email] ?? (actionable ? EMAIL_NOTE.none : ".")}
               {signal.smart_rule && ` Smart rule: +${signal.smart_rule.expected_gain_bps} bps ` +
                 `expected over ${signal.smart_rule.horizon_days} days vs ` +
                 `${signal.smart_rule.cost_bps} bps cost.`}
