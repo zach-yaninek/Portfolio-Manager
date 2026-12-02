@@ -94,6 +94,9 @@ class FakeServices:
     def refused_histories(self):
         return {}
 
+    def stuck_prices(self):
+        return {}
+
     def models_ready(self):
         return self.ready
 

@@ -173,7 +173,8 @@ def _changed_history(cache: pd.DataFrame, fresh: pd.DataFrame) -> list[str]:
 
 REPLACE_SLACK = pd.Timedelta(days=10)       # a full history may start this much later
 PERSISTENT_AFTER = pd.Timedelta(hours=20)   # how long a refused history must persist...
-MAX_AUTO_DROP = 0.02                        # ...to be accepted, if it drops this little
+MAX_AUTO_DROP = 0.02                        # ...to be accepted, if it drops this little:
+MAX_AUTO_DROP_SESSIONS = 20                 # 2% of the cached sessions, and at most 20
 
 
 def _utcnow() -> pd.Timestamp:
@@ -192,12 +193,15 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
 
     A provider whose history really changed (it dropped a few early or
     missing bars for good) keeps serving that same history, extended by each
-    new session. Once the identical history has been served for a day and has
-    grown by a session since, it is accepted — if it drops at most 2% of the
-    cached sessions. A bad response served unchanged (a weekend), a rolling
+    new session. Once the identical history (its start, and the runs of
+    sessions it lacks) has been served for a day and has grown by a session
+    since, it is accepted — if it drops at most 2% of the cached sessions and
+    no more than 20. A bad response served unchanged (a weekend), a rolling
     "latest rows" truncation, or anything dropping more is never taken
-    automatically. ``memory`` (symbol -> the refused history's shape, when it
-    was first seen, where it ended and what is wrong) is updated in place.
+    automatically: only the user can (by rebuilding the cache). ``memory``
+    (symbol -> the refused history's shape, when it was first seen, where it
+    ended then and now, what is wrong, and whether only the user can resolve
+    it) is updated in place.
     """
     if replacement.empty:
         return replacement
@@ -218,8 +222,8 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
                         "keeping the cache, will retry", sym, last.date(), newest.date())
             continue
         inside = cached.loc[cached["date"] >= first, "date"].sort_values()
-        absent = inside[~inside.isin(rows["date"]).to_numpy()]
-        missing, run = len(absent), _longest_run(~inside.isin(rows["date"]).to_numpy())
+        lacking = (~inside.isin(rows["date"])).to_numpy()
+        missing, run = int(lacking.sum()), _longest_run(lacking)
         oldest = cache.loc[cache["symbol"] == sym, "date"].min()
         if first > oldest + REPLACE_SLACK:
             problem = f"starts {first.date()}, after the cached history ({oldest.date()})"
@@ -229,35 +233,56 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
             keep.append(sym)
             memory.pop(sym, None)
             continue
-        dropped = (len(cached) - len(inside) + missing) / len(cached)
+        dropped = len(cached) - len(inside) + missing     # cached final sessions it loses
+        manual = dropped > min(MAX_AUTO_DROP * len(cached), MAX_AUTO_DROP_SESSIONS)
+        # its shape: where it starts, and the runs of sessions it lacks (an
+        # isolated stray bar is tolerated, and may differ from one try to the next)
+        runs = inside[_in_runs(lacking)]
         shape = f"{first.date()}|" + hashlib.sha1(
-            ",".join(d.strftime("%Y-%m-%d") for d in absent).encode()).hexdigest()[:12]
+            ",".join(d.strftime("%Y-%m-%d") for d in runs).encode()).hexdigest()[:12]
         seen = memory.get(sym)
-        if (seen and seen["shape"] == shape and str(last.date()) > seen["last"]
-                and now - pd.Timestamp(seen["since"]) >= PERSISTENT_AFTER
-                and dropped <= MAX_AUTO_DROP):
+        grown_from = (seen or {}).get("grown_from", (seen or {}).get("last", ""))
+        if (seen and seen["shape"] == shape and str(last.date()) > grown_from
+                and now - pd.Timestamp(seen["since"]) >= PERSISTENT_AFTER and not manual):
             log.warning("full history for %s %s, as it has since %s: accepting the "
                         "provider's history", sym, problem, seen["since"][:16])
             keep.append(sym)
             memory.pop(sym)
             continue
         if not seen or seen["shape"] != shape:
-            memory[sym] = {"shape": shape, "since": now.isoformat(), "last": str(last.date())}
-        memory[sym]["problem"] = (problem if dropped <= MAX_AUTO_DROP else
-                                  f"{problem}, which would drop {dropped:.0%} of the cached "
-                                  "sessions")
+            memory[sym] = {"shape": shape, "since": now.isoformat(),
+                           "grown_from": str(last.date())}
+        if manual:
+            problem += (f", dropping {dropped} of the {len(cached)} cached sessions (more "
+                        f"than {MAX_AUTO_DROP:.0%} or {MAX_AUTO_DROP_SESSIONS} is never "
+                        "accepted automatically)")
+        memory[sym].update(problem=problem, manual=manual, last=str(last.date()))
         log.warning("full history for %s %s: keeping the cache, will retry%s", sym, problem,
-                    "" if dropped <= MAX_AUTO_DROP else
-                    f" (it would drop {dropped:.0%} of the cached sessions, too much to "
-                    "accept automatically: if the provider's history really changed, delete "
-                    f"the price cache to download it afresh)")
+                    "; if the provider's history really changed, delete the price cache to "
+                    "download it afresh" if manual else "")
     return replacement[replacement["symbol"].isin(keep)]
 
 
-def refused_histories(cache_path: Path) -> dict[str, str]:
+def refused_histories(cache_path: Path) -> dict[str, dict]:
     """Symbols whose full-history download is being refused (their cached
-    rows are kept, so they get no new closes meanwhile), and why."""
-    return {sym: entry.get("problem", "") for sym, entry in _read_memory(cache_path).items()}
+    rows are kept, so they get no new closes meanwhile): what is wrong
+    (``problem``), the provider's newest bar (``last``) and whether only
+    rebuilding the cache can resolve it (``manual``)."""
+    return _read_memory(cache_path)
+
+
+def _in_runs(flags) -> list[bool]:
+    """Which flags belong to a run of two or more."""
+    out = [False] * len(flags)
+    start = None
+    for i, flag in enumerate([*flags, False]):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if i - start > 1:
+                out[start:i] = [True] * (i - start)
+            start = None
+    return out
 
 
 def _longest_run(flags) -> int:
@@ -296,12 +321,15 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     cache = _read_cache(cache_path)
     memory = None
     if cache is None or cache.empty:
+        _write_memory({}, cache_path)   # rebuilt from scratch: nothing is refused
         merged = _stamped(fetch_history(symbols))
     else:
         if "fetched_at" not in cache:
             cache = cache.assign(fetched_at=pd.Series(pd.NaT, index=cache.index,
                                                       dtype="datetime64[ns, UTC]"))
         memory = _read_memory(cache_path)   # refused full downloads, by symbol
+        for sym in [s for s in memory if s not in symbols]:
+            memory.pop(sym)                 # no longer refreshed: nothing to wait for
         present = set(cache["symbol"])
         # full history for new symbols, and for any symbol still holding rows
         # cached before fetch stamps existed (appended across dividend

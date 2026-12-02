@@ -352,7 +352,7 @@ def test_a_same_day_fill_appends_and_a_failed_replay_names_the_earlier_trade():
     led.record_trade("SPY", "buy", 1, 600.0, "2026-11-10")
     led.record_trade("SPY", "buy", 1, 601.0, "2026-11-10")          # same day: appended
     assert led.position_quantity("SPY") == 2
-    with pytest.raises(ValueError, match="TLT on 2026-03-05.*that older trade fails"):
+    with pytest.raises(ValueError, match="TLT on 2026-03-05.*recorded out of order"):
         led.record_trade("SPY", "buy", 1, 590.0, "2026-11-02")       # backdated: replays
     assert led.position_quantity("SPY") == 2
     led.close()
@@ -438,4 +438,64 @@ def test_dates_that_would_be_guesses_are_refused(written):
     led = Ledger(":memory:")
     with pytest.raises(ValueError, match="unreadable date"):
         led.record_trade("SPY", "buy", 1, 100.0, written)
+    led.close()
+
+
+@pytest.mark.parametrize("written, stored", [
+    ("2/20/2026, 3:30 PM", "2026-02-20T15:30:00"), ("2-20-2026", "2026-02-20"),
+    ("20260220", "2026-02-20"), ("20-Feb-26", "2026-02-20"), ("2/20/99", "1999-02-20")])
+def test_more_unambiguous_dates_are_read(written, stored):
+    """Verification of review round 5 (third pass): a US date with a comma
+    before the time, dashes, a compact ISO date and Excel's d-mmm-yy were
+    refused; a two-digit 99 meant 2099."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, written)
+    assert [r[0] for r in led._conn.execute("SELECT executed_at FROM trades")] == [stored]
+    led.close()
+
+
+def test_a_stored_day_first_date_still_replays_on_its_day():
+    """Verification of review round 5 (third pass): a row stored by older code
+    as 20/02/2026 became unreadable to the stricter parser and sorted before
+    all history, so every replay (a rebuild, a Robinhood import) failed."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, "2026-01-06")
+    with led._conn:
+        led._conn.execute("INSERT INTO trades (symbol, side, quantity, price, executed_at,"
+                          " source) VALUES ('SPY', 'sell', 1, 130.0, '20/02/2026', 'csv')")
+    led.rebuild()
+    assert led.realized_pnl()["pnl"].tolist() == [pytest.approx(30.0)]
+    led.close()
+
+
+def test_a_fill_next_to_an_older_raw_date_is_replayed_with_iso_lot_dates():
+    """Verification of review round 5 (third pass, pre-existing): FIFO orders
+    lots by their date text, and a raw 3/5/2026 sorts after 2026-03-05, so a
+    fill appended next to such rows came out differently in a later replay."""
+    led = Ledger(":memory:")
+    with led._conn:
+        for side, price in (("buy", 100.0), ("sell", 110.0)):
+            led._conn.execute("INSERT INTO trades (symbol, side, quantity, price, executed_at,"
+                              " source) VALUES ('SPY', ?, 5, ?, '3/5/2026', 'csv')",
+                              (side, price))
+    led.rebuild()
+    led.record_trade("SPY", "buy", 5, 105.0, "2026-03-05")
+    booked = (led.realized_pnl()["pnl"].sum(), led.positions().iloc[0]["avg_cost"])
+    led.rebuild()
+    assert (led.realized_pnl()["pnl"].sum(), led.positions().iloc[0]["avg_cost"]) == booked
+    assert {r[0] for r in led._conn.execute("SELECT opened_at FROM lots")} == {"2026-03-05"}
+    led.close()
+
+
+def test_a_backdated_buy_on_an_out_of_order_history_blames_that_history():
+    """Verification of review round 5 (third pass): a sale already recorded
+    out of order (a sync dated before the buy it sold) was reported as the
+    backdated buy "using shares that later sale needed"."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 10, 100.0, "2026-03-10")
+    with led._conn:  # a sync, appended without an order check, dated the evening before
+        led._conn.execute("INSERT INTO trades (symbol, side, quantity, price, executed_at,"
+                          " source) VALUES ('SPY', 'sell', 10, 101.0, '2026-03-09', 'sync')")
+    with pytest.raises(ValueError, match="recorded out of order"):
+        led.record_trade("SPY", "buy", 2, 99.0, "2026-03-06")
     led.close()

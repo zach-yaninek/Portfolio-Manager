@@ -904,3 +904,107 @@ def test_the_problem_email_says_why_a_symbols_closes_are_stuck(outbox, monkeypat
     jobs.run_daily(svc, now=et("2026-11-10 09:00"))                    # next morning
     assert "TLT: its full price history from the provider starts 2010-01-04" \
         in load_state()["last_error"]["error"]
+
+
+def test_an_error_after_a_booking_keeps_its_outcome(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): with A booked and B's
+    write failing in the same run, A's outcome reached neither the report nor
+    the page, which kept saying A was waiting — inviting a second booking."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    gap = _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # A waits, B queued
+    gap["on"] = False
+    real, calls = svc.ledger.record_trades, {"n": 0}
+
+    def second_write_fails(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+    monkeypatch.setattr(svc.ledger, "record_trades", second_write_fails)
+    svc.pos = 8
+    assert jobs.run_daily(svc, now=et("2026-11-12 16:40"))["status"] == "error"
+    st = load_state()
+    assert [(r["alert_session"], r.get("count")) for r in st["last_auto_records"]] \
+        == [("2026-11-09", 2)]                                       # booked, not "waiting"
+    jobs.run_daily(svc, now=et("2026-11-12 17:45"))
+    notes = " ".join(load_state()["last_report"]["notes"])
+    assert "from the 2026-11-09 alert" in notes and "from the 2026-11-11 alert" in notes
+    svc.ledger.close()
+
+
+def test_a_failed_runs_waiting_note_gives_way_to_the_booking(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): a run that failed after
+    finding A waiting left that note behind, and the retry's report said both
+    "waiting to book" and "Auto-recorded" for A."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    gap = _without_tuesdays_spy_close(monkeypatch, svc)
+    real_build, calls = jobs.build_report, {"n": 0}
+
+    def fails_once(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("optimizer hiccup")
+        return real_build(*a, **k)
+    monkeypatch.setattr(jobs, "build_report", fails_once)
+    svc.pos = 7
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "error"
+    gap["on"] = False
+    jobs.run_daily(svc, now=et("2026-11-11 17:45"))
+    notes = " ".join(load_state()["last_report"]["notes"])
+    assert "Auto-recorded" in notes and "waiting" not in notes
+    svc.ledger.close()
+
+
+def test_a_batch_left_to_you_is_emailed_even_on_a_quiet_day(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): stand-down notes went into
+    the next report, which is usually quiet and never emailed, so the only
+    channel that reaches an unattended user never said a batch was left."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert, emailed
+    svc.ledger.record_trades([("SPY", "buy", 1, 690.0, "2026-11-10")])  # by hand
+    svc.advance_on_refresh = True
+    sent = len(outbox)
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert res["kind"] == "quiet" and len(outbox) == sent + 1
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # nothing new to say
+    assert len(outbox) == sent + 1
+    svc.ledger.close()
+
+
+def test_prices_only_you_can_fix_are_noted_and_emailed_once(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): a refused history for a
+    symbol no decision waits on (^IRX, a held stock) stayed frozen and nothing
+    said so."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    stuck = {"^IRX": "its full price history from the provider starts 1962-01-02"}
+    monkeypatch.setattr(svc, "stuck_prices", lambda: dict(stuck))
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.advance_on_refresh = True
+    sent = len(outbox)
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                   # quiet: told already
+    assert len(outbox) == sent
+    assert any(n.startswith("^IRX:") for n in load_state()["last_report"]["notes"])
+    stuck["HYG"] = "its full price history from the provider lacks 40 cached sessions"
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # something new
+    assert len(outbox) == sent + 1
+
+
+def test_a_recompute_leaves_auto_record_notes_for_the_next_report(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): a recompute (never
+    emailed) used up the notes of a batch it booked."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    gap = _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 6
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                   # A waits
+    gap["on"] = False
+    jobs.run_daily(svc, force=True, now=et("2026-11-10 18:00"))       # recompute books A
+    assert "2026-11-09" in {o["alert_session"] for o in load_state()["auto_record_unreported"]}
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    assert any("from the 2026-11-09 alert" in n for n in load_state()["last_report"]["notes"])
+    svc.ledger.close()

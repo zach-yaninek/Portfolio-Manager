@@ -116,7 +116,9 @@ function Alerts({ onRecomputed }) {
         <label className="toggle">
           <input type="checkbox" checked={status.auto_record_fills} disabled={busy}
             onChange={() => act(() => put("/api/settings",
-              { auto_record_fills: !status.auto_record_fills }), () => "Saved.")} />
+              { auto_record_fills: !status.auto_record_fills }),
+              // the orders' pre-selection depends on it: reload them too
+              () => { onRecomputed?.(); return "Saved."; })} />
           assume I trade each alert (auto-record fills at the next close)
         </label>
       </div>

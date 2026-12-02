@@ -338,10 +338,10 @@ def test_a_refused_history_is_taken_once_it_persists_grows_and_drops_little(
     """Verification of review round 5: a provider that really dropped some
     early bars kept being refused, freezing the symbol. The identical history,
     served for a day and grown by a session since, is the provider's own:
-    accepted when it drops at most 2% of the cache. Served unchanged (over a
-    weekend) it never is."""
+    accepted when it drops at most 2% of the cache and 20 sessions. Served
+    unchanged (over a weekend) it never is."""
     days = pd.bdate_range("2008-01-02", "2026-11-20")
-    trimmed = lambda until: pd.bdate_range("2008-03-03", until)     # ~1% of the history
+    trimmed = lambda until: pd.bdate_range("2008-01-28", until)     # 18 sessions
     weekend, _ = _refusing_provider(monkeypatch, tmp_path, "weekend", days, trimmed)
     assert weekend(0, "2026-11-25")["date"].min() == days[0]          # refused, kept
     assert weekend(48, "2026-11-25")["date"].min() == days[0]         # unchanged: never
@@ -349,7 +349,7 @@ def test_a_refused_history_is_taken_once_it_persists_grows_and_drops_little(
     assert changed(0, "2026-11-25")["date"].min() == days[0]          # refused, kept
     assert changed(6, "2026-11-26")["date"].min() == days[0]          # grew, but too soon
     kept = changed(18, "2026-11-27")                                   # a day, and grown
-    assert kept["date"].min() == pd.Timestamp("2008-03-03") and kept["close"].eq(99.0).all()
+    assert kept["date"].min() == pd.Timestamp("2008-01-28") and kept["close"].eq(99.0).all()
     assert prices.refused_histories(cache) == {}
 
 
@@ -364,7 +364,7 @@ def test_a_truncated_history_is_never_taken_however_long_it_is_served(tmp_path, 
     for hours, until in [(0, "2026-11-25"), (21, "2026-11-25"), (24, "2026-11-26"),
                          (24, "2026-11-27"), (72, "2026-11-30")]:
         assert len(refresh(hours, until)) == len(days)                 # never taken
-    assert "would drop" in prices.refused_histories(cache)["BIL"]
+    assert prices.refused_histories(cache)["BIL"]["manual"] is True     # only the user can
 
 
 def test_a_different_hole_of_the_same_size_is_not_the_same_history(tmp_path, monkeypatch):
@@ -386,3 +386,55 @@ def test_a_different_hole_of_the_same_size_is_not_the_same_history(tmp_path, mon
     kept = refresh(24, "2026-11-27")                                    # that one persisted
     assert kept["date"].max() == pd.Timestamp("2026-11-27")
     assert not kept["date"].between("2023-06-05", "2023-06-07").any()
+
+
+def test_automatic_acceptance_is_capped_at_twenty_sessions(tmp_path, monkeypatch):
+    """Verification of review round 5 (third pass): a persistent hole of up to
+    2% of a long history was taken automatically (for ^GSPC, two years of
+    dates gone from every asset). At most 20 sessions are, whatever the size."""
+    days = pd.bdate_range("2008-01-02", "2026-11-20")
+
+    def hole_of(n):
+        gone = pd.bdate_range("2015-03-02", periods=n)
+        return lambda until: pd.bdate_range("2008-01-02", until).difference(gone)
+    big, cache = _refusing_provider(monkeypatch, tmp_path, "big", days, hole_of(25))
+    for hours, until in [(0, "2026-11-25"), (24, "2026-11-26"), (48, "2026-11-30")]:
+        assert len(big(hours, until)) == len(days)                       # never taken
+    assert prices.refused_histories(cache)["BIL"]["manual"] is True
+    small, cache = _refusing_provider(monkeypatch, tmp_path, "small", days, hole_of(15))
+    assert len(small(0, "2026-11-25")) == len(days)
+    kept = small(24, "2026-11-26")                                       # a day, and grown
+    assert kept["date"].max() == pd.Timestamp("2026-11-26")
+    assert prices.refused_histories(cache) == {}
+
+
+def test_isolated_stray_bars_do_not_restart_the_wait(tmp_path, monkeypatch):
+    """Verification of review round 5 (third pass): the refused shape hashed
+    every absent bar, so a small genuine change whose responses each lacked a
+    different stray bar (tolerated on its own) was never accepted."""
+    days = pd.bdate_range("2008-01-02", "2026-11-20")
+    strays = {"2026-11-25": "2012-05-02", "2026-11-26": "2016-08-10"}  # one per refresh
+
+    def trimmed_with_a_stray(until):
+        return pd.bdate_range("2008-01-28", until).drop(pd.Timestamp(strays[until]))
+    refresh, _ = _refusing_provider(monkeypatch, tmp_path, "bil", days, trimmed_with_a_stray)
+    assert len(refresh(0, "2026-11-25")) == len(days)                    # refused
+    kept = refresh(24, "2026-11-26")                                     # same history
+    assert kept["date"].min() == pd.Timestamp("2008-01-28")
+
+
+def test_a_rebuilt_cache_forgets_refusals_and_dropped_symbols_are_pruned(
+        tmp_path, monkeypatch):
+    import json
+    cache = tmp_path / "prices.parquet"
+    memory = tmp_path / "prices.coverage.json"
+    entry = {"shape": "x", "since": "2026-11-20T22:00:00+00:00", "grown_from": "2026-11-20",
+             "last": "2026-11-20", "problem": "starts later", "manual": True}
+    memory.write_text(json.dumps({"BIL": entry}))
+    fresh = _rows(pd.bdate_range("2026-11-02", "2026-11-25"), [100.0] * 18, "2026-11-25 22:00")
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None: fresh)
+    prices.update_price_cache(["BIL"], cache)                          # rebuilt from scratch
+    assert not memory.exists()
+    memory.write_text(json.dumps({"GONE": entry}))
+    prices.update_price_cache(["BIL"], cache)                          # GONE isn't refreshed
+    assert prices.refused_histories(cache) == {}

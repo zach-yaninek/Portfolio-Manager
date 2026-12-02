@@ -77,16 +77,23 @@ def test_the_risk_free_rate_comes_from_a_final_quote(monkeypatch, tmp_path):
 def test_a_symbol_whose_history_is_refused_keeps_holding_the_decision(monkeypatch, tmp_path):
     """Verification of review round 5: a symbol frozen because its refreshed
     history is refused stopped printing, and after six sessions the "halted"
-    rule let decisions go ahead without it. It now holds the decision, and
-    the problem email can say why."""
+    rule let decisions go ahead without it. It now holds the decision while
+    the provider still has the session's bar, and the problem email can say
+    why. A refused symbol the provider stopped printing (delisted) falls back
+    to the halted rule instead of holding every decision forever."""
     import json
     idx = pd.bdate_range("2026-11-02", periods=8)
     panel, _ = _panel(["^GSPC", *MODEL], days=8,
                       missing={("TLT", d) for d in idx[1:]})          # quiet for 7 sessions
     s = _services(monkeypatch, tmp_path, panel)
     assert s.missing_closes(idx[-1]) == []                             # looks halted
-    (tmp_path / "prices.coverage.json").write_text(json.dumps({"TLT": {
-        "shape": "x", "since": "2026-11-03T22:00:00+00:00", "last": "2026-11-03",
-        "problem": "starts 2010-01-04, after the cached history (2002-07-30)"}}))
-    assert s.missing_closes(idx[-1]) == ["TLT"]
+    memory = tmp_path / "prices.coverage.json"
+    entry = {"shape": "x", "since": "2026-11-03T22:00:00+00:00", "grown_from": "2026-11-03",
+             "problem": "starts 2010-01-04, after the cached history (2002-07-30)",
+             "manual": True, "last": idx[-1].date().isoformat()}
+    memory.write_text(json.dumps({"TLT": entry}))
+    assert s.missing_closes(idx[-1]) == ["TLT"]                        # held back by us
     assert "starts 2010-01-04" in s.refused_histories()["TLT"]
+    assert "delete" in s.stuck_prices()["TLT"]
+    memory.write_text(json.dumps({"TLT": {**entry, "last": "2026-11-03"}}))
+    assert s.missing_closes(idx[-1]) == []                             # delisted: halted

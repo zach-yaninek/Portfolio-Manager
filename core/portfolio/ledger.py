@@ -107,18 +107,28 @@ _ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 _YEAR_FIRST = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
-_US_DATE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?:[ T]+(\S.*))?$")
+_COMPACT = re.compile(r"(\d{4})(\d{2})(\d{2})$")
+_US_DATE = re.compile(r"(\d{1,2})([/-])(\d{1,2})\2(\d{4}|\d{2})(?:[ T,]+(\S.*))?$")
 _MONTH_NAME = re.compile(r"[A-Za-z]{3}")
-_FULL_YEAR = re.compile(r"\b(19|20)\d{2}\b")
+_NUMBER = re.compile(r"\d+")
+
+
+def _full_year(year: str) -> int:
+    """A two-digit year as POSIX reads one: 69-99 are 19xx, 00-68 20xx."""
+    value = int(year)
+    if len(year) == 2:
+        value += 1900 if value >= 69 else 2000
+    return value
 
 
 def _iso_when(value) -> str:
     """A trade's date (or date and time) in ISO 8601: what SQLite's date() and
-    FIFO's date order read. Accepts a date/datetime, ISO or another year-first
-    date (2026-02-20, 2026/02/20, with or without a time), a US date
-    (2/20/2026 or 2/20/26, optionally with a time) or one with a month name
-    and a year (Feb 20, 2026). Anything else is refused rather than guessed:
-    a day-first date (20/02/2026), a year-less one (2/20), a dotted one."""
+    FIFO's date order read. Accepts a date/datetime; ISO or another year-first
+    date (2026-02-20, 2026/02/20, 20260220, with or without a time); a US date
+    (2/20/2026, 2-20-26, optionally with a time, "2/20/2026, 3:30 PM"); or one
+    with a month name and a year (Feb 20, 2026; 20-Feb-26). Anything else is
+    refused rather than guessed: a day-first date (20/02/2026), a year-less
+    one (2/20, Feb 20), a dotted one (05.02.2026)."""
     if isinstance(value, (datetime, date)):   # pd.Timestamp too: nothing to guess
         ts = pd.Timestamp(value)
     else:
@@ -127,13 +137,16 @@ def _iso_when(value) -> str:
         try:
             if _YEAR_FIRST.match(text):
                 ts = pd.Timestamp(text)
+            elif match := _COMPACT.match(text):
+                ts = pd.Timestamp(year=int(match[1]), month=int(match[2]), day=int(match[3]))
             elif match := _US_DATE.match(text):
-                month, day, year, clock = match.groups()
-                ts = pd.Timestamp(year=int(year) + (2000 if len(year) == 2 else 0),
-                                  month=int(month), day=int(day))
+                month, _sep, day, year, clock = match.groups()
+                ts = pd.Timestamp(year=_full_year(year), month=int(month), day=int(day))
                 if clock:
                     ts = pd.Timestamp(f"{ts.date().isoformat()} {clock}")
-            elif _MONTH_NAME.search(text) and _FULL_YEAR.search(text):
+            elif _MONTH_NAME.search(text) and (
+                    any(len(n) == 4 for n in _NUMBER.findall(text))
+                    or len(_NUMBER.findall(text)) >= 2):   # a day and a year
                 ts = pd.Timestamp(text)
         except (ValueError, TypeError, OverflowError):
             ts = pd.NaT
@@ -146,16 +159,36 @@ def _iso_when(value) -> str:
     return ts.date().isoformat() if ts == ts.normalize() else ts.isoformat()
 
 
+def _stored_when(value) -> str | None:
+    """A stored executed_at as an ISO stamp. Rows stored before dates were
+    normalized may hold anything the old code accepted (2/20/2026, even a
+    day-first 20/02/2026): read leniently, as it did — never refused or sorted
+    first. None only if nothing can read it."""
+    text = str(value)
+    if len(text) == 10 and _ISO_DAY.match(text):
+        return text
+    try:
+        return _iso_when(text)
+    except ValueError:
+        pass
+    try:
+        ts = pd.Timestamp(text)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    return ts.date().isoformat() if ts == ts.normalize() else ts.isoformat()
+
+
 def _day_of(value) -> str | None:
-    """The ISO day of a stored executed_at (None if unreadable). Rows stored
-    before dates were normalized may hold e.g. 2/20/2026."""
+    """The ISO day of a stored executed_at (None if nothing can read it)."""
     text = str(value)
     if _ISO_DAY.match(text):
         return text[:10]
-    try:
-        return _iso_when(text)[:10]
-    except ValueError:
-        return None
+    stamp = _stored_when(text)
+    return stamp[:10] if stamp else None
 
 
 def _clean_trade(symbol, side, quantity, price, executed_at) -> tuple:
@@ -311,7 +344,12 @@ class Ledger:
         # that day's timed ones, so it can't simply follow them
         stamps = [at for *_, at in clean]
         latest = self._latest_stamp()
-        if stamps == sorted(stamps) and (latest is None or stamps[0] >= latest):
+        # a row stored before dates were normalized sits in FIFO's lot order by
+        # its raw text until a replay re-dates it: never append next to one
+        legacy = self._conn.execute(
+            "SELECT 1 FROM trades WHERE date(executed_at) IS NULL LIMIT 1").fetchone()
+        if (not legacy and stamps == sorted(stamps)
+                and (latest is None or stamps[0] >= latest)):
             return [self._insert_trade(*row, source) for row in clean]
         ids = []
         for symbol, side, quantity, price, executed_at in clean:
@@ -325,15 +363,30 @@ class Ledger:
         except OversellError as exc:
             if exc.trade_id in ids:
                 raise
-            if (_day_of(exc.day) or "") < min(at[:10] for *_, at in clean):
+            if not self._replays_cleanly(without=set(ids)):
                 raise ValueError(
-                    f"{exc}: that older trade fails when the history is replayed in date "
-                    "order to place this backdated fill (it was recorded out of order). "
-                    "Correct it, or re-import its dates, then record this fill.") from exc
+                    f"{exc}: that trade, recorded out of order, fails when the history is "
+                    "replayed in date order to place this fill. Correct it (or re-import "
+                    "its dates), then record this fill.") from exc
             raise ValueError(
                 f"{exc} once this backdated fill is placed in date order: it uses shares "
                 "that later sale needed.") from exc
         return ids
+
+    def _replays_cleanly(self, without: set[int]) -> bool:
+        """Would the recorded history, minus ``without``, replay in date order
+        without a sale outrunning its position? (quantities only)"""
+        rows = [r for r in self._conn.execute(
+            "SELECT id, symbol, side, quantity, executed_at FROM trades").fetchall()
+            if r["id"] not in without]
+        rows.sort(key=lambda r: (_day_of(r["executed_at"]) or "", r["side"] != "buy", r["id"]))
+        held: dict[str, float] = {}
+        for r in rows:
+            have = held.get(r["symbol"], 0.0)
+            if r["side"] == "sell" and r["quantity"] > have + _QTY_EPS:
+                return False
+            held[r["symbol"]] = have + (r["quantity"] if r["side"] == "buy" else -r["quantity"])
+        return True
 
     def _latest_stamp(self) -> str | None:
         """The newest executed_at, compared as FIFO orders lots (whole ISO
@@ -345,9 +398,8 @@ class Ledger:
         latest = row["d"]
         for r in self._conn.execute(
                 "SELECT executed_at FROM trades WHERE date(executed_at) IS NULL"):
-            try:
-                stamp = _iso_when(r["executed_at"])
-            except ValueError:
+            stamp = _stored_when(r["executed_at"])
+            if stamp is None:
                 continue
             if latest is None or stamp > latest:
                 latest = stamp
@@ -461,8 +513,10 @@ class Ledger:
         # lots (same result as true intraday order)
         rows.sort(key=lambda r: (_day_of(r["executed_at"]) or "", r["side"] != "buy", r["id"]))
         for r in rows:
+            # lots and realized P&L are dated with the normalized stamp: FIFO
+            # orders lots by it, and a raw 3/5/2026 would sort before 2026-...
             self._apply_fifo(r["id"], r["symbol"], r["side"], r["quantity"], r["price"],
-                             r["executed_at"])
+                             _stored_when(r["executed_at"]) or r["executed_at"])
 
     def _consume_lots_fifo(
         self, symbol: str, quantity: float, price: float, closed_at: str

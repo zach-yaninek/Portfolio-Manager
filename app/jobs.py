@@ -258,15 +258,16 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
     while (pending := state.get("pending_fills")) and session > pending["alert_session"]:
         queue = state.get("queued_fills", [])
         if not auto_record_enabled(services):   # switched off: armed batches are dropped
-            done += [_outcome(state, b["alert_session"], skipped="auto-record is off")
-                     for b in [pending, *queue]]
+            for b in [pending, *queue]:
+                _remember(state, done,
+                          _outcome(state, b["alert_session"], skipped="auto-record is off"))
             state.pop("pending_fills")
             state.pop("queued_fills", None)
             break
         # the queue stays in state until this batch is settled: an error while
         # booking it (a locked database, say) loses nothing — the run retries
         info = _book_fills(services, state, pending, session, queue)
-        done.append(info)
+        _remember(state, done, info)        # at once: a later batch's error can't lose it
         if info.get("waiting"):             # kept: the missing close may still come
             break
         if queue:                           # settled: the next alert's fills move up
@@ -277,12 +278,19 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
                 state.pop("queued_fills")
         else:
             state.pop("pending_fills")
-    if done:
-        # what the dashboard lists, and what the next report must mention (kept
-        # until a report carries it, so a failed run can't swallow it)
-        state["last_auto_records"] = done
-        state.setdefault("auto_record_unreported", []).extend(done)
     return done
+
+
+def _remember(state: dict, done: list, info: dict) -> None:
+    """Keep a batch's outcome where the dashboard and the next report read it:
+    the latest pass's list, and the outcomes no report has carried yet (only
+    the latest per batch, so a 'waiting' kept from a failed run gives way to
+    the booking that follows)."""
+    done.append(info)
+    state["last_auto_records"] = done
+    state["auto_record_unreported"] = [
+        o for o in state.get("auto_record_unreported", [])
+        if o["alert_session"] != info["alert_session"]] + [info]
 
 
 def _outcome(state: dict, alert: str, **info) -> dict:
@@ -490,6 +498,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 + (", ".join(missing_models) or services.cfg.market_symbol), what="model refit")
             return {"status": "models_not_ready", "session": session,
                     "missing": missing_models}
+        attention: list[str] = []
         if not preview:
             _auto_record_fills(services, state, session)
         # what "recorded since this alert" is measured from: read before the
@@ -505,9 +514,19 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         report = build_report(services, last_processed=prior["last_processed"],
                               last_period=prior["last_period"], now=now)
         if not preview:   # every batch settled since the last report, once each
-            outcomes = state.pop("auto_record_unreported", [])
+            outcomes = state.get("auto_record_unreported", [])
+            if not recompute:   # a recompute is never emailed: the next report carries them
+                state.pop("auto_record_unreported", None)
             report.notes[:0] = list(dict.fromkeys(
                 n for n in map(_auto_record_note, outcomes) if n))
+            stuck = services.stuck_prices()
+            report.notes += [f"{sym}: {why}." for sym, why in sorted(stuck.items())]
+            # what you must act on — a batch left to you, prices the cache
+            # can't take on its own — is emailed once, even on a quiet day
+            attention = sorted(
+                {f"auto-record:{o['alert_session']}" for o in outcomes
+                 if o.get("skipped") and o["skipped"] != "auto-record is off"}
+                | {f"prices:{sym}" for sym in stuck})
     except Exception as exc:
         log.exception("daily job failed")
         _record_failure(state, "daily update", exc, now, may_send)
@@ -548,15 +567,24 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         # and a recompute never replaces the orders an email already carried
         state["last_alert"] = {"report": saved, "ledger_version": version, "email": email,
                                "id": report_id}
-    if may_send and not recompute and should_email(report, prefs["email_checkin"],
-                                                   prefs["email_regime_changes"]):
+    told = [k for k in state.get("emailed_attention", []) if k in attention]
+    news = [k for k in attention if k not in told]
+    if may_send and not recompute and (news or should_email(
+            report, prefs["email_checkin"], prefs["email_regime_changes"])):
         subject, text, html = render_email(report)
         fills = ({"alert_session": report.session, "trades": report.trades,
                   "ledger_version": version} if report.actionable else None)
         emailed = _send_or_queue(state, subject, text, html, clock(), report.kind,
                                  report.session, fills, report_id)
-        if not emailed and (state.get("pending_email") or {}).get("report_id") == report_id:
+        queued = (state.get("pending_email") or {}).get("report_id") == report_id
+        if not emailed and queued:
             _mark_email(state, state["pending_email"], "queued")
+        if emailed or queued:
+            told = attention
+    if told:
+        state["emailed_attention"] = told
+    else:
+        state.pop("emailed_attention", None)
     state.pop("last_error", None)
     _snapshot(services, report.session)
     log.info("processed %s: %s (emailed=%s)", report.session, report.kind, bool(emailed))

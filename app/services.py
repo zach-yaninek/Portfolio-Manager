@@ -94,6 +94,16 @@ def _annualize(mu_daily: float, vol_daily: float, rf_daily: float = 0.0) -> dict
     return {"exp_return": mu, "volatility": vol, "sharpe": sharpe}
 
 
+def _refusal(entry: dict) -> str:
+    """A refused price history, said for the report or the problem email."""
+    text = (f"its full price history from the provider {entry.get('problem', 'is incomplete')}"
+            ", so its cached prices are kept")
+    if entry.get("manual"):
+        return (f"{text}; if that history really changed, delete {PRICES_PATH} to download "
+                "every series afresh")
+    return f"{text} until the provider has served it unchanged for a day"
+
+
 class Services:
     def __init__(self, cfg: StrategyConfig | None = None):
         self.cfg = cfg or load_strategy_config()
@@ -271,10 +281,14 @@ class Services:
         """
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
-        refused = set(self.refused_histories())
+        refused = refused_histories(PRICES_PATH)
+        day = session.date().isoformat()
         missing = []
         for sym in sorted(self.decision_symbols()):
-            if sym not in recent or sym in refused:
+            # refused while the provider still has this session's bar: quiet
+            # because of us, not halted (a delisted one falls back to the rule)
+            held_back = str((refused.get(sym) or {}).get("last", "")) >= day
+            if sym not in recent or held_back:
                 today = recent[sym].get(session) if sym in recent else None
                 if today is None or pd.isna(today):
                     missing.append(sym)
@@ -288,10 +302,13 @@ class Services:
     def refused_histories(self) -> dict[str, str]:
         """Why a symbol's refreshed price history is being refused, if it is:
         its cached prices are kept, so it gets no new closes meanwhile."""
-        return {sym: (f"its full price history from the provider {problem}, so its cached "
-                      f"prices are kept; if that history really changed, delete {PRICES_PATH} "
-                      "to download every series afresh")
-                for sym, problem in refused_histories(PRICES_PATH).items()}
+        return {sym: _refusal(entry) for sym, entry in refused_histories(PRICES_PATH).items()}
+
+    def stuck_prices(self) -> dict[str, str]:
+        """Refused histories only the user can resolve (by rebuilding the
+        cache): whatever the symbol, these never resolve on their own."""
+        return {sym: _refusal(entry) for sym, entry in refused_histories(PRICES_PATH).items()
+                if entry.get("manual")}
 
     def latest_session(self) -> pd.Timestamp | None:
         """Date of the newest market bar in the cache."""
