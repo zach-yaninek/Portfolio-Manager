@@ -748,80 +748,87 @@ def _auto_days(svc):
         "SELECT executed_at FROM trades WHERE source = 'auto'")})
 
 
-def test_a_waiting_batch_keeps_its_place_ahead_of_a_newer_alert(outbox, monkeypatch):
-    """Verification of review round 5: Monday's alert waited for Tuesday's
-    missing SPY close; Wednesday's urgent alert then replaced it, so Monday's
-    fills were never booked while the page still said "waiting". The newer
-    alert's fills now queue behind it, and both are booked in order."""
+def _queue_behind(alert_session):
+    """A newer delivered alert's fills queued behind the pending batch (a
+    decision no longer goes out while a batch waits, so it is set up here)."""
+    st = load_state()
+    st["queued_fills"] = [dict(st["pending_fills"], alert_session=alert_session)]
+    state_mod.save_state(st)
+
+
+def test_a_decision_waits_while_a_fill_batch_waits(outbox, monkeypatch):
+    """Review (P1): a batch waiting for Tuesday's missing SPY close left the
+    ledger without its fills, and Wednesday's urgent alert, sized on that
+    ledger, repeated the same orders; both then booked (100% SPY). The
+    decision now waits until the batch is booked (or left to you)."""
     svc = _bull_then_bear_ledger()
-    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["kind"] == "rebalance"  # alert A
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert A, emailed
+    sent = len(outbox)
     gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    svc.pos = 7                                       # the Mac slept through Tuesday
-    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["kind"] == "urgent"     # alert B
-    st = load_state()
-    assert st["pending_fills"]["alert_session"] == "2026-11-09"
-    assert [b["alert_session"] for b in st["queued_fills"]] == ["2026-11-11"]
-    assert st["last_auto_record"]["waiting"] == "no final 2026-11-10 close yet for SPY"
-    assert any("waiting to book the 2026-11-09 alert" in n for n in st["last_report"]["notes"])
-    gap["on"] = False                                 # Tuesday's close arrives
-    svc.pos = 8
-    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
-    assert _auto_days(svc) == ["2026-11-10", "2026-11-12"]    # A, then B on top of it
-    st = load_state()
-    assert "pending_fills" not in st and "queued_fills" not in st
-    assert st["last_auto_record"]["alert_session"] == "2026-11-11"
-    notes = " ".join(st["last_report"]["notes"])
-    assert "from the 2026-11-09 alert" in notes and "from the 2026-11-11 alert" in notes
+    svc.pos = 7                                                        # Wednesday: a bear flip
+    res = jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    assert res["status"] == "awaiting_fills" and res["alert_session"] == "2026-11-09"
+    assert len(outbox) == sent and load_state()["last_processed_session"] == "2026-11-09"
+    gap["on"] = False                                                  # Tuesday's close arrives
+    res = jobs.run_daily(svc, now=et("2026-11-11 17:45"))
+    assert res["status"] == "processed" and res["session"] == "2026-11-11"
+    assert _auto_days(svc) == ["2026-11-10"]                          # A, sized once
     svc.ledger.close()
 
 
-def test_a_newer_alert_sent_from_the_queue_also_waits_its_turn(outbox, monkeypatch):
-    """The same, with the newer alert's email queued Wednesday and sent by
-    Thursday morning's catch-up: it must not replace the waiting batch."""
-    svc = _bull_then_bear_ledger()
-    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
-    gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    _failing_then(monkeypatch, outbox, fail_times=1)
-    svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                 # B queued
-    jobs.run_daily(svc, now=et("2026-11-12 09:00"))                 # B sent
-    st = load_state()
-    assert st["pending_fills"]["alert_session"] == "2026-11-09"
-    assert [b["alert_session"] for b in st["queued_fills"]] == ["2026-11-11"]
-    gap["on"] = False
-    svc.pos = 8
-    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
-    assert _auto_days(svc) == ["2026-11-10", "2026-11-12"]
+def test_a_batch_whose_close_never_comes_is_left_to_you_and_decisions_resume(
+        outbox, monkeypatch):
+    from core.portfolio import Ledger
+    svc = FakeServices(regime_path(["bull"] * 12), upto=5)              # through Tue 11-17
+    svc.ledger = Ledger(":memory:")
+    svc.ledger.record_trade("TLT", "buy", 20, 85.0, "2026-10-01")
+    svc.ledger.set_cash(500.0)
+    svc.ledger.set_setting("auto_record_fills", "1")
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                    # alert A
+    _without_tuesdays_spy_close(monkeypatch, svc)                      # it never comes
+    svc.pos = 9
+    assert jobs.run_daily(svc, now=et("2026-11-13 16:40"))["status"] == "awaiting_fills"
+    svc.pos = 10                                                        # Monday: patience spent
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "processed"
+    assert any("didn't book the 2026-11-09 alert" in n
+               for n in load_state()["last_report"]["notes"])
     svc.ledger.close()
+
+
+def test_arming_keeps_batches_in_alert_order():
+    state = {}
+    a, b, c = ({"alert_session": d, "trades": []} for d in ("2026-11-09", "2026-11-11", "2026-11-06"))
+    jobs._arm_fills(state, a)
+    jobs._arm_fills(state, b)                                          # newer: queued behind
+    assert state["pending_fills"] is a and state["queued_fills"] == [b]
+    jobs._arm_fills(state, c)                                          # older: goes first
+    assert state["pending_fills"] is c and state["queued_fills"] == [a, b]
 
 
 def test_recording_one_queued_alert_by_hand_reports_the_other(outbox, monkeypatch):
-    """Verification of review round 5 (second pass): with Monday's batch
-    waiting and Wednesday's queued, recording Wednesday's fills by hand made
-    both stand down, and Monday's was never mentioned again. Every batch
-    auto-record leaves alone is now named in the next email and on the page,
-    and the page doesn't pre-select orders auto-record is set to book."""
+    """Verification of review round 5 (second pass): with two batches queued,
+    recording one alert's fills by hand made both stand down, and the other
+    was never mentioned again. Every batch auto-record leaves alone is now
+    named in the next report and on the page, and the page doesn't pre-select
+    orders auto-record is set to book."""
     from asgi import ASGIClient
 
     from app import main
     svc = _bull_then_bear_ledger()
-    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert A
-    _without_tuesdays_spy_close(monkeypatch, svc)
-    svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # A waits, B queued
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert A, armed
+    _queue_behind("2026-11-10")                                        # and B behind it
     monkeypatch.setattr(main, "services", svc)
     client = ASGIClient(main.app)
     alert = client.get("/api/signals/latest").json()["alert"]
-    assert alert["session"] == "2026-11-11" and alert["auto_record"] is True
-    svc.ledger.record_trades([("SPY", "buy", 0.1, 650.0, "2026-11-12")])   # B, by hand
-    svc.pos = 8
-    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
-    st = load_state()
-    notes = " ".join(st["last_report"]["notes"])
+    assert alert["session"] == "2026-11-09" and alert["auto_record"] is True
+    svc.ledger.record_trades([("SPY", "buy", 0.1, 650.0, "2026-11-11")])   # B's, by hand
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    notes = " ".join(load_state()["last_report"]["notes"])
     assert "didn't book the 2026-11-09 alert" in notes
-    assert "didn't book the 2026-11-11 alert" in notes
+    assert "didn't book the 2026-11-10 alert" in notes
     log = client.get("/api/alerts/status").json()["auto_record_log"]
-    assert [r["alert_session"] for r in log] == ["2026-11-09", "2026-11-11"]
+    assert [r["alert_session"] for r in log] == ["2026-11-09", "2026-11-10"]
     svc.ledger.close()
 
 
@@ -831,10 +838,7 @@ def test_an_error_while_booking_keeps_the_queue(outbox, monkeypatch):
     batch behind the one being booked."""
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
-    gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # A waits, B queued
-    gap["on"] = False
+    _queue_behind("2026-11-10")
     real, calls = svc.ledger.record_trades, {"n": 0}
 
     def locked_once(*a, **k):
@@ -843,13 +847,13 @@ def test_an_error_while_booking_keeps_the_queue(outbox, monkeypatch):
             raise sqlite3.OperationalError("database is locked")
         return real(*a, **k)
     monkeypatch.setattr(svc.ledger, "record_trades", locked_once)
-    svc.pos = 8
-    assert jobs.run_daily(svc, now=et("2026-11-12 16:40"))["status"] == "error"
+    svc.pos = 7
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "error"
     st = load_state()
     assert st["pending_fills"]["alert_session"] == "2026-11-09"
-    assert [b["alert_session"] for b in st["queued_fills"]] == ["2026-11-11"]
-    jobs.run_daily(svc, now=et("2026-11-12 17:45"))                   # the retry
-    assert _auto_days(svc) == ["2026-11-10", "2026-11-12"]
+    assert [b["alert_session"] for b in st["queued_fills"]] == ["2026-11-10"]
+    jobs.run_daily(svc, now=et("2026-11-11 17:45"))                   # the retry
+    assert _auto_days(svc) == ["2026-11-10", "2026-11-11"]
     svc.ledger.close()
 
 
@@ -861,20 +865,17 @@ def test_a_hand_entry_landing_after_a_booking_is_not_taken_for_auto_records(
     batch booked on top of it."""
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
-    gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
-    gap["on"] = False
+    _queue_behind("2026-11-10")
     real = svc.ledger.record_trades
 
     def then_a_hand_entry(*a, **k):
         ids = real(*a, **k)
         monkeypatch.setattr(svc.ledger, "record_trades", real)
-        real([("SPY", "buy", 0.1, 650.0, "2026-11-11")])                 # B's, by hand
+        real([("SPY", "buy", 0.1, 650.0, "2026-11-10")])                 # B's, by hand
         return ids
     monkeypatch.setattr(svc.ledger, "record_trades", then_a_hand_entry)
-    svc.pos = 8
-    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
     assert _auto_days(svc) == ["2026-11-10"]                         # B stood down
     assert load_state()["last_auto_record"]["skipped"] == "fills were recorded by hand"
     svc.ledger.close()
@@ -883,16 +884,32 @@ def test_a_hand_entry_landing_after_a_booking_is_not_taken_for_auto_records(
 def test_switching_auto_record_off_replaces_a_waiting_status(outbox, monkeypatch):
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    _queue_behind("2026-11-10")
     _without_tuesdays_spy_close(monkeypatch, svc)
     svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "awaiting_fills"
     assert load_state()["last_auto_record"].get("waiting")
     svc.ledger.set_setting("auto_record_fills", "0")
-    svc.pos = 8
-    jobs.run_daily(svc, now=et("2026-11-12 16:40"))
+    jobs.run_daily(svc, now=et("2026-11-11 17:45"))
     st = load_state()
-    assert "pending_fills" not in st and "queued_fills" not in st
-    assert [r["skipped"] for r in st["last_auto_records"]] == ["auto-record is off"] * 2
+    assert (st.get("pending_fills") or {}).get("alert_session") != "2026-11-09"   # dropped
+    assert "2026-11-10" not in [b["alert_session"] for b in st.get("queued_fills", [])]
+    # the "waiting" line is replaced; the batch the page never showed goes quietly
+    assert [(r["alert_session"], r["skipped"]) for r in st["last_auto_records"]] \
+        == [("2026-11-09", "auto-record is off")]
+    svc.ledger.close()
+
+
+def test_with_auto_record_off_dropped_batches_say_nothing(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): with auto-record never
+    switched on, every alert's (armed) batch was later reported on the page
+    as "skipped: auto-record is off"."""
+    svc = _real_ledger_services(auto=False)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert: armed anyway
+    svc.advance_on_refresh = True
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    st = load_state()
+    assert "last_auto_records" not in st and "last_auto_record" not in st
     svc.ledger.close()
 
 
@@ -912,10 +929,7 @@ def test_an_error_after_a_booking_keeps_its_outcome(outbox, monkeypatch):
     the page, which kept saying A was waiting — inviting a second booking."""
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
-    gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # A waits, B queued
-    gap["on"] = False
+    _queue_behind("2026-11-10")
     real, calls = svc.ledger.record_trades, {"n": 0}
 
     def second_write_fails(*a, **k):
@@ -924,34 +938,25 @@ def test_an_error_after_a_booking_keeps_its_outcome(outbox, monkeypatch):
             raise sqlite3.OperationalError("database is locked")
         return real(*a, **k)
     monkeypatch.setattr(svc.ledger, "record_trades", second_write_fails)
-    svc.pos = 8
-    assert jobs.run_daily(svc, now=et("2026-11-12 16:40"))["status"] == "error"
+    svc.pos = 7
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "error"
     st = load_state()
     assert [(r["alert_session"], r.get("count")) for r in st["last_auto_records"]] \
         == [("2026-11-09", 2)]                                       # booked, not "waiting"
-    jobs.run_daily(svc, now=et("2026-11-12 17:45"))
+    jobs.run_daily(svc, now=et("2026-11-11 17:45"))
     notes = " ".join(load_state()["last_report"]["notes"])
-    assert "from the 2026-11-09 alert" in notes and "from the 2026-11-11 alert" in notes
+    assert "from the 2026-11-09 alert" in notes and "from the 2026-11-10 alert" in notes
     svc.ledger.close()
 
 
-def test_a_failed_runs_waiting_note_gives_way_to_the_booking(outbox, monkeypatch):
-    """Verification of review round 5 (third pass): a run that failed after
-    finding A waiting left that note behind, and the retry's report said both
-    "waiting to book" and "Auto-recorded" for A."""
+def test_a_waiting_note_gives_way_to_the_booking(outbox, monkeypatch):
+    """Verification of review round 5 (third pass): a 'waiting' note kept from
+    an earlier run was reported next to the same batch's booking."""
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    real_build, calls = jobs.build_report, {"n": 0}
-
-    def fails_once(*a, **k):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("optimizer hiccup")
-        return real_build(*a, **k)
-    monkeypatch.setattr(jobs, "build_report", fails_once)
     svc.pos = 7
-    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "error"
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "awaiting_fills"
     gap["on"] = False
     jobs.run_daily(svc, now=et("2026-11-11 17:45"))
     notes = " ".join(load_state()["last_report"]["notes"])
@@ -993,18 +998,58 @@ def test_prices_only_you_can_fix_are_noted_and_emailed_once(outbox, monkeypatch)
     assert len(outbox) == sent + 1
 
 
-def test_a_recompute_leaves_auto_record_notes_for_the_next_report(outbox, monkeypatch):
-    """Verification of review round 5 (third pass): a recompute (never
-    emailed) used up the notes of a batch it booked."""
+def test_a_manual_fill_notice_waits_for_its_email(outbox, monkeypatch):
+    """Review (P2): the notice that a batch was left to you was cleared before
+    anything knew its email went out; with a problem report holding the retry
+    slot through an outage, it never reached you. A recompute keeps it too."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert, emailed
+    svc.ledger.record_trades([("SPY", "buy", 1, 690.0, "2026-11-10")])  # by hand: left to you
+    st = load_state()
+    st["pending_email"] = {"subject": "[PFM] Problem: model refit failed", "text": "x",
+                           "html": None, "kind": "error", "session": None,
+                           "queued_at": "2026-11-10T09:00:00-05:00",
+                           "deadline": "2026-11-12T09:00:00-05:00", "fills": None,
+                           "report_id": None}
+    state_mod.save_state(st)
+    _failing_then(monkeypatch, outbox, fail_times=2)                   # SMTP down on Tuesday
+    svc.pos = 6
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                   # the notice can't queue
+    assert load_state()["auto_record_unreported"]
+    jobs.run_daily(svc, force=True, now=et("2026-11-10 18:00"))       # a recompute keeps it
+    assert load_state()["auto_record_unreported"]
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))                   # SMTP is back
+    assert "[PFM] Problem: model refit failed" in outbox
+    assert any("didn't book the 2026-11-09 alert" in n
+               for n in load_state()["last_report"]["notes"])
+    assert any(subject.startswith("[PFM] Update for 2026-11-11") for subject in outbox)
+    assert "auto_record_unreported" not in load_state()
+    svc.ledger.close()
+
+
+def test_a_restart_after_a_crash_recognizes_a_booked_batch(outbox, monkeypatch):
+    """Review (P2): the job stopped right after SQLite committed the first
+    batch, before its state was saved; the restart took that booking for a
+    fill entered by hand and dropped both batches, the unbooked one too."""
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
-    gap = _without_tuesdays_spy_close(monkeypatch, svc)
-    svc.pos = 6
-    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                   # A waits
-    gap["on"] = False
-    jobs.run_daily(svc, force=True, now=et("2026-11-10 18:00"))       # recompute books A
-    assert "2026-11-09" in {o["alert_session"] for o in load_state()["auto_record_unreported"]}
+    _queue_behind("2026-11-10")
+    real_record, real_save = svc.ledger.record_trades, jobs.save_state
+
+    def killed_after_commit(*a, **k):
+        real_record(*a, **k)
+        raise KeyboardInterrupt                                         # the process dies here
+    monkeypatch.setattr(svc.ledger, "record_trades", killed_after_commit)
+    monkeypatch.setattr(jobs, "save_state", lambda state: None)        # so nothing is saved
     svc.pos = 7
-    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
-    assert any("from the 2026-11-09 alert" in n for n in load_state()["last_report"]["notes"])
+    with pytest.raises(KeyboardInterrupt):
+        jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    monkeypatch.setattr(svc.ledger, "record_trades", real_record)
+    monkeypatch.setattr(jobs, "save_state", real_save)
+    assert load_state()["pending_fills"]["alert_session"] == "2026-11-09"   # as before
+    jobs.run_daily(svc, now=et("2026-11-11 16:45"))                   # the restart
+    assert _auto_days(svc) == ["2026-11-10", "2026-11-11"]
+    assert svc.ledger._conn.execute("SELECT COUNT(*) FROM trades WHERE source = 'auto'"
+                                    " AND executed_at = '2026-11-10'").fetchone()[0] == 2
     svc.ledger.close()

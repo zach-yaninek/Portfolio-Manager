@@ -23,6 +23,7 @@ never surprise-fit or hit Yahoo).
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import date, datetime, time, timedelta
@@ -48,7 +49,8 @@ ERROR_EMAIL_INTERVAL = timedelta(hours=20)
 CATCH_UP_MINUTES = 20
 NON_TRADE_EMAIL_TTL = timedelta(days=2)    # check-ins, regime notes, problem reports
 STALE_CLOSE_ALERT = timedelta(hours=14)    # close still missing next morning -> tell user
-AUTO_RECORD_PATIENCE = pd.Timedelta(days=10)   # wait this long for a fill session's closes
+AUTO_RECORD_PATIENCE = pd.Timedelta(days=5)   # wait this long for a fill session's closes
+                                              # (decisions wait with it)
 
 
 def _now(now: datetime | None = None) -> datetime:
@@ -257,10 +259,14 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
     done = []
     while (pending := state.get("pending_fills")) and session > pending["alert_session"]:
         queue = state.get("queued_fills", [])
-        if not auto_record_enabled(services):   # switched off: armed batches are dropped
+        if not auto_record_enabled(services):   # off: armed batches are dropped, quietly —
+            # but a batch the page still says is waiting gets that line replaced
+            waiting = {r["alert_session"] for r in state.get("last_auto_records", [])
+                       if r.get("waiting")}
             for b in [pending, *queue]:
-                _remember(state, done,
-                          _outcome(state, b["alert_session"], skipped="auto-record is off"))
+                if b["alert_session"] in waiting:
+                    _remember(state, done,
+                              _outcome(state, b["alert_session"], skipped="auto-record is off"))
             state.pop("pending_fills")
             state.pop("queued_fills", None)
             break
@@ -279,6 +285,17 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
         else:
             state.pop("pending_fills")
     return done
+
+
+def _booked_key(alert: str) -> str:
+    """The ledger setting that says auto-record booked this alert's fills —
+    written in the booking's own transaction."""
+    return f"auto_record_booked:{alert}"
+
+
+def _left_to_you(outcome: dict) -> bool:
+    """A batch auto-record didn't book, which you may have to enter yourself."""
+    return bool(outcome.get("skipped")) and outcome["skipped"] != "auto-record is off"
 
 
 def _remember(state: dict, done: list, info: dict) -> None:
@@ -317,6 +334,18 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     def outcome(**info) -> dict:
         return _outcome(state, alert, **info)
 
+    mark = services.ledger.get_setting(_booked_key(alert))
+    if mark:
+        # an earlier run booked it and stopped before saving that it had: its
+        # identity was committed with the fills, so that version bump is
+        # auto-record's own, not a fill entered by hand
+        mark = json.loads(mark)
+        for later in queue:
+            if later.get("ledger_version") == version:
+                later["ledger_version"] = mark["version"]
+        state["last_auto_record"] = {"alert_session": alert, "fill_session": mark["day"],
+                                     "count": mark["count"]}
+        return state["last_auto_record"]
     if (services.ledger.has_trades_after(alert)
             or (version is not None and services.ledger.trades_version() != version)):
         return outcome(skipped="fills were recorded by hand")
@@ -360,8 +389,10 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
         # a fill entered by hand meanwhile makes it stand down (not book twice);
         # cash edited meanwhile makes it re-plan the buys it can afford
         try:
-            services.ledger.record_trades(rows, source="auto", cash_delta=delta,
-                                          expected_version=seen, expected_cash=cash)
+            services.ledger.record_trades(
+                rows, source="auto", cash_delta=delta, expected_version=seen,
+                expected_cash=cash, settings={_booked_key(alert): json.dumps(
+                    {"version": seen + len(rows), "count": len(rows), "day": day})})
             break
         except CashChanged:
             continue
@@ -500,7 +531,20 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                     "missing": missing_models}
         attention: list[str] = []
         if not preview:
-            _auto_record_fills(services, state, session)
+            settled = _auto_record_fills(services, state, session)
+            waiting = next((o for o in settled if o.get("waiting")), None)
+            if waiting:
+                # orders sized on a ledger missing fills you made would repeat
+                # them: the decision waits for auto-record to book them (or to
+                # give up and leave them to you)
+                _closing_data_overdue(
+                    state, expected, now, may_send,
+                    f"the decision waits for auto-record to book the "
+                    f"{waiting['alert_session']} alert's fills ({waiting['waiting']})",
+                    what="auto-record")
+                return {"status": "awaiting_fills", "session": session,
+                        "alert_session": waiting["alert_session"],
+                        "waiting": waiting["waiting"]}
         # what "recorded since this alert" is measured from: read before the
         # report is computed, so a trade entered meanwhile counts as after it
         version = services.ledger.trades_version()
@@ -516,17 +560,22 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         if not preview:   # every batch settled since the last report, once each
             outcomes = state.get("auto_record_unreported", [])
             if not recompute:   # a recompute is never emailed: the next report carries them
-                state.pop("auto_record_unreported", None)
+                # this report brings the rest to the dashboard; a batch left
+                # to you stays until an email carrying it goes out (below)
+                kept = [o for o in outcomes if _left_to_you(o)]
+                if kept:
+                    state["auto_record_unreported"] = kept
+                else:
+                    state.pop("auto_record_unreported", None)
             report.notes[:0] = list(dict.fromkeys(
                 n for n in map(_auto_record_note, outcomes) if n))
             stuck = services.stuck_prices()
             report.notes += [f"{sym}: {why}." for sym, why in sorted(stuck.items())]
             # what you must act on — a batch left to you, prices the cache
             # can't take on its own — is emailed once, even on a quiet day
-            attention = sorted(
-                {f"auto-record:{o['alert_session']}" for o in outcomes
-                 if o.get("skipped") and o["skipped"] != "auto-record is off"}
-                | {f"prices:{sym}" for sym in stuck})
+            attention = sorted({f"auto-record:{o['alert_session']}"
+                                for o in outcomes if _left_to_you(o)}
+                               | {f"prices:{sym}" for sym in stuck})
     except Exception as exc:
         log.exception("daily job failed")
         _record_failure(state, "daily update", exc, now, may_send)
@@ -581,6 +630,9 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             _mark_email(state, state["pending_email"], "queued")
         if emailed or queued:
             told = attention
+            state.pop("auto_record_unreported", None)   # what needed you went with it
+    if not may_send and not recompute:   # no email to wait for: the dashboard told you
+        state.pop("auto_record_unreported", None)
     if told:
         state["emailed_attention"] = told
     else:

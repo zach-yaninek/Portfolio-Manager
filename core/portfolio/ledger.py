@@ -199,6 +199,20 @@ def _day_of(value) -> str | None:
     return stamp[:10] if stamp else None
 
 
+def _replay_key(row) -> tuple:
+    """Where a recorded trade falls in a replay: by day, then by time where it
+    is known. An untimed trade can't be placed among timed ones, so a buy
+    without a time opens its day and a sale without one closes it (FIFO then
+    can't go short, and a sale still takes the oldest lots), ties by id."""
+    stamp = _stored_when(row["executed_at"]) or ""
+    clock = stamp[11:]
+    if clock:
+        slot = (1, clock, row["side"] != "buy")
+    else:
+        slot = (0 if row["side"] == "buy" else 2, "", False)
+    return (stamp[:10], slot, row["id"])
+
+
 def _clean_trade(symbol, side, quantity, price, executed_at) -> tuple:
     """One trade row validated and normalized (raises ValueError saying why)."""
     if symbol is None or (not isinstance(symbol, str) and pd.isna(symbol)) \
@@ -271,6 +285,37 @@ class Ledger:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        self._normalize_stored_dates()
+
+    _ODD_DATES = (("trades", "executed_at"), ("lots", "opened_at"),
+                  ("realized", "opened_at"), ("realized", "closed_at"))
+
+    def _normalize_stored_dates(self) -> None:
+        """Rewrite, once and in one transaction, dates older versions stored
+        as given (2/20/2026, 11/10/2026 3:30 PM) in ISO. SQLite's date() can't
+        read them, so a Robinhood import's replaced range, "anything recorded
+        after this alert" and FIFO's lot order all missed or misplaced them.
+        The trades are the same trades: their change counter doesn't move."""
+        def odd():
+            return [(table, column, r["id"], r["value"])
+                    for table, column in self._ODD_DATES
+                    for r in self._conn.execute(
+                        f"SELECT id, {column} AS value FROM {table}"   # fixed names, not input
+                        f" WHERE {column} IS NOT NULL AND date({column}) IS NULL")]
+        if not odd():
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table, column, row_id, value in odd():   # again, under the write lock
+                stamp = _stored_when(value)
+                if stamp is not None:
+                    self._conn.execute(
+                        f"UPDATE {table} SET {column} = ? WHERE id = ?",
+                        (stamp, row_id))
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
 
     @_serialized
     def close(self) -> None:
@@ -297,7 +342,8 @@ class Ledger:
     @_serialized
     def record_trades(self, rows, source: str = "manual", cash_delta: float | None = None,
                       expected_version: int | None = None,
-                      expected_cash: float | None = None) -> list[int]:
+                      expected_cash: float | None = None,
+                      settings: dict[str, str] | None = None) -> list[int]:
         """Record several trades, in the given order, as one transaction: all
         of them or — if any is rejected, e.g. an oversell — none.
 
@@ -309,7 +355,9 @@ class Ledger:
         update nor book the same fills twice. ``expected_cash`` refuses
         (CashChanged) if cash moved since a plan was funded from it. Trades
         dated before existing ones are placed by replaying FIFO over the whole
-        history (a historical oversell is refused).
+        history (a historical oversell is refused). ``settings`` are written in
+        the same transaction (what booked these, for recovery after a crash).
+        Each recorded trade advances the change counter by one.
         """
         if not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -324,6 +372,8 @@ class Ledger:
             if cash_delta is not None:
                 cash = max(self.cash + float(cash_delta), 0.0)
                 self._write_setting("cash", repr(cash))
+            for key, value in (settings or {}).items():
+                self._write_setting(key, value)
         except Exception:
             self._conn.rollback()
             raise
@@ -387,7 +437,7 @@ class Ledger:
         rows = [r for r in self._conn.execute(
             "SELECT id, symbol, side, quantity, executed_at FROM trades").fetchall()
             if r["id"] not in without]
-        rows.sort(key=lambda r: (_day_of(r["executed_at"]) or "", r["side"] != "buy", r["id"]))
+        rows.sort(key=_replay_key)
         held: dict[str, float] = {}
         for r in rows:
             have = held.get(r["symbol"], 0.0)
@@ -471,6 +521,8 @@ class Ledger:
         missing = required - set(frame.columns)
         if missing:
             raise ValueError(f"missing columns: {sorted(missing)}")
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
             removed = self._conn.execute(
                 "DELETE FROM trades WHERE date(executed_at) BETWEEN date(?) AND date(?)",
@@ -515,11 +567,8 @@ class Ledger:
         self._conn.execute("DELETE FROM realized")
         rows = self._conn.execute(
             "SELECT id, symbol, side, quantity, price, executed_at FROM trades").fetchall()
-        # in date order — read here, so a date stored before dates were
-        # normalized (2/20/2026) still sorts as its day — and within a day buys
-        # first: FIFO then can't go short, and a sell still consumes the oldest
-        # lots (same result as true intraday order)
-        rows.sort(key=lambda r: (_day_of(r["executed_at"]) or "", r["side"] != "buy", r["id"]))
+        # in execution order: by day, by time where it is known (see _replay_key)
+        rows.sort(key=_replay_key)
         for r in rows:
             # lots and realized P&L are dated with the normalized stamp: FIFO
             # orders lots by it, and a raw 3/5/2026 would sort before 2026-...
@@ -573,24 +622,30 @@ class Ledger:
         trades are unknown, so realized P&L on synced sells is approximate.
         Sells are recorded before buys. Returns the adjustments made.
         """
-        current = self.positions().set_index("symbol")["quantity"].to_dict()
         wanted = {s.upper(): float(q) for s, q in targets.items()}
         if any(q < 0 for q in wanted.values()):
             raise ValueError("share counts cannot be negative")
-        deltas = {s: wanted.get(s, 0.0) - current.get(s, 0.0)
-                  for s in set(current) | set(wanted)}
-        deltas = {s: d for s, d in deltas.items() if abs(d) > 1e-6}
-        missing = [s for s in deltas if not prices.get(s) or prices[s] <= 0]
-        if missing:
-            raise ValueError(f"no price for {sorted(missing)}")
-        made = []
+        # the write lock before reading the positions it reconciles: another
+        # process's fill can't land between the read and the adjustments
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:  # all adjustments or none
+            current = self.positions().set_index("symbol")["quantity"].to_dict()
+            deltas = {s: wanted.get(s, 0.0) - current.get(s, 0.0)
+                      for s in set(current) | set(wanted)}
+            deltas = {s: d for s, d in deltas.items() if abs(d) > 1e-6}
+            missing = [s for s in deltas if not prices.get(s) or prices[s] <= 0]
+            if missing:
+                raise ValueError(f"no price for {sorted(missing)}")
+            made = []
             for sym, delta in sorted(deltas.items(), key=lambda kv: kv[1] > 0):
                 side = "buy" if delta > 0 else "sell"
                 qty = min(abs(delta), current.get(sym, 0.0)) if side == "sell" else delta
-                self._insert_trade(sym, side, qty, float(prices[sym]), executed_at, "sync")
                 made.append({"symbol": sym, "side": side, "quantity": qty,
                              "price": float(prices[sym])})
+            # placed like any fill (a sync dated before recorded trades replays)
+            self._insert_rows([(m["symbol"], m["side"], m["quantity"], m["price"], executed_at)
+                               for m in made], "sync")
         except Exception:
             self._conn.rollback()
             raise
@@ -617,7 +672,10 @@ class Ledger:
                                  f"{r.executed_at}): {exc}. Nothing was imported.") from exc
         rows.sort(key=lambda row: (row[4], row[1] != "buy"))
         # all or nothing: a bad row must not leave the rows before it booked
-        # (re-importing the corrected file would then double count them)
+        # (re-importing the corrected file would then double count them); and
+        # the write lock before _insert_rows reads what it appends after
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
             self._insert_rows(rows, source)
         except (ValueError, sqlite3.IntegrityError) as exc:

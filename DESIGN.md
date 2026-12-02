@@ -334,8 +334,12 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   close, and hold every cached final date in between (a few isolated bars the
   provider dropped aside, never a run of sessions) — or the old coherent series is
   kept and the download retried: a short or gappy provider response can't erase
-  years. Meanwhile the symbol gets no new closes, so a decision that needs it
-  waits as long as the provider keeps printing it (one short or failed download
+  years. Re-fetched rows are appended only when they overlap a cached final close
+  (nothing else can show they are on the cached basis): a response with only newer
+  bars is never appended, and never counts as the provider agreeing again.
+  Meanwhile — a refusal, or a full download that came back short or empty — the
+  symbol gets no new closes, so a decision that needs it waits as long as the
+  provider keeps printing it (one short or failed download
   doesn't release it; a symbol the provider stopped printing for the halted rule's
   whole window falls back to that rule), and the problem email says why. A provider whose history
   really changed keeps serving the identical history (same start, same runs of
@@ -749,13 +753,18 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   fill prices — booked in one transaction that first re-checks the ledger, so a fill
   entered by hand meanwhile makes it stand down instead of booking twice, and cash
   edited meanwhile makes it re-plan the buys it can afford. It books all of an
-  alert's legs or none: if a fill-day close is missing it waits for it (up to ten
+  alert's legs or none: if a fill-day close is missing it waits for it (up to five
   days) rather than book half a rebalance, and says so on the Execution page and in
-  the next email. A newer alert's fills queue behind a waiting batch and are booked
-  after it, in the order they were traded. Every batch it books, skips or stands
+  the next email. The next decision waits with it — orders sized on a ledger
+  missing fills you made would repeat them — until the batch is booked or left to
+  you. A newer alert's fills (one already sent) queue behind a waiting batch and
+  are booked after it, in the order they were traded. A booking commits which
+  alert it booked together with the fills, so a restart after a crash recognizes
+  it instead of taking it for a fill entered by hand. Every batch it books, skips or stands
   down for is noted in the next report and listed on the Execution page (which
   doesn't pre-select orders auto-record is set to book), and one it leaves to you
-  is emailed, even on a quiet day. *Record as
+  is emailed, even on a quiet day — kept pending until an email carrying it is
+  sent or queued. *Record as
   executed* books the fills the Execution page shows — the last alert's orders, the
   same ones the email carried, editable — all or nothing, dated the session they were
   for (editable), with cash moved inside the same transaction, and refused if the
@@ -768,8 +777,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   YYYYMMDD, a US date (a spreadsheet's 2/20/2026 or 2-20-26 is Feb 20) or one with
   a month name and a year; a day-first, dotted or year-less date (even one with a
   time) is refused rather than guessed. So every date comparison and replay puts them in the right order.
-  Rows stored before dates were normalized are read as the old code read them, and
-  while any remains, every fill is placed by a replay that dates lots in ISO.
+  Dates older versions stored as given are rewritten in ISO once, when the ledger
+  opens (in one transaction), so a Robinhood import's replaced range and every
+  date comparison see them. A replay orders fills by day and, where it is known,
+  by time; a fill without a time is placed at its day's start if a buy and at its
+  end if a sale. Every write that plans against the ledger (fills, imports, a
+  sync) takes the write lock before it reads.
   Those orders stay on the page after quieter closes until they're recorded or a
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, expired, or recomputed and not emailed).

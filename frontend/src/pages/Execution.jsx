@@ -6,6 +6,8 @@ const RECOMPUTE_MSG = {
   no_new_bar: (r) => `The ${r.expected} close isn't final yet, so there is nothing new to ` +
     "compute; it is retried automatically.",
   incomplete_closes: (r) => `Waiting for final closes: ${(r.missing ?? []).join(", ")}.`,
+  awaiting_fills: (r) => `Waiting for auto-record to book the ${r.alert_session} alert's ` +
+    `fills (${r.waiting}); the signal follows once they're in.`,
   models_not_ready: (r) => "Regime models are still being fitted" +
     (r.missing?.length ? ` (${r.missing.join(", ")})` : "") + "; try again in a few minutes.",
   error: (r) => `Failed: ${r.error}`,

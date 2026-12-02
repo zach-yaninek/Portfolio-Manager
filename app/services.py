@@ -101,7 +101,9 @@ def _refusal(entry: dict) -> str:
     if entry.get("manual"):
         return (f"{text}; if that history really changed, delete {PRICES_PATH} to download "
                 "every series afresh")
-    return f"{text} until the provider has served it unchanged for a day"
+    if entry.get("shape"):
+        return f"{text} until the provider has served it unchanged for a day"
+    return f"{text} until a full download comes back complete"
 
 
 class Services:

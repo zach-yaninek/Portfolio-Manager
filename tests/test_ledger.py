@@ -501,3 +501,74 @@ def test_a_backdated_buy_on_an_out_of_order_history_blames_that_history():
     with pytest.raises(ValueError, match="recorded out of order"):
         led.record_trade("SPY", "buy", 2, 99.0, "2026-03-06")
     led.close()
+
+
+def test_a_replay_orders_timed_fills_by_their_time():
+    """Review (P1): a replay ordered a day's fills buys-first even when both
+    had times, so a 10 a.m. sale was booked against a lot opened at 11 a.m.,
+    and an earlier timed sale entered later moved gains between tax terms."""
+    led = Ledger(":memory:")
+    led.record_trades([("SPY", "buy", 1, 100.0, "2026-11-10T11:00:00")])
+    with pytest.raises(ValueError, match="exceeds open position"):
+        led.record_trades([("SPY", "sell", 1, 110.0, "2026-11-10T10:00:00")])
+    led.close()
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, "2024-01-02")              # long-term by now
+    led.record_trade("SPY", "buy", 1, 150.0, "2026-11-02")              # short-term
+    led.record_trade("SPY", "sell", 1, 200.0, "2026-11-10T15:00:00")
+    led.record_trade("SPY", "sell", 1, 180.0, "2026-11-10T10:00:00")    # earlier, entered later
+    by_term = led.realized_pnl().groupby("term")["pnl"].sum()
+    assert by_term["long"] == pytest.approx(80.0)                       # 10:00 took the 2024 lot
+    assert by_term["short"] == pytest.approx(50.0)
+    led.close()
+
+
+def test_a_robinhood_import_replaces_fills_stored_with_old_dates(tmp_path):
+    """Review (P1): a fill stored by older code as 11/10/2026 was outside the
+    replaced range (SQLite's date() can't read it), so importing the same fill
+    doubled the position."""
+    import sqlite3
+    path = tmp_path / "ledger.sqlite"
+    Ledger(path).close()
+    raw = sqlite3.connect(path)
+    raw.execute("INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
+                " VALUES ('SPY', 'buy', 2, 600.0, '11/10/2026', 'manual')")
+    raw.execute("INSERT INTO lots (trade_id, symbol, quantity_open, quantity_remaining, price,"
+                " opened_at) VALUES (1, 'SPY', 2, 2, 600.0, '11/10/2026')")
+    raw.commit()
+    raw.close()
+    led = Ledger(path)                                                   # opened by this version
+    assert [r[0] for r in led._conn.execute("SELECT executed_at FROM trades")] == ["2026-11-10"]
+    assert led.trades_version() == 0                                     # the same trades
+    frame = pd.DataFrame([{"symbol": "SPY", "side": "buy", "quantity": 2, "price": 600.0,
+                           "executed_at": "2026-11-10"}])
+    assert led.replace_trades(frame, "2026-11-10", "2026-11-10")["replaced"] == 1
+    assert led.position_quantity("SPY") == 2
+    led.close()
+
+
+def test_an_import_takes_the_write_lock_before_it_plans(tmp_path, monkeypatch):
+    """Review (P2): the import read the latest trade before taking the write
+    lock, so another process's newer fill could land in between and the
+    import would append after a history it never saw."""
+    import sqlite3
+    path = tmp_path / "ledger.sqlite"
+    led = Ledger(path)
+    led.record_trade("SPY", "buy", 1, 100.0, "2026-01-05")
+    real, blocked = led._latest_stamp, []
+
+    def another_process_writes_meanwhile():
+        other = sqlite3.connect(path, timeout=0.1)
+        try:
+            other.execute("INSERT INTO settings (key, value) VALUES ('x', '1')")
+            other.commit()
+        except sqlite3.OperationalError:
+            blocked.append(True)
+        finally:
+            other.close()
+        return real()
+    monkeypatch.setattr(led, "_latest_stamp", another_process_writes_meanwhile)
+    led.import_trades(pd.DataFrame([{"symbol": "SPY", "side": "sell", "quantity": 1,
+                                     "price": 120.0, "executed_at": "2026-01-08"}]))
+    assert blocked == [True]
+    led.close()

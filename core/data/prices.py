@@ -217,7 +217,12 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
         first, last, newest = rows["date"].min(), rows["date"].max(), cached["date"].max()
         if last < newest:
             # short at the end: the cache doesn't move while this is refused,
-            # so a later download reaches it — never accepted as is
+            # so a later download reaches it — never accepted as is. Still a
+            # refusal: the decision waits for the symbol meanwhile
+            entry = memory.setdefault(sym, {
+                "problem": f"ends {last.date()}, before the newest cached close {newest.date()}",
+                "manual": False})
+            entry["last"] = max(str(entry.get("last", "")), str(last.date()))
             log.warning("full history for %s ends %s, before the newest cached close %s: "
                         "keeping the cache, will retry", sym, last.date(), newest.date())
             continue
@@ -242,14 +247,14 @@ def _covering(replacement: pd.DataFrame, cache: pd.DataFrame, memory: dict) -> p
             ",".join(d.strftime("%Y-%m-%d") for d in runs).encode()).hexdigest()[:12]
         seen = memory.get(sym)
         grown_from = (seen or {}).get("grown_from", (seen or {}).get("last", ""))
-        if (seen and seen["shape"] == shape and str(last.date()) > grown_from
+        if (seen and seen.get("shape") == shape and str(last.date()) > grown_from
                 and now - pd.Timestamp(seen["since"]) >= PERSISTENT_AFTER and not manual):
             log.warning("full history for %s %s, as it has since %s: accepting the "
                         "provider's history", sym, problem, seen["since"][:16])
             keep.append(sym)
             memory.pop(sym)
             continue
-        if not seen or seen["shape"] != shape:
+        if not seen or seen.get("shape") != shape:
             memory[sym] = {"shape": shape, "since": now.isoformat(),
                            "grown_from": str(last.date())}
         if manual:
@@ -269,6 +274,17 @@ def refused_histories(cache_path: Path) -> dict[str, dict]:
     (``problem``), the provider's newest bar (``last``) and whether only
     rebuilding the cache can resolve it (``manual``)."""
     return _read_memory(cache_path)
+
+
+def _unchecked(cache: pd.DataFrame, fresh: pd.DataFrame) -> set[str]:
+    """Symbols whose re-fetched rows share no date with a cached final close:
+    nothing to check the provider's basis against (a symbol with no final
+    close cached yet has nothing to check, and is fine)."""
+    if fresh.empty or cache.empty:
+        return set()
+    final = cache[final_mask(cache).to_numpy()]
+    both = final[["date", "symbol"]].merge(fresh[["date", "symbol"]], on=["date", "symbol"])
+    return (set(fresh["symbol"]) & set(final["symbol"])) - set(both["symbol"])
 
 
 def _in_runs(flags) -> list[bool]:
@@ -341,6 +357,8 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
             log.warning("re-downloading full history for %s (cached before fetch stamps)",
                         ", ".join(sorted(legacy & set(symbols))))
         replacements = [_stamped(fetch_history(full))] if full else []
+        requested = set(full) & present        # full downloads that must replace rows
+        newest_bar: dict[str, pd.Timestamp] = {}   # the provider's newest bar, by symbol
         fresh = pd.DataFrame()
         if incremental:
             # re-fetch from before each symbol's newest *final* close: a missing
@@ -355,19 +373,38 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
             if start < now_et.normalize().tz_localize(None) or now_et.hour >= 16:
                 fresh = _stamped(fetch_history(
                     incremental, start=(start - OVERLAP).strftime("%Y-%m-%d")))
+                if len(fresh):
+                    newest_bar = fresh.groupby("symbol")["date"].max().to_dict()
+                # rows with no cached final close to compare against could sit
+                # on another basis (a dividend, a split): never appended
+                unchecked = _unchecked(cache, fresh)
+                if unchecked:
+                    log.warning("no cached close to check %s's new rows against: not "
+                                "appending them, will retry", ", ".join(sorted(unchecked)))
+                    fresh = fresh[~fresh["symbol"].isin(unchecked)]
                 changed = _changed_history(cache, fresh)
                 for sym in set(fresh["symbol"]) - set(changed):
-                    memory.pop(sym, None)       # the provider agrees with the cache again
-                if changed:
-                    log.info("history changed for %s (dividend, split or correction): "
-                             "downloading it afresh", ", ".join(changed))
-                    replacements.append(_stamped(fetch_history(changed)))
+                    memory.pop(sym, None)       # checked: the provider agrees with the cache
+                # one that couldn't be checked gets the guarded full download too
+                again = sorted(set(changed) | unchecked)
+                if again:
+                    if changed:
+                        log.info("history changed for %s (dividend, split or correction): "
+                                 "downloading it afresh", ", ".join(changed))
+                    replacements.append(_stamped(fetch_history(again)))
+                    requested |= set(again)
                     # until a full download lands, keep the old rows as they
                     # are: never append the new basis onto the old one
                     fresh = fresh[~fresh["symbol"].isin(changed)]
         replacements = [_covering(r, cache, memory) for r in replacements]
         replaced = set().union(*(set(r["symbol"]) for r in replacements)) if replacements \
             else set()
+        for sym in requested - replaced:
+            # refused, short, or empty: the symbol is held at its cached rows,
+            # so the decision waits for it while the provider still prints it
+            entry = memory.setdefault(sym, {"problem": "came back empty", "manual": False})
+            if sym in newest_bar:
+                entry["last"] = max(str(entry.get("last", "")), str(newest_bar[sym].date()))
         frames = [cache[~cache["symbol"].isin(replaced)], fresh, *replacements]
         merged = pd.concat([f for f in frames if not f.empty], ignore_index=True)
 

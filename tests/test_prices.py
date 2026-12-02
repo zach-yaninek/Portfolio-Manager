@@ -200,7 +200,9 @@ def test_a_missing_final_close_is_fetched_even_with_todays_partial_cached(
     wed_11 = _ts("2026-11-25 11:00")
     monkeypatch.setattr(prices.pd.Timestamp, "now", classmethod(
         lambda cls, tz=None: wed_11.tz_convert(tz) if tz else wed_11.tz_localize(None)))
-    calls = _provider(monkeypatch, _rows(["2026-11-24"], [101.5], "2026-11-25 16:00"))
+    # the re-fetched window, from before the newest final close (it overlaps it)
+    calls = _provider(monkeypatch, _rows(["2026-11-23", "2026-11-24"], [100.0, 101.5],
+                                         "2026-11-25 16:00"))
     prices.update_price_cache(["BIL"], cache)
     assert calls and calls[0] is not None                             # it asked
     assert prices.load_close_prices(cache, final_only=True, now=wed_11)["BIL"].tolist() \
@@ -438,3 +440,46 @@ def test_a_rebuilt_cache_forgets_refusals_and_dropped_symbols_are_pruned(
     memory.write_text(json.dumps({"GONE": entry}))
     prices.update_price_cache(["BIL"], cache)                          # GONE isn't refreshed
     assert prices.refused_histories(cache) == {}
+
+
+def test_a_response_without_an_overlapping_close_never_clears_a_refusal(
+        tmp_path, monkeypatch):
+    """Review (P1): after a refused re-based history, a response holding only
+    a newer bar ($90 against the cached $100) was appended and cleared the
+    refusal: a false -10% day."""
+    days = pd.bdate_range("2008-01-02", "2026-11-20")
+    refresh, cache = _refusing_provider(monkeypatch, tmp_path, "bil", days,
+                                        lambda until: pd.bdate_range("2010-01-04", until))
+    assert len(refresh(0, "2026-11-25")) == len(days)                  # refused
+    rebased = pd.bdate_range("2010-01-04", "2026-11-30")
+    only_newer = _rows(["2026-11-30"], [90.0], "2026-11-30 22:00")
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None: only_newer
+                        if start is not None else _rows(rebased, [90.0] * len(rebased),
+                                                        "2026-11-30 22:00"))
+    prices.update_price_cache(["BIL"], cache)
+    kept = pd.read_parquet(cache)
+    assert len(kept) == len(days) and kept["close"].eq(100.0).all()   # nothing appended
+    assert "BIL" in prices.refused_histories(cache)                    # still refused
+
+
+def test_an_empty_or_short_full_download_still_holds_the_decision(tmp_path, monkeypatch):
+    """Review (P2): a full download that came back empty, or ended before the
+    cached close, recorded no refusal, so the frozen symbol was soon taken for
+    a halted one and decisions went ahead without it."""
+    cache = tmp_path / "prices.parquet"
+    days = pd.bdate_range("2026-01-02", "2026-11-20")
+    _rows(days, [100.0] * len(days), "2026-11-21 00:00").to_parquet(cache)
+    window = pd.bdate_range("2026-11-09", "2026-11-25")
+    revised = _rows(window, [99.0] * len(window), "2026-11-25 22:00")   # a dividend re-basis
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None:
+                        revised if start else revised.iloc[0:0])        # full: empty
+    prices.update_price_cache(["BIL"], cache)
+    entry = prices.refused_histories(cache)["BIL"]
+    assert entry["last"] == "2026-11-25" and entry["manual"] is False   # the provider's newest
+    short = pd.bdate_range("2026-01-02", "2026-11-13")
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None:
+                        revised if start else _rows(short, [99.0] * len(short),
+                                                    "2026-11-25 22:00"))  # full: ends early
+    prices.update_price_cache(["BIL"], cache)
+    assert prices.refused_histories(cache)["BIL"]["last"] == "2026-11-25"
+    assert pd.read_parquet(cache)["date"].max() == days[-1]           # held as it was
