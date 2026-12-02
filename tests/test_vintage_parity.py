@@ -69,14 +69,17 @@ def test_live_paths_equal_the_backtest_paths(monkeypatch, tmp_path):
         pd.testing.assert_frame_equal(live._asset_probs(sym), bt_assets[sym],
                                       check_freq=False)
     # yearly vintages: one per Jan 1 with 750+ days of history before it
-    assert sorted(p.name for p in (tmp_path / "models" / "vintages" / "AAA").glob("*.joblib")) \
-        == ["2011-01-01.joblib", "2012-01-01.joblib"]
+    # (named for the training data they were fitted on: <boundary>.<fingerprint>)
+    assert sorted(p.name.split(".")[0] for p in
+                  (tmp_path / "models" / "vintages" / "AAA").glob("*.joblib")) \
+        == ["2011-01-01", "2012-01-01"]
 
     # inference never fits: a second process reading the same store gets the
     # same paths from disk, and a missing vintage means "not ready", not a refit
     again = Services()
     pd.testing.assert_frame_equal(again._market_probs(), bt_market, check_freq=False)
-    (tmp_path / "models" / "vintages" / "AAA" / "2012-01-01.joblib").unlink()
+    for f in (tmp_path / "models" / "vintages" / "AAA").glob("2012-01-01.*.joblib"):
+        f.unlink()
     again.invalidate()
     assert again._asset_probs("AAA") is None
     assert "AAA" not in again.model_symbols()

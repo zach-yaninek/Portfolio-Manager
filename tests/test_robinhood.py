@@ -177,3 +177,12 @@ def test_rejects_a_record_cut_off_between_quoted_fields():
     cut = '"11/10/2026","11/10/2026","11/11/2026","SPY"\n'
     with pytest.raises(ValueError, match="expected 9 fields, found 4"):
         parse_activity((H + TLT + cut + FOOT).encode())
+
+
+def test_rejects_a_dated_row_without_a_transaction_code():
+    """Review round 5 (P1): a complete nine-field SPY row with a blank code
+    was neither a trade nor activity, but its date widened the replaced range
+    and erased two recorded SPY shares."""
+    uncoded = '"11/10/2026","11/10/2026","11/11/2026","SPY","SPDR","","2","$600.00","($1,200.00)"\n'
+    with pytest.raises(ValueError, match="no transaction code"):
+        parse_activity((H + TLT + uncoded + FOOT).encode())

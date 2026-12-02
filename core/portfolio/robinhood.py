@@ -114,10 +114,15 @@ def parse_activity(raw: bytes) -> tuple[pd.DataFrame, dict]:
     bad = (trades["executed_at"].isna() | trades["symbol"].eq("")
            | trades["quantity"].isna() | trades["price"].isna()
            | (trades["quantity"] <= 0) | (trades["price"] < 0))
-    if bad.any() or malformed:
+    # a dated row without a transaction code is neither a trade nor other
+    # activity, yet its date would widen the range the import replaces
+    uncoded = frame[(dates.notna() & codes.eq("")).to_numpy()]
+    if bad.any() or malformed or len(uncoded):
         problems = [f"{r['Activity Date']} {r['Trans Code']} {r['Instrument']} "
                     f"qty={r['Quantity']!s} price={r['Price']!s}"
                     for _, r in sub[bad.to_numpy()].fillna("").iterrows()]
+        problems += [f"{r['Activity Date']} (no transaction code) {r['Instrument']}"
+                     for _, r in uncoded.fillna("").iterrows()]
         problems += [f"unparseable line: {m}" for m in malformed]
         raise ValueError(
             f"refusing to import: {len(problems)} trade row(s) could not be read, and "

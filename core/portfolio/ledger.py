@@ -86,6 +86,10 @@ class LedgerChanged(ValueError):
     request, or auto-record racing a fill entered by hand."""
 
 
+class CashChanged(LedgerChanged):
+    """Cash moved since the caller planned against it."""
+
+
 class OversellError(ValueError):
     """A sell beyond the open position (no shorting in v1)."""
 
@@ -169,17 +173,12 @@ class Ledger:
 
         Sells beyond the open position are rejected (no shorting in v1).
         """
-        try:
-            trade_id = self._insert_trade(symbol, side, quantity, price, executed_at, source)
-        except Exception:
-            self._conn.rollback()  # drop the half-applied insert
-            raise
-        self._conn.commit()
-        return trade_id
+        return self.record_trades([(symbol, side, quantity, price, executed_at)], source)[0]
 
     @_serialized
     def record_trades(self, rows, source: str = "manual", cash_delta: float | None = None,
-                      expected_version: int | None = None) -> list[int]:
+                      expected_version: int | None = None,
+                      expected_cash: float | None = None) -> list[int]:
         """Record several trades, in the given order, as one transaction: all
         of them or — if any is rejected, e.g. an oversell — none.
 
@@ -188,9 +187,11 @@ class Ledger:
         refuse if the trades changed since ``expected_version``
         (LedgerChanged) and move cash by ``cash_delta`` from its current
         value (floored at 0): concurrent submissions can neither lose a cash
-        update nor book the same fills twice.
+        update nor book the same fills twice. ``expected_cash`` refuses
+        (CashChanged) if cash moved since a plan was funded from it. Trades
+        dated on or before existing ones are placed by replaying FIFO over the
+        whole history (a historical oversell is refused).
         """
-        ids = []
         if not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -198,9 +199,9 @@ class Ledger:
                 raise LedgerChanged(
                     "trades were recorded since this was computed; reload and check "
                     "before recording again")
-            for symbol, side, quantity, price, executed_at in rows:
-                ids.append(self._insert_trade(symbol, side, float(quantity), float(price),
-                                              str(executed_at), source))
+            if expected_cash is not None and abs(self.cash - expected_cash) > 0.005:
+                raise CashChanged("cash changed since this was planned")
+            ids = self._insert_rows(rows, source)
             if cash_delta is not None:
                 cash = max(self.cash + float(cash_delta), 0.0)
                 self._write_setting("cash", repr(cash))
@@ -208,6 +209,30 @@ class Ledger:
             self._conn.rollback()
             raise
         self._conn.commit()
+        return ids
+
+    def _insert_rows(self, rows, source: str) -> list[int]:
+        """Insert trades inside the caller's transaction. Rows later than
+        every recorded trade extend FIFO incrementally; a row dated on or
+        before an existing trade (a backdated fill) is placed by replaying the
+        whole history in date order, so lots and realized P&L come out as if
+        it had been recorded on time."""
+        rows = [(str(s).upper(), side, float(q), float(p), str(at))
+                for s, side, q, p, at in rows]
+        latest = self._conn.execute(
+            "SELECT MAX(date(executed_at)) AS d FROM trades").fetchone()["d"]
+        if latest is None or all(at[:10] > latest for *_, at in rows):
+            return [self._insert_trade(*row, source) for row in rows]
+        ids = []
+        for symbol, side, quantity, price, executed_at in rows:
+            if quantity <= 0 or price < 0:
+                raise ValueError(f"invalid {side} of {quantity} {symbol} at {price}")
+            ids.append(self._conn.execute(
+                "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (symbol, side, quantity, price, executed_at, source)).lastrowid)
+            self._bump_trades_version()
+        self._replay()
         return ids
 
     def _insert_trade(self, symbol, side, quantity, price, executed_at, source) -> int:
@@ -401,14 +426,13 @@ class Ledger:
         ordered = frame.sort_values("executed_at")
         # all or nothing: a bad row must not leave the rows before it booked
         # (re-importing the corrected file would then double count them)
-        for n, row in enumerate(ordered.itertuples(index=False), start=1):
-            try:
-                self._insert_trade(row.symbol, row.side, float(row.quantity),
-                                   float(row.price), str(row.executed_at), source)
-            except (ValueError, sqlite3.IntegrityError) as exc:
-                self._conn.rollback()
-                raise ValueError(f"row {n} ({row.symbol} {row.side} {row.quantity} on "
-                                 f"{row.executed_at}): {exc}. Nothing was imported.") from exc
+        rows = [(r.symbol, r.side, r.quantity, r.price, r.executed_at)
+                for r in ordered.itertuples(index=False)]
+        try:
+            self._insert_rows(rows, source)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            self._conn.rollback()
+            raise ValueError(f"{exc}. Nothing was imported.") from exc
         self._conn.commit()
         return len(ordered)
 

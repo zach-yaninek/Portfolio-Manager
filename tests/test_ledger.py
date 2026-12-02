@@ -240,7 +240,7 @@ def test_plain_import_is_all_or_nothing():
     frame = pd.DataFrame({"symbol": ["SPY", "TLT", "IEF"], "side": ["buy", "buy", "sell"],
                           "quantity": [1.0, 2.0, 5.0], "price": [600.0, 80.0, 95.0],
                           "executed_at": ["2026-11-10", "2026-11-11", "2026-11-12"]})
-    with pytest.raises(ValueError, match="row 3 .*Nothing was imported"):
+    with pytest.raises(ValueError, match="IEF on 2026-11-12 .*Nothing was imported"):
         led.import_trades(frame)
     assert led.positions().empty and led.trades_version() == 0
     led.close()
@@ -296,4 +296,21 @@ def test_a_stale_version_books_nothing():
         led.record_trades([("SPY", "buy", 1, 400.0, "2026-11-10")], cash_delta=-400.0,
                           expected_version=seen)
     assert led.position_quantity("SPY") == 1 and led.cash == 0.0
+    led.close()
+
+
+def test_a_backdated_fill_is_placed_by_replaying_fifo():
+    """Review round 5: a Jan 5 buy recorded after a Jan 6 buy and a Jan 8 sale
+    left the sale's gain at $30 against the wrong lot; FIFO in date order
+    makes it $50, leaving the $100 lot open."""
+    led = Ledger(":memory:")
+    led.record_trade("SPY", "buy", 1, 100.0, "2026-01-06")
+    led.record_trade("SPY", "sell", 1, 130.0, "2026-01-08")
+    led.record_trades([("SPY", "buy", 1, 80.0, "2026-01-05")])
+    assert led.realized_pnl()["pnl"].sum() == pytest.approx(50.0)
+    pos = led.positions().set_index("symbol")
+    assert pos.loc["SPY", "quantity"] == 1 and pos.loc["SPY", "avg_cost"] == pytest.approx(100.0)
+    with pytest.raises(ValueError):                    # a backdated oversell is refused
+        led.record_trades([("SPY", "sell", 1, 90.0, "2026-01-04")])
+    assert led.realized_pnl()["pnl"].sum() == pytest.approx(50.0)
     led.close()

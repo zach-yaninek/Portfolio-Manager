@@ -99,13 +99,9 @@ class VintageStore:
         price history must refit it, as a backtest on that history would)."""
         if not self._check():
             return None
-        path = self.dir / f"{boundary.date()}.joblib"
+        path = self._model_path(boundary, trained_on)
         if not path.exists():
             return None
-        if trained_on is not None:
-            stamp = self.dir / f"{boundary.date()}.trained"
-            if not stamp.exists() or stamp.read_text() != trained_on:
-                return None
         try:
             return joblib.load(path)
         except Exception:  # corrupt, or pickled by an incompatible library version
@@ -123,10 +119,18 @@ class VintageStore:
         if not self._check():
             self.dir.mkdir(parents=True, exist_ok=True)
             _atomic_write(self.dir / "settings.txt", lambda p: p.write_text(self.key))
-        _atomic_write(self.dir / f"{boundary.date()}.joblib", lambda p: joblib.dump(model, p))
-        if trained_on is not None:   # written after the model: a crash in between reads stale
-            _atomic_write(self.dir / f"{boundary.date()}.trained",
-                          lambda p: p.write_text(trained_on))
+        path = self._model_path(boundary, trained_on)
+        # the fingerprint is part of the file name: one atomic publish, and a
+        # reader asking for other training data never sees this model
+        _atomic_write(path, lambda p: joblib.dump(model, p))
+        for old in [*self.dir.glob(f"{boundary.date()}.*.joblib"),
+                    self.dir / f"{boundary.date()}.joblib"]:
+            if old != path:
+                old.unlink(missing_ok=True)
+
+    def _model_path(self, boundary: pd.Timestamp, trained_on: str | None) -> Path:
+        return self.dir / (f"{boundary.date()}.joblib" if trained_on is None
+                           else f"{boundary.date()}.{trained_on}.joblib")
 
     def segment(self, boundary: pd.Timestamp, fingerprint: str) -> pd.DataFrame | None:
         if not self._check():

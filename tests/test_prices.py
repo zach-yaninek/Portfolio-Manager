@@ -231,3 +231,20 @@ def test_a_symbol_whose_migration_download_failed_stays_pending(tmp_path, monkey
     assert starts["BBB"] == [None, None]                              # full, then full again
     bbb = pd.read_parquet(cache).query("symbol == 'BBB'")
     assert bbb["close"].tolist() == [100.0, 100.0] and bbb["fetched_at"].notna().all()
+
+
+def test_a_truncated_full_history_never_replaces_the_cache(tmp_path, monkeypatch):
+    """Review round 5 (P1): after an overlap correction, a "full history"
+    response with only the latest 12 rows replaced years of cached prices."""
+    cache = tmp_path / "prices.parquet"
+    days = pd.bdate_range("2026-01-02", "2026-11-20")
+    _rows(days, [100.0] * len(days), "2026-11-21 00:00").to_parquet(cache)
+    window = pd.bdate_range("2026-11-09", "2026-11-25")
+    corrected = _rows(window, [105.0 if d == pd.Timestamp("2026-11-20") else 100.0
+                               for d in window], "2026-11-25 22:00")
+    monkeypatch.setattr(prices, "fetch_history", lambda symbols, start=None: corrected
+                        if start is None else corrected[corrected["date"] >= pd.Timestamp(start)])
+    prices.update_price_cache(["BIL"], cache)
+    kept = pd.read_parquet(cache)
+    assert kept["date"].min() == days[0] and len(kept) == len(days)   # nothing erased
+    assert kept["close"].eq(100.0).all()                              # old coherent series

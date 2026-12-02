@@ -164,6 +164,33 @@ def _changed_history(cache: pd.DataFrame, fresh: pd.DataFrame) -> list[str]:
     return sorted(both.loc[changed, "symbol"].unique())
 
 
+def _covering(replacement: pd.DataFrame, cache: pd.DataFrame) -> pd.DataFrame:
+    """The part of a full-history download that may replace the cache: only
+    symbols whose download spans their cached history (start and end within
+    ten days, no big holes). A truncated or gappy response for a symbol is
+    dropped — its old, coherent rows stay and the download is retried."""
+    if replacement.empty:
+        return replacement
+    keep = []
+    slack = pd.Timedelta(days=10)
+    for sym, rows in replacement.groupby("symbol"):
+        cached = cache[cache["symbol"] == sym]
+        if cached.empty:
+            keep.append(sym)
+            continue
+        first, last = rows["date"].min(), rows["date"].max()
+        span = cached[(cached["date"] >= first) & (cached["date"] <= last)]
+        if (first <= cached["date"].min() + slack and last >= cached["date"].max() - slack
+                and len(rows) >= 0.98 * len(span)):
+            keep.append(sym)
+        else:
+            log.warning("full history for %s covers %s..%s (%d rows) but the cache holds "
+                        "%s..%s (%d rows): keeping the cache, will retry", sym,
+                        first.date(), last.date(), len(rows), cached["date"].min().date(),
+                        cached["date"].max().date(), len(cached))
+    return replacement[replacement["symbol"].isin(keep)]
+
+
 def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
     cache = _read_cache(cache_path)
     if cache is None or cache.empty:
@@ -205,6 +232,7 @@ def _refresh(symbols: list[str], cache_path: Path) -> pd.DataFrame:
                     # until a full download lands, keep the old rows as they
                     # are: never append the new basis onto the old one
                     fresh = fresh[~fresh["symbol"].isin(changed)]
+        replacements = [_covering(r, cache) for r in replacements]
         replaced = set().union(*(set(r["symbol"]) for r in replacements)) if replacements \
             else set()
         frames = [cache[~cache["symbol"].isin(replaced)], fresh, *replacements]

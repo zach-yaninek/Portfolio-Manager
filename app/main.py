@@ -403,6 +403,9 @@ def latest_signal():
     """The saved signal — what the alert said — plus whether fills have been
     recorded since (any trade entered after the signal was computed, or dated
     after its session) and whether its email went out (or is queued)."""
+    # the version first: a fill recorded after this read makes the version this
+    # response hands the form stale (409), whatever the status below says
+    current = services.ledger.trades_version()
     state = load_state()
     report = state.get("last_report")
     if not report:
@@ -410,24 +413,26 @@ def latest_signal():
     meta = state.get("last_report_meta") or {
         "ledger_version": state.get("last_report_ledger_version")}  # older state files
     report = {**report, "email": meta.get("email"),
-              "recorded": _recorded_since(report["session"], meta.get("ledger_version"))}
+              "recorded": _recorded_since(report["session"], meta.get("ledger_version"),
+                                          current)}
     alert = state.get("last_alert")
     if alert:  # the last emailed orders, until recorded or replaced by a newer alert
         session = alert["report"]["session"]
         report["alert"] = {**alert["report"], "email": alert.get("email"),
-                           "recorded": _recorded_since(session, alert.get("ledger_version")),
+                           "recorded": _recorded_since(session, alert.get("ledger_version"),
+                                                       current),
                            # the session its orders were for: the fills' date
                            "execution_date": next_trading_day(
                                date.fromisoformat(session)).isoformat()}
     # what a fill form is filled against (Record as executed sends it back)
-    report["ledger_version"] = services.ledger.trades_version()
+    report["ledger_version"] = current
     return report
 
 
-def _recorded_since(session: str, version: int | None) -> bool:
+def _recorded_since(session: str, version: int | None, current: int) -> bool:
     """Any trade entered after the signal was computed, or dated after it."""
-    return bool(services.ledger.has_trades_after(session)
-                or (version is not None and services.ledger.trades_version() != version))
+    return bool((version is not None and current != version)
+                or services.ledger.has_trades_after(session))
 
 
 @app.post("/api/jobs/daily")

@@ -39,7 +39,7 @@ from app.signals import build_report, render_email, should_email
 from app.state import job_lock, load_state, save_state
 from core.calendar import ET, latest_completed_session, next_trading_day, session_close
 from core.execution import fund_buys
-from core.portfolio.ledger import LedgerChanged
+from core.portfolio.ledger import CashChanged, LedgerChanged
 from core.regimes import settings_key
 
 log = logging.getLogger("pfm.jobs")
@@ -48,6 +48,7 @@ ERROR_EMAIL_INTERVAL = timedelta(hours=20)
 CATCH_UP_MINUTES = 20
 NON_TRADE_EMAIL_TTL = timedelta(days=2)    # check-ins, regime notes, problem reports
 STALE_CLOSE_ALERT = timedelta(hours=14)    # close still missing next morning -> tell user
+AUTO_RECORD_PATIENCE = pd.Timedelta(days=10)   # wait this long for a fill session's closes
 
 
 def _now(now: datetime | None = None) -> datetime:
@@ -243,7 +244,7 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
     pending = state.get("pending_fills")
     if not pending or session <= pending["alert_session"]:
         return None
-    state.pop("pending_fills")  # consumed either way: never book a stale alert later
+    state.pop("pending_fills")  # consumed, unless kept below for a missing price
     if not auto_record_enabled(services):
         return None
     alert = pending["alert_session"]
@@ -254,47 +255,68 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> dict | 
                                      "skipped": "fills were recorded by hand"}
         return state["last_auto_record"]
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(alert)))
-    closes = services.close_prices()
-    if fill_day not in closes.index:
-        state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                     "skipped": "no final close for the fill session"}
-        return state["last_auto_record"]
-    px = closes.loc[fill_day]
     day = fill_day.date().isoformat()
-    # plan against the ledger as it is now...
-    seen = services.ledger.trades_version() if version is None else version
+    closes = services.close_prices()
+    px = closes.loc[fill_day] if fill_day in closes.index else pd.Series(dtype=float)
     held = services.ledger.positions().set_index("symbol")["quantity"]
-    cash = services.cash()
-    rows, delta = [], 0.0
-    for t in (t for t in pending["trades"] if t["side"] == "sell"):
-        price = float(px.get(t["symbol"], float("nan")))
-        if not (t.get("pdt") or {}).get("allowed", True) or not price > 0:
-            continue
-        have = float(held.get(t["symbol"], 0.0))
-        qty = have if t["target_weight"] <= 1e-9 else min(abs(t["dollars"]) / price, have)
-        if qty <= 1e-9:
-            continue
-        rows.append((t["symbol"], "sell", qty, price, day))
-        delta += qty * price
-    buys = [{**t, "price": float(px.get(t["symbol"], float("nan")))}
-            for t in pending["trades"] if t["side"] == "buy"]
-    funded, funding = fund_buys([b for b in buys if b["price"] > 0], cash + delta,
-                                services.cfg.min_trade_dollars)
-    for b in funded:
-        rows.append((b["symbol"], "buy", b["dollars"] / b["price"], b["price"], day))
-        delta -= b["dollars"]
-    # ...and book it all in one transaction that first re-checks the version:
-    # a fill entered by hand meanwhile makes it stand down, not book twice
-    try:
-        services.ledger.record_trades(rows, source="auto", cash_delta=delta,
-                                      expected_version=seen)
-    except LedgerChanged:
-        state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                     "skipped": "fills were recorded by hand"}
+    sells = [t for t in pending["trades"] if t["side"] == "sell"
+             and (t.get("pdt") or {}).get("allowed", True)
+             and float(held.get(t["symbol"], 0.0)) > 1e-9]
+    buys = [t for t in pending["trades"] if t["side"] == "buy"]
+    unpriced = sorted(t["symbol"] for t in sells + buys
+                      if not float(px.get(t["symbol"], float("nan"))) > 0)
+    if unpriced:
+        # a gap in the fill session's closes is usually filled by a later
+        # refresh: keep the batch rather than book half of it — for a while
+        if pd.Timestamp(session) - fill_day <= AUTO_RECORD_PATIENCE:
+            state["pending_fills"] = pending
+            state["last_auto_record"] = {
+                "alert_session": alert, "count": 0,
+                "waiting": f"no final {day} close yet for {', '.join(unpriced)}"}
+        else:
+            state["last_auto_record"] = {
+                "alert_session": alert, "count": 0,
+                "skipped": f"no final {day} close for {', '.join(unpriced)}"}
         return state["last_auto_record"]
-    except ValueError as exc:
+    seen = services.ledger.trades_version() if version is None else version
+    for _attempt in range(3):
+        # plan against the ledger as it is now...
+        held = services.ledger.positions().set_index("symbol")["quantity"]
+        cash = services.cash()
+        rows, delta = [], 0.0
+        for t in sells:
+            price = float(px[t["symbol"]])
+            have = float(held.get(t["symbol"], 0.0))
+            qty = have if t["target_weight"] <= 1e-9 else min(abs(t["dollars"]) / price, have)
+            if qty <= 1e-9:
+                continue
+            rows.append((t["symbol"], "sell", qty, price, day))
+            delta += qty * price
+        funded, funding = fund_buys([{**b, "price": float(px[b["symbol"]])} for b in buys],
+                                    cash + delta, services.cfg.min_trade_dollars)
+        for b in funded:
+            rows.append((b["symbol"], "buy", b["dollars"] / b["price"], b["price"], day))
+            delta -= b["dollars"]
+        # ...and book it all in one transaction that first re-checks the ledger:
+        # a fill entered by hand meanwhile makes it stand down (not book twice);
+        # cash edited meanwhile makes it re-plan the buys it can afford
+        try:
+            services.ledger.record_trades(rows, source="auto", cash_delta=delta,
+                                          expected_version=seen, expected_cash=cash)
+            break
+        except CashChanged:
+            continue
+        except LedgerChanged:
+            state["last_auto_record"] = {"alert_session": alert, "count": 0,
+                                         "skipped": "fills were recorded by hand"}
+            return state["last_auto_record"]
+        except ValueError as exc:
+            state["last_auto_record"] = {"alert_session": alert, "count": 0,
+                                         "skipped": f"the fills couldn't be booked ({exc})"}
+            return state["last_auto_record"]
+    else:
         state["last_auto_record"] = {"alert_session": alert, "count": 0,
-                                     "skipped": f"the fills couldn't be booked ({exc})"}
+                                     "skipped": "cash kept changing while booking"}
         return state["last_auto_record"]
     booked = len(rows)
     services.invalidate()
@@ -427,13 +449,15 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 and _orders(before.get("trades")) == _orders(saved["trades"]))
         email = (state.get("last_report_meta") or {}).get("email") if same else (
             "recomputed" if report.actionable else None)
+        # same orders: the same delivery, so a retry that lands later updates both
+        inherited_id = (state.get("last_report_meta") or {}).get("id") if same else None
     else:
-        email = None
+        email, inherited_id = None, None
     state["last_processed_session"] = report.session
     state["last_context"] = prior
     if report.decision_day:
         state["last_decision_period"] = report.period
-    report_id = uuid.uuid4().hex          # what an email's delivery is matched to
+    report_id = inherited_id or uuid.uuid4().hex   # what an email's delivery is matched to
     state["last_report"] = saved
     state["last_report_meta"] = {"ledger_version": version, "email": email, "id": report_id}
     state.pop("last_report_ledger_version", None)        # superseded by the meta

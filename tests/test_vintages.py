@@ -60,3 +60,27 @@ def test_a_vintage_is_tied_to_the_returns_it_was_trained_on(tmp_path):
     store.put(B, {"model": 1}, trained_on="returns-v1")
     assert store.get(B, "returns-v1") == {"model": 1}
     assert store.get(B, "returns-v2") is None                         # stale: refit it
+
+
+def test_the_model_and_its_training_fingerprint_publish_together(tmp_path, monkeypatch):
+    """Review round 5: the model was replaced before its fingerprint, so a
+    reader asking for the old fingerprint could get the new model."""
+    from pathlib import Path
+    store = VintageStore(tmp_path, "SPY", "k1")
+    store.put(B, {"model": 2}, trained_on="v2")
+    seen = []
+    real_dump, real_write_text = joblib.dump, Path.write_text
+
+    def dump(obj, path):                  # probe readers at every step of the publish
+        real_dump(obj, path)
+        seen.append(store.get(B, "v2"))
+
+    def write_text(self, *a, **k):
+        seen.append(store.get(B, "v2"))
+        return real_write_text(self, *a, **k)
+    monkeypatch.setattr(joblib, "dump", dump)
+    monkeypatch.setattr(Path, "write_text", write_text)
+    store.put(B, {"model": 3}, trained_on="v3")
+    monkeypatch.undo()
+    assert {"model": 3} not in seen       # a reader of v2 never got v3's model
+    assert store.get(B, "v2") is None and store.get(B, "v3") == {"model": 3}

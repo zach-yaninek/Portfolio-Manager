@@ -328,8 +328,10 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   changed, downloads that symbol's full history afresh: appending across the
   change lost every dividend and turned splits into crashes, and inferring a
   rescale from the overlap can't tell a corporate action from a correction. A
-  symbol still holding rows cached before fetch stamps existed is re-downloaded in
-  full, retried until that succeeds. Refreshes run one at a time (a lock across
+  replacement must span the cached history (start and end within ten days, no big
+  holes), or the old coherent series is kept and the download retried — a short
+  provider response can't erase years. A symbol still holding rows cached before
+  fetch stamps existed is re-downloaded in full, retried until that succeeds. Refreshes run one at a time (a lock across
   threads and processes), the file is replaced atomically, and an unreadable cache
   is moved aside and rebuilt.
 - **Ledger:** SQLite — `trades` (immutable rows), `lots` (FIFO state), `fills`
@@ -665,8 +667,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   live and backtest paths equal date for date). Before, live relabelled all history
   with the newest weekly fit, whose parameters had seen the later data. Vintages live
   in `data/models/vintages/<SYMBOL>/`, written atomically, each tied to a fingerprint
-  of the returns it was trained on (a revised price history refits it, as a backtest
-  on that history would); inference only reads them.
+  of the returns it was trained on — part of its file name, so a model and its
+  fingerprint publish as one (a revised price history refits it, as a backtest on
+  that history would); inference only reads them.
   The refit job fits whatever is missing: a new vintage per series each January, all
   of them when model settings or the model code change (`MODEL_FORMAT`), and
   `pfm refit` refits everything from scratch. "Ready" means the market and *every*
@@ -729,11 +732,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   computed, whatever date that trade carries (`Ledger.trades_version`). It books only
   sells the alert allowed, then buys budgeted against cash plus those proceeds at
   fill prices — booked in one transaction that first re-checks the ledger, so a fill
-  entered by hand meanwhile makes it stand down instead of booking twice. *Record as
+  entered by hand meanwhile makes it stand down instead of booking twice, and cash
+  edited meanwhile makes it re-plan the buys it can afford. It books all of an
+  alert's legs or none: if a fill-day close is missing it waits for it (up to ten
+  days) rather than book half a rebalance. *Record as
   executed* books the fills the Execution page shows — the last alert's orders, the
   same ones the email carried, editable — all or nothing, dated the session they were
   for (editable), with cash moved inside the same transaction, and refused if the
-  ledger changed since the page loaded (a double submit or a stale tab).
+  ledger changed since the page loaded (a double submit or a stale tab; the page's
+  version is read before its "already recorded" status). A fill dated before
+  trades already recorded is placed by replaying FIFO over the whole history, so
+  lots and realized P&L come out as if it had been entered on time.
   Those orders stay on the page after quieter closes until they're recorded or a
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, expired, or recomputed and not emailed).
@@ -743,7 +752,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   in the range (manual, suggested, auto, sync, earlier imports), inserts the file's
   trades and rebuilds lots and realized P&L by FIFO replay, atomically, so
   provisional rows are superseded and overlapping re-imports never double count. It
-  refuses rather than guesses: a file with any unreadable trade row or line is
+  refuses rather than guesses: a file with any unreadable trade row, a dated row
+  without a transaction code, or a line of the wrong width is
   rejected before anything is written, and so is one whose history no longer fits
   trades recorded after its range (the error says which date to export through).
   *Sync with brokerage* reconciles positions to typed-in share counts (adjustments

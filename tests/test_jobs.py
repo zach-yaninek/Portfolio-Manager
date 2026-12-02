@@ -654,3 +654,68 @@ def test_a_recompute_never_relabels_the_issued_alert(outbox, monkeypatch):
     assert st["last_alert"]["email"] == "sent"
     assert st["last_report"]["trades"][0]["dollars"] == -3400.0
     assert st["last_report_meta"]["email"] == "recomputed"
+
+
+def test_auto_record_replans_when_cash_moves_before_the_write(outbox, monkeypatch):
+    """Review round 5 (P1): cash lowered from $400 to $100 between the plan
+    and the write still booked the full $400 buy and floored cash to $0."""
+    import fakes
+    svc = _real_ledger_services(auto=True)
+    svc.ledger.set_cash(400.0)
+    only_buy = [dict(fakes.TRADES[1], dollars=400.0)]
+    monkeypatch.setattr(svc, "suggestions", lambda cash=None: {
+        **FakeServices.suggestions(svc), "trades": [dict(t, actionable=True) for t in only_buy]})
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.advance_on_refresh = True
+    real = svc.ledger.record_trades
+    moved = {"done": False}
+
+    def cash_moves_first(*a, **k):
+        if not moved["done"]:
+            moved["done"] = True
+            svc.ledger.set_cash(100.0)
+        return real(*a, **k)
+    monkeypatch.setattr(svc.ledger, "record_trades", cash_moves_first)
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert svc.ledger.position_quantity("SPY") == pytest.approx(100.0 / 700.0)
+    assert svc.ledger.cash == pytest.approx(0.0, abs=0.01)
+    svc.ledger.close()
+
+
+def test_a_fill_batch_waits_for_a_missing_execution_day_price(outbox, monkeypatch):
+    """Review round 5: Tuesday's SPY close was missing, so only the TLT sell
+    was booked and the alert consumed; the buy could never be recovered."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                # alert for Tuesday
+    svc.advance_on_refresh = True
+    real_closes = svc.close_prices
+    gap = {"on": True}
+
+    def closes():
+        out = real_closes()
+        if gap["on"]:
+            out.loc[pd.Timestamp("2026-11-10"), "SPY"] = float("nan")
+        return out
+    monkeypatch.setattr(svc, "close_prices", closes)
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert svc.ledger.position_quantity("SPY") == 0.0
+    assert svc.ledger.position_quantity("TLT") == 20.0               # nothing half-booked
+    assert load_state()["pending_fills"]["alert_session"] == "2026-11-09"
+    gap["on"] = False                                                 # the close arrives
+    jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    assert svc.ledger.position_quantity("SPY") == pytest.approx(1200.0 / 700.0)
+    assert svc.ledger.position_quantity("TLT") == pytest.approx(5.0)
+    svc.ledger.close()
+
+
+def test_an_identical_recompute_shares_the_delivery(outbox, monkeypatch):
+    """Review round 5 (P3): an identical recompute copied 'queued' under a new
+    id, so the retry's success never reached it."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                  # queued
+    # identical recompute (send-free, so it doesn't flush the queue itself)
+    jobs.run_daily(svc, force=True, send=False, now=et("2026-11-09 16:50"))
+    jobs.run_daily(svc, now=et("2026-11-09 17:00"))                  # retry succeeds
+    st = load_state()
+    assert st["last_report_meta"]["email"] == "sent" and st["last_alert"]["email"] == "sent"

@@ -210,3 +210,24 @@ def test_the_alert_carries_the_date_its_fills_belong_to(client):
     body = client.get("/api/signals/latest").json()
     assert body["alert"]["execution_date"] == "2026-11-23"           # Friday -> Monday
     assert body["ledger_version"] == v
+
+
+def test_the_version_handed_to_the_form_predates_its_recorded_status(client, monkeypatch):
+    """Review round 5 (P1): a fill recorded between the status read and the
+    version read came back as recorded=false with the new version, so the
+    same fill could be submitted again successfully."""
+    state_mod.save_state({"last_report": {"session": "2026-11-27", "kind": "rebalance",
+                                          "trades": []}})
+    real = main.services.ledger.has_trades_after
+
+    def a_fill_lands(day):
+        main.services.ledger.record_trade("SPY", "buy", 1, 100.0, "2026-11-27")
+        monkeypatch.setattr(main.services.ledger, "has_trades_after", real)
+        return real(day)
+    monkeypatch.setattr(main.services.ledger, "has_trades_after", a_fill_lands)
+    body = client.get("/api/signals/latest").json()
+    again = client.post("/api/trades/executed", json={
+        "trades": [{"symbol": "SPY", "side": "buy", "quantity": 1, "price": 100.0}],
+        "expected_version": body["ledger_version"]})
+    assert again.status_code == 409
+    assert main.services.ledger.position_quantity("SPY") == 1
