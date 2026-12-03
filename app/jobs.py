@@ -49,6 +49,7 @@ ERROR_EMAIL_INTERVAL = timedelta(hours=20)
 CATCH_UP_MINUTES = 20
 NON_TRADE_EMAIL_TTL = timedelta(days=2)    # check-ins, regime notes, problem reports
 STALE_CLOSE_ALERT = timedelta(hours=14)    # close still missing next morning -> tell user
+MORNING = time(6, 0)       # STALE_CLOSE_ALERT after a 4 pm close: hold reminders go from then
 AUTO_RECORD_PATIENCE = pd.Timedelta(days=5)   # wait this long for a fill session's closes
                                               # (decisions wait with it)
 
@@ -143,6 +144,7 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
         for hold in (state.get("needs_reconciliation") or {}).get("holds", []):
             if hold["id"] in (message.get("holds") or []):
                 hold["notified"] = True      # the notice reached you
+                hold["notified_at"] = _iso(now)
     flight = state.get("attention_in_flight") or {}
     if message.get("report_id") and flight.get("report_id") == message["report_id"]:
         # the report carrying what needed you has reached you at last
@@ -256,12 +258,20 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
                 "Run `pfm status` for details.")
     clock = _email_clock(waits_for_you)
     last = state.get(clock)
-    due = may_send and (last is None
-                        or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL)
+    if waits_for_you:   # each morning, by the calendar: 20 hours apart, each would come
+        # earlier than the last while "the next morning" lasts (all weekend)
+        due = now.time() >= MORNING and (last is None or _day(last) < now.date())
+    else:
+        due = last is None or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL
     # a report about holds goes with them: settled, it is never sent
-    if due and _send_or_queue(state, subject, text, None, now, "error", holds=holds,
-                              waits_for_you=waits_for_you):
+    if may_send and due and _send_or_queue(state, subject, text, None, now, "error",
+                                           holds=holds, waits_for_you=waits_for_you):
         state[clock] = _iso(now)
+
+
+def _day(at: str) -> date:
+    """The day (in New York) of a stored time."""
+    return datetime.fromisoformat(at).astimezone(ET).date()
 
 
 def _the_next_morning(expected: date, now: datetime) -> bool:
@@ -452,14 +462,12 @@ def _unsettled(services: Services, state: dict) -> list[dict]:
     return still
 
 
-def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> set[str]:
+def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
     """One email per hold saying why orders stopped and what restarts them,
     until it is delivered: one queued is left to go (a queued one that
-    expires or is displaced is sent again by a later run). Returns the holds
-    whose notice this sent or queued."""
-    told: set[str] = set()
+    expires or is displaced is sent again by a later run)."""
     if not may_send:
-        return told
+        return
     pending = state.get("pending_email") or {}
     queued = set(pending.get("holds") or []) if pending.get("kind") == "reconcile" else set()
     for h in state["needs_reconciliation"]["holds"]:
@@ -479,10 +487,6 @@ def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> set[str]:
                 "Or sync with your brokerage, including your cash balance: that does both.")
         if _send_or_queue(state, subject, text, None, now, "reconcile", holds=[h["id"]]):
             h["notified"] = True
-            told.add(h["id"])
-        elif h["id"] in ((state.get("pending_email") or {}).get("holds") or []):
-            told.add(h["id"])       # queued: it goes when email does
-    return told
 
 
 def _waiting_for_you(state: dict, held: list[dict], expected: date, now: datetime,
@@ -490,15 +494,21 @@ def _waiting_for_you(state: dict, held: list[dict], expected: date, now: datetim
     """Orders on hold wait for you, not for a retry. Each hold's notice says
     so once; `pfm status` says so from the start (replacing an error from
     before the hold: a run that got this far has outlived it); and from the
-    next morning a daily reminder does — but a notice going out that morning
-    for every open hold is that morning's reminder."""
-    told = _tell_to_reconcile(state, clock(), may_send)
-    morning = _the_next_morning(expected, now)
-    if morning and told >= {h["id"] for h in held}:
-        state[_email_clock(True)] = _iso(now)
+    next morning a reminder does, each morning — but a notice that went out
+    that day for every open hold (from the retry queue too) is that day's
+    reminder, and none is tried while a notice waits in the queue: it would
+    take the notice's place there."""
+    _tell_to_reconcile(state, clock(), may_send)
+    ids = [h["id"] for h in held]
+    pending = state.get("pending_email") or {}
+    notice_queued = pending.get("kind") == "reconcile" and bool(
+        set(pending.get("holds") or []) & set(ids))
+    told_today = all(h.get("notified_at") and _day(h["notified_at"]) == now.date()
+                     for h in held)
     _record_failure(state, "orders on hold",
                     RuntimeError(on_hold([h["alert_session"] for h in held])), now,
-                    may_send and morning, holds=[h["id"] for h in held], waits_for_you=True)
+                    may_send and _the_next_morning(expected, now) and not notice_queued
+                    and not told_today, holds=ids, waits_for_you=True)
 
 
 def _remember(state: dict, done: list, info: dict) -> None:

@@ -781,12 +781,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   beside it. You are emailed once per hold, again if that email expires
   undelivered, never once it is settled; a daily reminder ("Waiting for you", not a
   failure report: nothing clears a hold by retrying) says so each morning it lasts,
-  on its own once-a-day clock — a failure report that day doesn't replace it, and a
-  notice going out that morning is that day's reminder — and one still queued when
-  the hold is settled is dropped. `pfm status` says it's waiting for you from the
-  start (an error from before the hold, which the run has outlived, gives way to
-  it) until you settle it, and `pfm daily --show` says what settles it even when
-  the run backed off. Auto-record
+  weekends too (the first run from 6 am), on its own clock — a failure report that
+  day doesn't replace it, a notice that went out that day (from the retry queue too)
+  is that day's reminder, and none is tried while a notice waits in that queue — and
+  one still queued when the hold is settled is dropped. `pfm status` says it's
+  waiting for you from the start (an error from before the hold, which the run has
+  outlived, gives way to it) until you settle it, and `pfm daily --show` says what
+  settles it even when the run backed off. Auto-record
   stands down without a hold for the alert's own Record as executed, or for a
   sync with cash made after its fill session closed (even one that adjusted
   nothing: it says the trades weren't made); a sync made earlier — that evening,

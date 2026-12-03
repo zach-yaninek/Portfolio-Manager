@@ -14,7 +14,7 @@ from fakes import FakeServices, regime_path
 import app.state as state_mod
 from app import jobs, notify
 from app.state import load_state
-from core.calendar import ET
+from core.calendar import ET, latest_completed_session
 
 
 @pytest.fixture
@@ -165,9 +165,9 @@ def test_forced_recompute_keeps_the_sessions_decision_context(outbox):
     assert len(outbox) == 1                      # send=False: no second email
 
 
-def _real_ledger_services(auto: bool):
+def _real_ledger_services(auto: bool, sessions: int = 10):
     from core.portfolio import Ledger
-    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc = FakeServices(regime_path(["bull"] * sessions), upto=5)
     svc.ledger = Ledger(":memory:")
     svc.ledger.record_trade("TLT", "buy", 20, 85.0, "2026-10-01")
     svc.ledger.set_cash(500.0)
@@ -1156,10 +1156,10 @@ def test_prices_only_you_can_fix_are_noted_and_emailed_once(outbox, monkeypatch)
     assert len(outbox) == sent + 1
 
 
-def _held_with_smtp_down(monkeypatch, outbox, fail_times):
+def _held_with_smtp_down(monkeypatch, outbox, fail_times, sessions=10):
     """An alert, then an unexplained change: Tuesday's run holds orders, and
     its notice can't be sent (SMTP down)."""
-    svc = _real_ledger_services(auto=True)
+    svc = _real_ledger_services(auto=True, sessions=sessions)
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-10")])
     _failing_then(monkeypatch, outbox, fail_times=fail_times)
@@ -1556,9 +1556,10 @@ def test_the_daily_reminder_of_a_hold_says_it_waits_for_you(outbox, monkeypatch)
 # ----------------------- check of the preview gate and hold reminder (81c0e38)
 
 
-def _pfm(monkeypatch, capsys, svc):
+def _pfm(monkeypatch, capsys, svc, up=True):
     """``pfm ...`` while the login service runs: the CLI calls the app's API,
-    whose jobs run at the time passed with each command."""
+    whose jobs run at the time passed with each command. Not ``up``, the CLI
+    does it all in-process."""
     from asgi import ASGIClient
 
     from app import cli, main
@@ -1569,7 +1570,10 @@ def _pfm(monkeypatch, capsys, svc):
         res = client.request(method, path)
         assert res.status_code == 200, res.text
         return res.json()
-    monkeypatch.setattr(cli, "_api", api)
+    monkeypatch.setattr(cli, "_api", api if up else lambda *a, **k: None)
+    if not up:
+        monkeypatch.setattr(cli, "_services", lambda: svc)
+        monkeypatch.setattr(cli, "_setup_logging", lambda to_file=True: None)
     clock = {"t": None}
     real_now = jobs._now
     monkeypatch.setattr(jobs, "_now", lambda now=None: real_now(now or clock["t"]))
@@ -1679,16 +1683,19 @@ def test_a_reminder_delivered_late_keeps_to_its_own_clock(outbox, monkeypatch):
     svc.ledger.close()
 
 
-def test_a_hold_found_in_the_morning_sends_one_email_not_two(outbox, monkeypatch):
+@pytest.mark.parametrize("woke", ["07:00", "05:30"])
+def test_a_hold_found_in_the_morning_sends_one_email_not_two(outbox, monkeypatch, woke):
     """A hold first found by a morning run (the Mac slept through the close)
     sent its notice and that morning's reminder together, saying the same
-    thing twice. The notice is that morning's reminder."""
+    thing twice. The notice is that day's reminder — found before 6 am too,
+    when the reminder followed it with the next run."""
     svc = _real_ledger_services(auto=True)
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-10")])
     svc.pos = 6
     sent = len(outbox)
-    assert jobs.run_daily(svc, now=et("2026-11-11 07:00"))["status"] == "awaiting_reconciliation"
+    assert jobs.run_daily(svc, now=et(f"2026-11-11 {woke}"))["status"] == "awaiting_reconciliation"
+    jobs.run_daily(svc, now=et("2026-11-11 08:10"))                    # the next run
     assert outbox[sent:] == ["[PFM] Action needed: the 2026-11-09 alert's trades"]
     svc.pos = 7
     jobs.run_daily(svc, now=et("2026-11-12 07:00"))                    # the next morning
@@ -1800,4 +1807,72 @@ def test_a_preview_after_a_crash_sees_the_batch_the_run_recognizes_as_booked(
     assert preview["status"] == "awaiting_fills" and preview["alert_session"] == "2026-11-10"
     jobs.run_daily(svc, now=et("2026-11-11 16:45"))
     assert _auto_days(svc) == ["2026-11-10", "2026-11-11"]
+    svc.ledger.close()
+
+
+# ------------------------ check of the hold reminder and --show (ad50486)
+
+
+def test_a_hold_is_reminded_once_each_morning_weekends_too(outbox, monkeypatch):
+    """P3: the reminder waited 20 hours from the last one, and "the next
+    morning" lasts all weekend (Friday's close stays the latest): each came
+    hours earlier than the one before — Sunday at 3:40, Monday at 0:40 — not
+    each morning, as promised. It follows the calendar: the first run from
+    6 am, once a day."""
+    svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=0, sessions=15)   # Tue 16:40
+    start = sent = len(outbox)
+    reminders, when = [], et("2026-11-10 17:40")
+    while when < et("2026-11-18 12:00"):                    # hourly, as the service retries
+        svc.pos = svc.mp.index.get_loc(pd.Timestamp(latest_completed_session(when)))
+        jobs.run_daily(svc, now=when)
+        reminders += [when.strftime("%a %H:%M")] * (len(outbox) - sent)
+        sent = len(outbox)
+        when += timedelta(hours=1)
+    assert reminders == [f"{day} 06:40" for day in
+                         ("Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed")]
+    assert set(outbox[start:]) == {"[PFM] Waiting for you: orders on hold"}
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("back_at", ["07:00", "08:00"])
+def test_a_notice_going_out_from_the_queue_is_that_days_reminder(
+        outbox, monkeypatch, back_at):
+    """P3: queued overnight, the hold's notice went out with the morning's
+    first run — and the reminder right behind it; with SMTP still down at 7,
+    the reminder took the notice's place in the retry queue and went out
+    first. The notice is that day's reminder, and no reminder is tried while
+    the notice waits in the queue: it would displace it."""
+    svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=99)   # Tue 16:40: queued
+    sent = len(outbox)
+    for at in ("07:00", "08:00"):
+        if at == back_at:
+            _failing_then(monkeypatch, outbox, fail_times=0)          # SMTP is back
+        jobs.run_daily(svc, now=et(f"2026-11-11 {at}"))
+        if at < back_at:
+            assert load_state()["pending_email"]["kind"] == "reconcile"   # still the notice
+    assert outbox[sent:] == ["[PFM] Action needed: the 2026-11-09 alert's trades"]
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-12 06:40"))                   # the next morning
+    assert outbox[sent + 1:] == ["[PFM] Waiting for you: orders on hold"]
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
+def test_daily_show_once_auto_record_is_off_doesnt_wait_for_it(outbox, monkeypatch, capsys, up):
+    """P3: switched off while it waited for a missing close, auto-record was
+    still said to settle the alert's fills first, though the next run drops
+    its batches and sends orders. As on the Execution page, a waiting batch
+    means nothing once auto-record is off: --show prints the latest signal,
+    as in any back-off."""
+    svc = _bull_then_bear_ledger()
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    pfm("2026-11-09 16:40", "daily")                                   # the alert
+    _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    assert '"awaiting_fills"' in pfm("2026-11-11 16:40", "daily")
+    svc.ledger.set_setting("auto_record_fills", "0")                   # unticked on the page
+    out = pfm("2026-11-11 17:00", "daily", "--show")
+    assert '"backoff"' in out and "auto-record settles" not in out
+    assert "Rebalance" in out                                          # the latest signal
+    assert jobs.run_daily(svc, now=et("2026-11-11 17:45"))["status"] == "processed"
     svc.ledger.close()

@@ -117,7 +117,7 @@ def cmd_daily(args) -> None:
             if result.get("status") != "processed":
                 # it stopped before it got to what holds orders back (in
                 # back-off, say, or on a missing close): the state it left says
-                stop = _no_orders_yet(_held_back(state))
+                stop = _no_orders_yet(_held_back(state, _auto_record_on))
         if stop:   # not the latest signal's orders: you may have traded them already
             print("\n" + stop)
             return
@@ -143,10 +143,11 @@ def _no_orders_yet(result: dict) -> str | None:
     return None
 
 
-def _held_back(state: dict) -> dict:
+def _held_back(state: dict, auto_record_on) -> dict:
     """What the state a run left says holds orders back, as that run's result
     would have: alerts on hold (a run drops one settled since), or a batch
-    auto-record is waiting to book."""
+    auto-record is waiting to book — while it's on: switched off since, the
+    next run drops its batches and decides at once."""
     holds = (state.get("needs_reconciliation") or {}).get("holds")
     if holds:
         return {"status": "awaiting_reconciliation",
@@ -154,9 +155,20 @@ def _held_back(state: dict) -> dict:
     pending = (state.get("pending_fills") or {}).get("alert_session")
     for outcome in state.get("last_auto_records") or []:
         if outcome.get("waiting") and outcome["alert_session"] == pending:
+            if not auto_record_on():
+                break
             return {"status": "awaiting_fills", "alert_session": pending,
                     "waiting": outcome["waiting"]}
     return {}
+
+
+def _auto_record_on() -> bool:
+    """Whether auto-record is on now: the service's setting, or the ledger's."""
+    settings = _api("/api/settings", timeout=10)
+    if settings is not None:
+        return bool(settings.get("auto_record_fills"))
+    from app.jobs import auto_record_enabled
+    return auto_record_enabled(_services())
 
 
 def cmd_refit(_args) -> None:
