@@ -9,7 +9,7 @@ const RECOMPUTE_MSG = {
   awaiting_fills: (r) => `Waiting for auto-record to book the ${r.alert_session} alert's ` +
     `fills (${r.waiting}); the signal follows once they're in.`,
   awaiting_reconciliation: (r) => `No new orders until the ${(r.alerts ?? []).join(" and ")} ` +
-    "alert's fills are reconciled (see Alerts).",
+    "alert's trades are settled (see Alerts).",
   models_not_ready: (r) => "Regime models are still being fitted" +
     (r.missing?.length ? ` (${r.missing.join(", ")})` : "") + "; try again in a few minutes.",
   error: (r) => `Failed: ${r.error}`,
@@ -129,12 +129,14 @@ function Alerts({ onRecomputed }) {
       {(status.needs_reconciliation?.holds ?? []).map((h) => (
         <div key={h.id} className="sub" style={{ marginTop: 8 }}>
           No new orders until the {h.alert_session} alert's trades are settled — auto-record
-          didn't book them ({h.reason}). Record the ones you made below (tick only those),
-          sync with your brokerage with your cash, or{" "}
+          didn't book them ({h.reason}). Record the ones you made that aren't in the ledger
+          yet with Record as executed for that alert's orders (tick only those), or sync with
+          your brokerage with your cash. If the ledger already shows what you did — you
+          didn't trade, or you entered your fills yourself —{" "}
           <button className="ghost" disabled={busy}
             onClick={() => act(() => post("/api/holdings/confirm", { hold_id: h.id }),
               () => { onRecomputed?.(); return "Noted: orders resume with the next run."; })}>
-            I didn't make those trades
+            Nothing more to record
           </button>
         </div>
       ))}

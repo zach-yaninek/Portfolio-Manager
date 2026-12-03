@@ -30,6 +30,9 @@ class FakeLedger:
     def holdings_confirmations(self):
         return 0
 
+    def holdings_synced_at(self):
+        return None
+
     def trades_version(self):
         return 0
 

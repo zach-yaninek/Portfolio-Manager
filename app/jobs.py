@@ -139,9 +139,10 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
     if queued is not None and (queued is message or _supersedes(message, queued)):
         state.pop("pending_email", None)
     _mark_email(state, message, "sent")
-    for hold in (state.get("needs_reconciliation") or {}).get("holds", []):
-        if message.get("hold_id") and hold["id"] == message["hold_id"]:
-            hold["notified"] = True          # the notice reached you
+    if message.get("kind") == "reconcile":
+        for hold in (state.get("needs_reconciliation") or {}).get("holds", []):
+            if hold["id"] in (message.get("holds") or []):
+                hold["notified"] = True      # the notice reached you
     flight = state.get("attention_in_flight") or {}
     if message.get("report_id") and flight.get("report_id") == message["report_id"]:
         # the report carrying what needed you has reached you at last
@@ -190,7 +191,7 @@ def _mark_email(state: dict, message: dict, status: str) -> None:
 def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
                    now: datetime, kind: str, session: str | None = None,
                    fills: dict | None = None, report_id: str | None = None,
-                   hold_id: str | None = None) -> str | None:
+                   holds: list[str] | None = None) -> str | None:
     """Send now or queue for retry. Returns the subject when sent. Unconfigured
     email is not an error (and arms nothing: no alert reached anyone)."""
     if not notify.configured():
@@ -199,7 +200,7 @@ def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
                 else now + NON_TRADE_EMAIL_TTL)
     message = {"subject": subject, "text": text, "html": html, "kind": kind,
                "session": session, "queued_at": _iso(now), "deadline": _iso(deadline),
-               "fills": fills, "report_id": report_id, "hold_id": hold_id}
+               "fills": fills, "report_id": report_id, "holds": holds}
     return subject if _deliver(state, message, now) else None
 
 
@@ -223,7 +224,7 @@ def _flush_pending_email(state: dict, now: datetime, may_send: bool) -> None:
 
 
 def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
-                    may_send: bool) -> None:
+                    may_send: bool, holds: list[str] | None = None) -> None:
     state["last_error"] = {"at": _iso(now), "what": what, "error": f"{type(exc).__name__}: {exc}"}
     last = state.get("last_error_email_at")
     if may_send and (last is None or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL):
@@ -231,17 +232,20 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
                 f"{type(exc).__name__}: {exc}\n\n"
                 "It will keep retrying automatically. Logs: data/logs/. "
                 "Run `pfm status` for details.")
-        if _send_or_queue(state, f"[PFM] Problem: {what} failed", text, None, now, "error"):
+        # a report about holds goes with them: settled, it is never sent
+        if _send_or_queue(state, f"[PFM] Problem: {what} failed", text, None, now, "error",
+                          holds=holds):
             state["last_error_email_at"] = _iso(now)
 
 
 def _closing_data_overdue(state: dict, expected: date, now: datetime, may_send: bool,
-                          detail: str, what: str = "closing-price download") -> None:
+                          detail: str, what: str = "closing-price download",
+                          holds: list[str] | None = None) -> None:
     """Keep retrying quietly; once the session is still blocked the next
     morning, record it as a failure (emailed at most once a day)."""
     close = datetime.combine(expected, time(16, 0), tzinfo=ET)
     if now - close > STALE_CLOSE_ALERT:
-        _record_failure(state, what, RuntimeError(detail), now, may_send)
+        _record_failure(state, what, RuntimeError(detail), now, may_send, holds)
 
 
 def _snapshot(services: Services, session: str) -> None:
@@ -329,7 +333,7 @@ def recorded_key(alert: str) -> str:
 
 
 def resolved_key(hold_id: str) -> str:
-    """The ledger setting "I didn't make those trades" writes for one hold."""
+    """The ledger setting "Nothing more to record" writes for one hold."""
     return f"hold_resolved:{hold_id}"
 
 
@@ -350,10 +354,11 @@ def _holdings_unknown(info: dict) -> bool:
 def _hold_for_reconciliation(services: Services, state: dict, info: dict,
                              batch: dict) -> None:
     """No new orders until this alert is settled, by you, for this alert:
-    Record as executed for its orders (the legs you made; the rest you
-    didn't), "I didn't make those trades" for it, or a brokerage sync with
-    your cash (a complete snapshot). Nothing else says which of its legs were
-    made, or what cash they left."""
+    Record as executed for its orders (the legs you tick were made; the rest
+    weren't), "Nothing more to record" for it (the ledger already shows what
+    you did), or a brokerage sync with your cash (a complete snapshot) — made
+    from now on, after its trades could be made. Nothing else says which of
+    its legs were made, or what cash they left."""
     holds = state.setdefault("needs_reconciliation", {"holds": []}).setdefault("holds", [])
     alert = info["alert_session"]
     if not any(h["alert_session"] == alert for h in holds):
@@ -372,20 +377,27 @@ def _hold_for_reconciliation(services: Services, state: dict, info: dict,
         state.pop("auto_record_unreported", None)
 
 
-def _unsettled(services: Services, state: dict) -> list[dict]:
-    """The holds still open. A settled one is dropped, and a notice for it
-    still waiting in the retry queue is discarded: it would stop orders that
-    have resumed."""
+def open_holds(services: Services, state: dict) -> list[dict]:
+    """The holds not settled yet: by Record as executed for the alert, by
+    "Nothing more to record" for the hold, or by a sync with cash made since
+    the hold (after the alert's trades could be made)."""
     synced = services.ledger.holdings_confirmations()
-    still = []
-    for h in (state.get("needs_reconciliation") or {}).get("holds", []):
-        if (synced > h["confirmations"]
-                or services.ledger.get_setting(resolved_key(h["id"]))
-                or services.ledger.get_setting(recorded_key(h["alert_session"]))):
-            if (state.get("pending_email") or {}).get("hold_id") == h["id"]:
-                state.pop("pending_email")
-        else:
-            still.append(h)
+    return [h for h in (state.get("needs_reconciliation") or {}).get("holds", [])
+            if not (synced > h["confirmations"]
+                    or services.ledger.get_setting(resolved_key(h["id"]))
+                    or services.ledger.get_setting(recorded_key(h["alert_session"])))]
+
+
+def _unsettled(services: Services, state: dict) -> list[dict]:
+    """The holds still open. Settled ones are dropped, with anything still
+    waiting in the retry queue on their behalf — their notice, or the problem
+    report saying no new orders go out until they're settled: it would stop
+    orders that have resumed."""
+    held = (state.get("needs_reconciliation") or {}).get("holds", [])
+    still = open_holds(services, state)
+    settled = {h["id"] for h in held} - {h["id"] for h in still}
+    if settled & set((state.get("pending_email") or {}).get("holds") or []):
+        state.pop("pending_email")
     if still:
         state["needs_reconciliation"] = {"holds": still}
     else:
@@ -399,20 +411,24 @@ def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
     expires or is displaced is sent again by a later run)."""
     if not may_send:
         return
-    queued = (state.get("pending_email") or {}).get("hold_id")
+    pending = state.get("pending_email") or {}
+    queued = set(pending.get("holds") or []) if pending.get("kind") == "reconcile" else set()
     for h in state["needs_reconciliation"]["holds"]:
-        if h.get("notified") or queued == h["id"]:
+        if h.get("notified") or h["id"] in queued:
             continue
         legs = ", ".join(f"{leg['side']} {leg['symbol']}" for leg in h["legs"])
         subject = f"[PFM] Action needed: the {h['alert_session']} alert's trades"
         text = (f"Auto-record didn't book the {h['alert_session']} alert's trades ({legs}): "
                 f"{h['reason']}.\n\n"
-                "Until you settle them, no new orders are sent: they would repeat trades "
-                "you may already have made. On the Execution page, record the fills you made "
-                "(Record as executed - tick only the trades you made), or press \"I didn't "
-                "make those trades\". Or sync with your brokerage, with your cash balance "
-                "(also after a Robinhood import: an import doesn't set cash).")
-        if _send_or_queue(state, subject, text, None, now, "reconcile", hold_id=h["id"]):
+                "Until you settle them, no new orders are sent: they could repeat trades "
+                "you may already have made. On the Execution page, either:\n"
+                "- record the ones you made that aren't in the ledger yet (Record as "
+                "executed, ticking only those), or\n"
+                "- if the ledger already shows what you did (you didn't trade, or you "
+                "entered your fills yourself), press \"Nothing more to record\".\n"
+                "Or sync with your brokerage, including your cash balance (a Robinhood "
+                "import doesn't set cash).")
+        if _send_or_queue(state, subject, text, None, now, "reconcile", holds=[h["id"]]):
             h["notified"] = True
 
 
@@ -437,9 +453,12 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
                 queue: list[dict]) -> dict:
     """Book one delivered alert's trades at its fill session's closes.
 
-    Stands down if any trade was recorded after the alert was computed —
-    Record as executed (even on the alert's own evening, dated that day), an
-    import, a sync, a manual trade. Books only sells the alert allowed (a
+    Stands down when they're already accounted for: the alert's own Record as
+    executed (even on its evening, dated that day), or a complete brokerage
+    sync made after its fill session closed. Any other change since the alert
+    was computed — a fill entered or imported otherwise, a sync made before
+    the trades could be — leaves them unknown, and the caller holds new orders
+    until you settle them. Books only sells the alert allowed (a
     PDT-blocked sell was never placed), then buys budgeted against cash plus
     those proceeds at fill prices — never an unfunded buy — and all of them or
     none: a missing fill-session close makes the batch wait (for a while)
@@ -464,21 +483,40 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
         state["last_auto_record"] = {"alert_session": alert, "fill_session": mark["day"],
                                      "count": mark["count"]}
         return state["last_auto_record"]
+
+    def known() -> dict | None:
+        """These trades are accounted for without booking them: the alert's
+        own fills were recorded (Record as executed for it: the legs ticked
+        were made, the rest weren't), or a complete brokerage snapshot was
+        synced after its fill session closed — one made before its trades
+        could be made says nothing about them, even if it moved no trade."""
+        if services.ledger.get_setting(recorded_key(alert)):
+            return outcome(skipped="fills were recorded by hand")
+        synced, at = pending.get("confirmations"), services.ledger.holdings_synced_at()
+        if (synced is not None and services.ledger.holdings_confirmations() > synced
+                and at is not None and at >= execution_deadline(alert)):
+            return outcome(skipped="your brokerage sync replaced them")
+        return None
+
+    def unknown() -> dict:
+        # a change that doesn't say which of its trades were made (an
+        # unrelated fill, an import, a sync before they could be made)
+        return outcome(skipped="the ledger changed since the alert, so auto-record can't "
+                               "tell which of its trades were made")
+
+    # what known() reads, before it reads it: a sync or the alert's own record
+    # landing while this plans moves no trade (and maybe no cash), so the
+    # booking's transaction checks these too
+    watched = {key: services.ledger.get_setting(key)
+               for key in ("holdings_confirmations", recorded_key(alert))}
+    if (settled := known()) is not None:
+        return settled
     # anything recorded since the alert was computed (its version says):
     # dates can't tell — a sync dated today is a day after an alert it released
     recorded = (services.ledger.trades_version() != version if version is not None
                 else services.ledger.has_trades_after(alert))   # saved before versions
     if recorded:
-        # what changed decides whether these trades are known: the alert's own
-        # fills (Record as executed for it), a complete brokerage snapshot,
-        # or something that doesn't say (an unrelated fill, an import)
-        synced = pending.get("confirmations")
-        if services.ledger.get_setting(recorded_key(alert)):
-            return outcome(skipped="fills were recorded by hand")
-        if synced is not None and services.ledger.holdings_confirmations() > synced:
-            return outcome(skipped="your brokerage sync replaced them")
-        return outcome(skipped="the ledger changed since the alert, so auto-record can't "
-                               "tell which of its trades were made")
+        return unknown()
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(alert)))
     day = fill_day.date().isoformat()
     closes = services.close_prices()
@@ -521,13 +559,15 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
         try:
             services.ledger.record_trades(
                 rows, source="auto", cash_delta=delta, expected_version=seen,
-                expected_cash=cash, settings={_booked_key(alert): json.dumps(
+                expected_cash=cash, expected_settings=watched,
+                settings={_booked_key(alert): json.dumps(
                     {"version": seen + len(rows), "count": len(rows), "day": day})})
             break
         except CashChanged:
             continue
         except LedgerChanged:
-            return outcome(skipped="fills were recorded by hand")
+            # something landed while this planned: what it was decides, as above
+            return known() or unknown()
         except ValueError as exc:
             return outcome(skipped=f"the fills couldn't be booked ({exc})")
     else:
@@ -689,8 +729,9 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 _closing_data_overdue(
                     state, expected, now, may_send,
                     f"no new orders until the {' and '.join(alerts)} alert's trades are "
-                    "settled: record them or say you didn't make them (Execution page), or "
-                    "sync with your brokerage, with cash", what="auto-record")
+                    "settled (Execution page): record the ones you made that aren't in the "
+                    "ledger yet, or say there is nothing more to record; or sync with your "
+                    "brokerage, with cash", what="auto-record", holds=[h["id"] for h in held])
                 return {"status": "awaiting_reconciliation", "session": session,
                         "alerts": alerts}
         # what "recorded since this alert" is measured from: read before the

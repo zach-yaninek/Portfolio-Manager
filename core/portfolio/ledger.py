@@ -20,7 +20,7 @@ import re
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -364,7 +364,8 @@ class Ledger:
     def record_trades(self, rows, source: str = "manual", cash_delta: float | None = None,
                       expected_version: int | None = None,
                       expected_cash: float | None = None,
-                      settings: dict[str, str] | None = None) -> list[int]:
+                      settings: dict[str, str] | None = None,
+                      expected_settings: dict[str, str | None] | None = None) -> list[int]:
         """Record several trades, in the given order, as one transaction: all
         of them or — if any is rejected, e.g. an oversell — none.
 
@@ -373,7 +374,9 @@ class Ledger:
         refuse if the trades changed since ``expected_version``
         (LedgerChanged) and move cash by ``cash_delta`` from its current
         value (floored at 0): concurrent submissions can neither lose a cash
-        update nor book the same fills twice. ``expected_cash`` refuses
+        update nor book the same fills twice. ``expected_settings`` refuses
+        likewise if any of these settings changed (None: unset) — e.g. a
+        brokerage sync that moved no trade. ``expected_cash`` refuses
         (CashChanged) if cash moved since a plan was funded from it. Trades
         dated before existing ones are placed by replaying FIFO over the whole
         history (a historical oversell is refused). ``settings`` are written in
@@ -387,6 +390,9 @@ class Ledger:
                 raise LedgerChanged(
                     "trades were recorded since this was computed; reload and check "
                     "before recording again")
+            for key, value in (expected_settings or {}).items():
+                if self.get_setting(key) != value:
+                    raise LedgerChanged(f"{key} changed since this was planned")
             if expected_cash is not None and abs(self.cash - expected_cash) > 0.005:
                 raise CashChanged("cash changed since this was planned")
             ids = self._insert_rows(rows, source)
@@ -629,7 +635,7 @@ class Ledger:
     @_serialized
     def sync_positions(
         self, targets: dict[str, float], prices: dict[str, float], executed_at: str,
-        cash: float | None = None,
+        cash: float | None = None, at: datetime | None = None,
     ) -> list[dict]:
         """Record adjustment trades so positions match a brokerage snapshot.
 
@@ -641,7 +647,8 @@ class Ledger:
         set in the same transaction (a fill recorded meanwhile then moves it
         after, never under, the sync). With it, the sync is a complete
         snapshot, counted in holdings_confirmations (even one with nothing to
-        adjust). Returns the adjustments made.
+        adjust) and stamped with when it was made, ``at`` (now by default; see
+        holdings_synced_at). Returns the adjustments made.
         """
         wanted = {s.upper(): float(q) for s, q in targets.items()}
         if any(q < 0 for q in wanted.values()):
@@ -672,6 +679,8 @@ class Ledger:
             if cash is not None:   # positions and cash: a complete snapshot
                 self._write_setting("cash", repr(float(cash)))
                 self._count_confirmation()
+                self._write_setting("holdings_synced_at", (at or datetime.now(UTC))
+                                    .astimezone(UTC).isoformat(timespec="seconds"))
         except Exception:
             self._conn.rollback()
             raise
@@ -890,6 +899,13 @@ class Ledger:
             "INSERT INTO settings (key, value) VALUES ('holdings_confirmations', '1')"
             " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1,"
             " updated_at = datetime('now')")
+
+    @_serialized
+    def holdings_synced_at(self) -> datetime | None:
+        """When the latest complete brokerage snapshot was synced (UTC): one
+        made before an alert's trades could be made says nothing about them."""
+        value = self.get_setting("holdings_synced_at")
+        return datetime.fromisoformat(value) if value else None
 
     @_serialized
     def holdings_confirmations(self) -> int:

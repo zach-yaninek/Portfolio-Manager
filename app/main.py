@@ -30,6 +30,7 @@ from app.jobs import (
     alert_prefs,
     catch_up,
     make_scheduler,
+    open_holds,
     recorded_key,
     resolved_key,
     run_daily,
@@ -384,6 +385,7 @@ def _next_runs() -> dict:
 def alerts_status():
     state = load_state()
     report = state.get("last_report") or {}
+    holds = open_holds(services, state)     # one settled since the last run is gone
     return {
         "email": notify.config_summary(),
         "prefs": alert_prefs(services),
@@ -396,8 +398,8 @@ def alerts_status():
         "last_refit_at": state.get("last_refit_at"),
         "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
         "last_auto_record": state.get("last_auto_record"),
-        # an alert's fills couldn't be booked: no new orders until reconciled
-        "needs_reconciliation": state.get("needs_reconciliation"),
+        # an alert's trades are unknown: no new orders until you settle it
+        "needs_reconciliation": {"holds": holds} if holds else None,
         # every batch the latest auto-record pass settled or kept waiting
         "auto_record_log": state.get("last_auto_records")
         or ([state["last_auto_record"]] if state.get("last_auto_record") else []),
@@ -409,13 +411,13 @@ def alerts_status():
 
 @app.post("/api/holdings/confirm")
 def confirm_holdings(body: ConfirmIn):
-    """You didn't make the trades of the alert this hold is for: the holdings
-    recorded are what you hold, and orders may be sized from them again."""
-    holds = (load_state().get("needs_reconciliation") or {}).get("holds", [])
-    if body.hold_id not in {h["id"] for h in holds}:
+    """Nothing more to record for the alert this hold is for: the ledger
+    already shows what you did (you didn't make its trades, or you entered
+    the ones you made), so orders may be sized from it again."""
+    if body.hold_id not in {h["id"] for h in open_holds(services, load_state())}:
         raise HTTPException(409, "that alert's trades are already settled, or it isn't the "
                                  "one on hold: reload the page")
-    services.ledger.set_setting(resolved_key(body.hold_id), "no trades made")
+    services.ledger.set_setting(resolved_key(body.hold_id), "nothing more to record")
     return {"confirmed": body.hold_id}
 
 

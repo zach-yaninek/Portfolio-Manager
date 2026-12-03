@@ -747,9 +747,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   *auto-record* (opt-in; `auto_record_fills`) books an alert's trades at the next
   session's close as source `auto`, but only for an alert that actually went out
   before its deadline (not a send-free recompute, paused or unconfigured email, or a
-  failed send). It stands down if any trade was recorded after the alert was
-  computed, whatever date that trade carries (`Ledger.trades_version`; the version
-  decides, not the date — a sync dated today is a day after an alert it released).
+  failed send). It doesn't book over any change made after the alert was computed,
+  whatever date that change carries (`Ledger.trades_version`; the version decides,
+  not the date — a sync dated today is a day after an alert it released): it stands
+  down, and unless the change settles the alert (below), new orders wait for you.
   It books only sells the alert allowed, then buys budgeted against cash plus those
   proceeds at fill prices — booked in one transaction that first re-checks the
   ledger, so a fill entered by hand meanwhile makes it stand down instead of
@@ -760,15 +761,22 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   missing fills you made would repeat them — until the batch is booked. If it isn't
   booked (its close never came, it couldn't be booked, or the ledger changed in a
   way that doesn't say which of its trades were made — an unrelated fill, an
-  import), its trades are unknown, so no new orders go out until you settle that
-  alert: Record as executed for its orders (the legs you tick were made, the rest
-  weren't), "I didn't make those trades" for that hold (a stale page can't settle
-  another), or a brokerage sync with your cash — a complete snapshot (an import
-  sets no cash). A hand fill entered for one leg settles nothing. You are emailed
-  once per hold, again if that email expires undelivered, never once it is
-  settled; and the problem report says so each day it lasts. The alert's own
-  Record as executed, or a sync with cash since it, makes auto-record stand down
-  without a hold. A newer alert's fills (one already sent) queue behind a waiting
+  import, a sync made before they could be), its trades are unknown, so no new
+  orders go out until you settle that alert: Record as executed for its orders
+  (the legs you tick were made, the rest weren't — tick only those not in the
+  ledger yet), "Nothing more to record" for that hold once the ledger shows what
+  you did (you didn't trade, or you entered your fills yourself; a stale page
+  can't settle another hold), or a brokerage sync with your cash — a complete
+  snapshot (an import sets no cash). A hand fill entered for one leg settles
+  nothing. You are emailed once per hold, again if that email expires
+  undelivered, never once it is settled; the problem report says so each day it
+  lasts, and one still queued when the hold is settled is dropped. Auto-record
+  stands down without a hold for the alert's own Record as executed, or for a
+  sync with cash made after its fill session closed (even one that adjusted
+  nothing: it says the trades weren't made); a sync made earlier — that evening,
+  or the next morning — can't show trades made later. Both are checked again
+  inside the booking's transaction, so one landing while it plans counts too.
+  A newer alert's fills (one already sent) queue behind a waiting
   batch and are booked after it, in the order they were traded. A booking commits
   which alert it booked together with the fills, so a restart after a crash
   recognizes it instead of taking it for a fill entered by hand. Every batch it

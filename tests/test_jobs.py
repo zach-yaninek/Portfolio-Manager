@@ -796,7 +796,7 @@ def _alert_then_no_tuesday_close(monkeypatch):
     return svc
 
 
-def _settle_as_not_traded(client, hold_id):
+def _nothing_more_to_record(client, hold_id):
     return client.post("/api/holdings/confirm", json={"hold_id": hold_id})
 
 
@@ -819,7 +819,7 @@ def test_when_auto_record_gives_up_no_orders_go_out_until_you_reconcile(outbox, 
     assert len(outbox) == sent + 1
     monkeypatch.setattr(main, "services", svc)
     hold = load_state()["needs_reconciliation"]["holds"][0]
-    assert _settle_as_not_traded(ASGIClient(main.app), hold["id"]).status_code == 200
+    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"]).status_code == 200
     assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
     assert "needs_reconciliation" not in load_state()
     svc.ledger.close()
@@ -1093,11 +1093,12 @@ def test_an_unexplained_change_holds_orders_instead_of_repeating_the_alert(
     svc.ledger.close()
 
 
-def test_a_sync_with_cash_since_the_alert_stands_auto_record_down_without_a_hold(outbox):
+def test_a_sync_with_cash_after_the_fill_session_stands_auto_record_down_without_a_hold(
+        outbox):
     svc = _real_ledger_services(auto=True)
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     svc.ledger.sync_positions({"TLT": 5, "SPY": 1.7}, {"TLT": 80.0, "SPY": 700.0},
-                              "2026-11-10", cash=500.0)
+                              "2026-11-10", cash=500.0, at=et("2026-11-10 16:20"))
     svc.advance_on_refresh = True
     assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "processed"
     assert load_state()["last_auto_record"]["skipped"] == "your brokerage sync replaced them"
@@ -1132,7 +1133,7 @@ def _held_with_smtp_down(monkeypatch, outbox, fail_times):
     svc.pos = 6
     assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
     if fail_times:
-        assert load_state()["pending_email"]["hold_id"]                # the notice, queued
+        assert load_state()["pending_email"]["holds"]                  # the notice, queued
     return svc
 
 
@@ -1161,7 +1162,7 @@ def test_a_settled_holds_queued_notice_is_never_sent(outbox, monkeypatch):
     svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=1)
     monkeypatch.setattr(main, "services", svc)
     hold = load_state()["needs_reconciliation"]["holds"][0]
-    assert _settle_as_not_traded(ASGIClient(main.app), hold["id"]).status_code == 200
+    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"]).status_code == 200
     svc.pos = 7
     jobs.run_daily(svc, now=et("2026-11-11 16:40"))
     assert not any(s.startswith("[PFM] Action needed") for s in outbox)
@@ -1238,4 +1239,171 @@ def test_an_import_alone_doesnt_end_the_wait_it_sets_no_cash(outbox, monkeypatch
                               "2026-11-16", cash=300.0)
     assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
     assert svc.ledger.cash == 300.0
+    svc.ledger.close()
+
+
+# ------------------------------------------- check of the review-6 fix (69f7c4b)
+
+
+def test_a_sync_before_the_trades_doesnt_settle_the_alert(outbox):
+    """P1: a sync with cash on the alert's evening (fixing a small drift)
+    counted as a snapshot of trades made the next day: auto-record stood down
+    without a word, and the ledger never got them. A sync settles an alert
+    only if it was made after the alert's fill session closed."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert, armed
+    svc.ledger.sync_positions({"TLT": 20.05}, {"TLT": 80.0}, "2026-11-09", cash=500.0,
+                              at=et("2026-11-09 21:00"))              # before the trades
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    assert outbox[-1] == "[PFM] Action needed: the 2026-11-09 alert's trades"
+    svc.ledger.close()
+
+
+def test_an_in_sync_check_before_the_trades_still_lets_auto_record_book_them(outbox):
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-09", cash=500.0,
+                                     at=et("2026-11-09 21:00")) == []   # already in sync
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "processed"
+    assert _auto_days(svc) == ["2026-11-10"]
+    svc.ledger.close()
+
+
+def test_an_in_sync_check_then_an_import_holds_orders(outbox):
+    """The same, reaching review comment 5's outcome: the next morning's
+    import of the trades passed for settled by the evening's sync, and the
+    next orders were sized with the cash from before the trades."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-09", cash=500.0,
+                              at=et("2026-11-09 21:00"))
+    svc.ledger.replace_trades(pd.DataFrame([
+        {"symbol": "TLT", "side": "sell", "quantity": 15, "price": 80.0,
+         "executed_at": "2026-11-10"},
+        {"symbol": "SPY", "side": "buy", "quantity": 2, "price": 700.0,
+         "executed_at": "2026-11-10"}]), "2026-11-10", "2026-11-10")
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.close()
+
+
+def test_a_sync_after_the_fill_session_settles_the_alert_even_with_nothing_to_adjust(outbox):
+    """You didn't trade, and your sync after the close found nothing to
+    adjust: it changed no trade, but it is the complete snapshot that says
+    the alert's trades weren't made, so auto-record mustn't book them."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-10", cash=500.0,
+                                     at=et("2026-11-10 16:20")) == []
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "processed"
+    assert load_state()["last_auto_record"]["skipped"] == "your brokerage sync replaced them"
+    assert _auto_days(svc) == []
+    svc.ledger.close()
+
+
+def _while_auto_record_plans(monkeypatch, write):
+    """Run ``write`` once auto-record has checked the ledger and planned its
+    fills, before it books them."""
+    real = jobs.fund_buys
+    done = []
+
+    def fund_buys(*args, **kwargs):
+        out = real(*args, **kwargs)
+        if not done:
+            done.append(write())
+        return out
+    monkeypatch.setattr(jobs, "fund_buys", fund_buys)
+    return done
+
+
+def test_an_unrelated_fill_landing_while_auto_record_plans_holds_orders(outbox, monkeypatch):
+    """P2: the re-check inside the booking's transaction still read any
+    change as "fills were recorded by hand": an unrelated fill landing
+    meanwhile skipped the hold, and the next decision repeated the orders."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    landed = _while_auto_record_plans(monkeypatch, lambda: svc.ledger.record_trades(
+        [("AAPL", "buy", 1, 200.0, "2026-11-10")]))
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    assert landed and _auto_days(svc) == []
+    svc.pos = 7
+    assert jobs.run_daily(svc, now=et("2026-11-11 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.close()
+
+
+def test_a_sync_landing_while_auto_record_plans_stands_it_down(outbox, monkeypatch):
+    """A sync after the close that changed no trade and kept the cash slipped
+    past the booking's re-check: auto-record booked trades the snapshot said
+    weren't made."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    _while_auto_record_plans(monkeypatch, lambda: svc.ledger.sync_positions(
+        {"TLT": 20}, {"TLT": 80.0}, "2026-11-10", cash=500.0, at=et("2026-11-10 16:39")))
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "processed"
+    assert load_state()["last_auto_record"]["skipped"] == "your brokerage sync replaced them"
+    assert _auto_days(svc) == []
+    svc.ledger.close()
+
+
+def test_a_settled_holds_queued_problem_report_is_never_sent(outbox, monkeypatch):
+    """P2: only a hold's own notice was tied to it. The daily problem report
+    ("no new orders until ... settled"), queued while SMTP was down, still
+    went out after you settled, ahead of the rebalance."""
+    from asgi import ASGIClient
+
+    from app import main
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-17 07:00"))                   # next morning: queued
+    state = load_state()
+    assert state["pending_email"]["subject"] == "[PFM] Problem: auto-record failed"
+    monkeypatch.setattr(main, "services", svc)
+    hold = state["needs_reconciliation"]["holds"][0]
+    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"]).status_code == 200
+    sent = len(outbox)
+    assert jobs.run_daily(svc, now=et("2026-11-17 09:00"))["status"] == "processed"
+    assert not any(s.startswith("[PFM] Problem") for s in outbox[sent:])
+    assert "pending_email" not in load_state()
+    svc.ledger.close()
+
+
+def test_the_hold_notice_offers_a_true_answer_when_your_fills_are_already_in(
+        outbox, monkeypatch):
+    """P2: the notice told you to Record as executed the trades you made,
+    which books again the ones you had entered yourself. It asks only for
+    trades not in the ledger yet, and offers "Nothing more to record"."""
+    texts = {}
+    monkeypatch.setattr(notify, "send_email",
+                        lambda subject, text, html=None, **kw: texts.setdefault(subject, text))
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.ledger.record_trades([("TLT", "sell", 15, 80.0, "2026-11-10"),
+                              ("SPY", "buy", 1.7, 700.0, "2026-11-10")])   # entered by hand
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    notice = texts["[PFM] Action needed: the 2026-11-09 alert's trades"]
+    assert "aren't in the ledger yet" in notice and "Nothing more to record" in notice
+    svc.ledger.close()
+
+
+def test_a_settled_hold_leaves_the_page_at_once(outbox, monkeypatch):
+    """A hold you settled stayed on the Execution page, its button live,
+    until the next run."""
+    from asgi import ASGIClient
+
+    from app import main
+    svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=0)
+    monkeypatch.setattr(main, "services", svc)
+    client = ASGIClient(main.app)
+    hold = client.get("/api/alerts/status").json()["needs_reconciliation"]["holds"][0]
+    assert _nothing_more_to_record(client, hold["id"]).status_code == 200
+    assert client.get("/api/alerts/status").json()["needs_reconciliation"] is None
+    assert _nothing_more_to_record(client, hold["id"]).status_code == 409    # already settled
     svc.ledger.close()

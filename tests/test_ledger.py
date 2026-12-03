@@ -1,3 +1,5 @@
+from datetime import UTC, datetime, timedelta
+
 import pandas as pd
 import pytest
 
@@ -666,4 +668,35 @@ def test_a_sync_sets_its_cash_in_the_same_transaction():
     assert led.holdings_confirmations() == 1
     led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11", cash=900.0)   # complete
     assert led.holdings_confirmations() == 2
+    led.close()
+
+
+def test_a_complete_sync_records_when_it_was_made():
+    """What a sync says about an alert's trades depends on when it was made:
+    one made before they could be made says nothing about them."""
+    led = Ledger(":memory:")
+    assert led.holdings_synced_at() is None
+    at = datetime(2026, 11, 10, 21, 20, tzinfo=UTC)
+    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-10", cash=900.0, at=at)
+    assert led.holdings_synced_at() == at
+    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11",
+                       at=at + timedelta(days=1))                     # no cash: not complete
+    assert led.holdings_synced_at() == at
+    before = datetime.now(UTC).replace(microsecond=0)
+    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11", cash=900.0)
+    assert led.holdings_synced_at() >= before
+    led.close()
+
+
+def test_a_booking_can_require_settings_unchanged_within_its_transaction():
+    from core.portfolio.ledger import LedgerChanged
+    led = Ledger(":memory:")
+    led.set_setting("holdings_confirmations", "3")
+    with pytest.raises(LedgerChanged):
+        led.record_trades([("SPY", "buy", 1, 50.0, "2026-11-10")],
+                          expected_settings={"holdings_confirmations": "2"})
+    assert led.position_quantity("SPY") == 0
+    led.record_trades([("SPY", "buy", 1, 50.0, "2026-11-10")],
+                      expected_settings={"holdings_confirmations": "3", "absent": None})
+    assert led.position_quantity("SPY") == 1
     led.close()

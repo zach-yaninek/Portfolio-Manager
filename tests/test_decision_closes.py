@@ -139,3 +139,16 @@ def test_a_stale_proxy_behind_a_live_wrapper_holds_the_decision(monkeypatch, tmp
     monkeypatch.setattr(s, "model_symbols", lambda: [*MODEL, "IBIT"])
     monkeypatch.setattr(s, "_proxy", lambda sym: "BTC-USD" if sym == "IBIT" else None)
     assert s.missing_closes(idx[-1]) == ["BTC-USD"]
+
+
+def test_a_stale_proxy_shared_by_two_wrappers_holds_while_either_trades(monkeypatch, tmp_path):
+    """Check of the review-6 fix: with two wrappers on one proxy only the
+    last one counted, so a halted FBTC hid a live IBIT."""
+    idx = pd.bdate_range("2026-11-02", periods=8)
+    panel, _ = _panel(["^GSPC", *MODEL, "IBIT", "FBTC", "BTC-USD"], days=8,
+                      missing={("BTC-USD", d) for d in idx[1:]}
+                      | {("FBTC", d) for d in idx[2:]})               # halted for the window
+    s = _services(monkeypatch, tmp_path, panel)
+    monkeypatch.setattr(s, "model_symbols", lambda: [*MODEL, "IBIT", "FBTC"])
+    monkeypatch.setattr(s, "_proxy", lambda sym: "BTC-USD" if sym in ("IBIT", "FBTC") else None)
+    assert s.missing_closes(idx[-1]) == ["BTC-USD"]

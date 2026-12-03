@@ -293,8 +293,11 @@ class Services:
             # whole window (delisted) falls back to that rule
             return sym in refused and str(refused[sym].get("last", "")) >= window
 
-        # a model's proxy series (BTC-USD for IBIT), by the wrapper it stands for
-        wrappers = {p: w for w in self.model_symbols() if (p := self._proxy(w))}
+        # a model's proxy series (BTC-USD for IBIT), with the wrappers it stands for
+        wrappers: dict[str, list[str]] = {}
+        for w in self.model_symbols():
+            if p := self._proxy(w):
+                wrappers.setdefault(p, []).append(w)
         missing = []
         for sym in sorted(self.decision_symbols()):
             if disputed(sym):   # its cached prices, this session's included
@@ -307,10 +310,9 @@ class Services:
             today = col.get(session)
             if today is None or pd.isna(today):
                 # quiet for the whole window reads as halted — but not a proxy
-                # whose wrapper still trades: its model would read stale data
-                wrapper = wrappers.get(sym)
-                live_wrapper = wrapper in recent and recent[wrapper].notna().any() \
-                    if wrapper else False
+                # a wrapper still trades on: its model would read stale data
+                live_wrapper = any(w in recent and recent[w].notna().any()
+                                   for w in wrappers.get(sym, []))
                 if col.iloc[:-1].notna().any() or live_wrapper:
                     missing.append(sym)
         # the risk-free rate sets the optimizer's hurdle: a disputed quote is
