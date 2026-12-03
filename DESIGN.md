@@ -720,7 +720,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   so), or before auto-record books a batch the run would book first (a preview books
   nothing and places no hold). It decides each batch with the run's own checks, so a
   batch auto-record would stand down for stops nothing: the run books nothing for it
-  either, and sends the orders the preview shows.
+  either, and sends the orders the preview shows. `pfm daily --show` after a run that
+  stopped short of deciding (in back-off, say) decides a batch that run left waiting
+  the same way, rather than repeat what it said: one you have recorded since, or
+  synced after its close, holds nothing back (it prints the latest signal), and any
+  other fill since means the run will hold orders (it says so).
 - **Alert policy.** Email when trades are due (decision day or regime trigger, and the
   trade rule says the gain beats the cost) with the exact orders (sells first, dollars
   and shares, PDT notes, execution timing); one check-in per period when nothing is
@@ -734,11 +738,14 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   in 12.2–12.5) with live's rule, leftover proceeds earning nothing: Sharpe 0.81 vs
   0.83, CAGR 8.6% vs 8.75%, same drawdown and turnover. That is noise-level (12.6), so section 12's tables keep the
   engine's rule. Failures (Yahoo, refit) email at most once a day while
-  retrying (a hold's daily reminder, below, keeps its own clock). An email that
+  retrying: the first at once, then by the calendar, from the first run after 6 am
+  (a hold's daily reminder, below, keeps its own clock). An email that
   fails to send is retried only while alerts are on, until its deadline: for
   orders, the next session's close (1 pm on early-close days), after
   which they're stale; two days for anything else. The retry slot never lets a problem
-  report or note displace a waiting trade alert, and state is saved on every run, so a
+  report or note displace a waiting trade alert, nor a failure report a hold's notice or
+  reminder (the failure tries again at its next retry); a report that goes out drops
+  one still queued on the same once-a-day clock; and state is saved on every run, so a
   retry is never sent twice. "In time" is judged when the email actually goes out,
   not when the job started (a Mac can sleep mid-job), and a trade alert whose orders
   expired before it could be sent — new or queued — is never sent. Each email is
@@ -764,7 +771,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   alert's legs or none: if a fill-day close is missing it waits for it (up to five
   days) rather than book half a rebalance, and says so on the Execution page and in
   the next email. The next decision waits with it — orders sized on a ledger
-  missing fills you made would repeat them — until the batch is booked. If it isn't
+  missing fills you made would repeat them — until the batch is booked (still waiting
+  the next morning, it is reported as a problem; once nothing waits for it — auto-record
+  switched off, or the alert's fills recorded or synced since — the page and `pfm
+  status` stop saying so, and the next run decides). If it isn't
   booked (its close never came, it couldn't be booked, or the ledger changed in a
   way that doesn't say which of its trades were made — an unrelated fill, an
   import, a pre-close sync that adjusted shares), its trades are unknown, so no new
@@ -784,7 +794,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   weekends too (the first run from 6 am), on its own clock — a failure report that
   day doesn't replace it, a notice that went out that day (from the retry queue too)
   is that day's reminder, and none is tried while a notice waits in that queue — and
-  one still queued when the hold is settled is dropped. `pfm status` says it's
+  one still queued when the hold is settled is dropped (the page and `pfm status` stop
+  saying it's being retried at once). `pfm status` says it's
   waiting for you from the start (an error from before the hold, which the run has
   outlived, gives way to it) until you settle it, and `pfm daily --show` says what
   settles it even when the run backed off. Auto-record

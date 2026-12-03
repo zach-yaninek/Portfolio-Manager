@@ -35,6 +35,7 @@ from app.jobs import (
     resolved_key,
     run_daily,
     run_weekly_refit,
+    standing,
 )
 from app.services import Services
 from app.state import load_state
@@ -388,7 +389,11 @@ def _next_runs() -> dict:
 def alerts_status():
     state = load_state()
     report = state.get("last_report") or {}
-    holds = open_holds(services, state)     # one settled since the last run is gone
+    # as it stands now, not as the last run left it: a hold settled since is
+    # gone, with its queued email, and a wait for auto-record that nothing
+    # waits for any more is no error
+    now = standing(services, state)
+    holds = now["holds"]
     return {
         "email": notify.config_summary(),
         "prefs": alert_prefs(services),
@@ -396,13 +401,15 @@ def alerts_status():
         "next_runs": _next_runs(),
         "last_processed_session": state.get("last_processed_session"),
         "last_email": state.get("last_email"),
-        "pending_email": bool(state.get("pending_email")),
-        "last_error": state.get("last_error"),
+        "pending_email": bool(now["pending_email"]),
+        "last_error": now["last_error"],
         "last_refit_at": state.get("last_refit_at"),
         "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
         "last_auto_record": state.get("last_auto_record"),
         # an alert's trades are unknown: no new orders until you settle it
         "needs_reconciliation": {"holds": holds} if holds else None,
+        # what the next run will find holds new orders back (pfm daily --show)
+        "held_back": now["held_back"],
         "cash": services.cash(),        # shown beside the cash a hold is settled with
         # every batch the latest auto-record pass settled or kept waiting
         "auto_record_log": state.get("last_auto_records")

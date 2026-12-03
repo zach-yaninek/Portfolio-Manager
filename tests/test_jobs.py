@@ -1761,7 +1761,7 @@ def test_a_preview_says_when_the_run_will_hold_orders(outbox, monkeypatch, capsy
     before = load_state()
     out = _pfm(monkeypatch, capsys, svc)("2026-11-10 16:38", "daily", "--no-email", "--show")
     assert '"would_hold"' in out and "ORDERS" not in out
-    assert "the scheduled run does" not in out
+    assert "the scheduled run books them" not in out
     assert ("auto-record can't book the 2026-11-09 alert's trades (the ledger changed since "
             "the alert, so auto-record can't tell which of its trades were made)") in out
     after = load_state()
@@ -1813,30 +1813,60 @@ def test_a_preview_after_a_crash_sees_the_batch_the_run_recognizes_as_booked(
 # ------------------------ check of the hold reminder and --show (ad50486)
 
 
+NOTICE = "[PFM] Action needed: the 2026-11-09 alert's trades"
+REMINDER = "[PFM] Waiting for you: orders on hold"
+
+
+def _hourly(svc, outbox, start, end, before=lambda when: None):
+    """The service's runs from ``start`` to ``end``, hourly as it retries,
+    with each close coming in on time: [(run, email sent)]."""
+    emails, when = [], et(start)
+    while when < et(end):
+        before(when)
+        svc.pos = svc.mp.index.get_loc(pd.Timestamp(latest_completed_session(when)))
+        sent = len(outbox)
+        jobs.run_daily(svc, now=when)
+        emails += [(when.strftime("%a %H:%M"), subject) for subject in outbox[sent:]]
+        when += timedelta(hours=1)
+    return emails
+
+
 def test_a_hold_is_reminded_once_each_morning_weekends_too(outbox, monkeypatch):
     """P3: the reminder waited 20 hours from the last one, and "the next
     morning" lasts all weekend (Friday's close stays the latest): each came
-    hours earlier than the one before — Sunday at 3:40, Monday at 0:40 — not
-    each morning, as promised. It follows the calendar: the first run from
-    6 am, once a day."""
+    4 hours earlier than the one before — Sunday at 2:40 and 22:40, Monday
+    none — not each morning, as promised. It follows the calendar: the first
+    run from 6 am, once a day."""
     svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=0, sessions=15)   # Tue 16:40
-    start = sent = len(outbox)
-    reminders, when = [], et("2026-11-10 17:40")
-    while when < et("2026-11-18 12:00"):                    # hourly, as the service retries
-        svc.pos = svc.mp.index.get_loc(pd.Timestamp(latest_completed_session(when)))
-        jobs.run_daily(svc, now=when)
-        reminders += [when.strftime("%a %H:%M")] * (len(outbox) - sent)
-        sent = len(outbox)
-        when += timedelta(hours=1)
-    assert reminders == [f"{day} 06:40" for day in
-                         ("Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed")]
-    assert set(outbox[start:]) == {"[PFM] Waiting for you: orders on hold"}
+    assert _hourly(svc, outbox, "2026-11-10 17:40", "2026-11-18 12:00") == [
+        (f"{day} 06:40", REMINDER) for day in ("Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue",
+                                               "Wed")]
     svc.ledger.close()
 
 
-@pytest.mark.parametrize("back_at", ["07:00", "08:00"])
+def test_a_notice_held_up_for_days_is_the_reminder_of_the_day_it_goes(outbox, monkeypatch):
+    """SMTP down from the hold until Saturday morning: no reminder is tried
+    while the notice waits in the queue (it expires once, and is queued
+    again); it goes out on Saturday as that day's reminder, and Sunday and
+    Monday are reminded as usual."""
+    svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=10**6, sessions=15)   # Tue 16:40
+
+    def smtp_back(when):
+        if when == et("2026-11-14 09:40"):
+            _failing_then(monkeypatch, outbox, fail_times=0)
+    assert _hourly(svc, outbox, "2026-11-10 17:40", "2026-11-17 12:00", smtp_back) == [
+        ("Sat 09:40", NOTICE), ("Sun 06:40", REMINDER), ("Mon 06:40", REMINDER),
+        ("Tue 06:40", REMINDER)]
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("runs, back_at", [
+    (["07:00", "08:00"], "07:00"),
+    (["07:00", "08:00"], "08:00"),
+    (["05:40", "06:20", "06:40"], "06:20"),     # a tick in back-off only retries the queue
+], ids=["back by 7", "back by 8", "sent by a tick in back-off"])
 def test_a_notice_going_out_from_the_queue_is_that_days_reminder(
-        outbox, monkeypatch, back_at):
+        outbox, monkeypatch, runs, back_at):
     """P3: queued overnight, the hold's notice went out with the morning's
     first run — and the reminder right behind it; with SMTP still down at 7,
     the reminder took the notice's place in the retry queue and went out
@@ -1844,16 +1874,16 @@ def test_a_notice_going_out_from_the_queue_is_that_days_reminder(
     the notice waits in the queue: it would displace it."""
     svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=99)   # Tue 16:40: queued
     sent = len(outbox)
-    for at in ("07:00", "08:00"):
+    for at in runs:
         if at == back_at:
             _failing_then(monkeypatch, outbox, fail_times=0)          # SMTP is back
         jobs.run_daily(svc, now=et(f"2026-11-11 {at}"))
         if at < back_at:
             assert load_state()["pending_email"]["kind"] == "reconcile"   # still the notice
-    assert outbox[sent:] == ["[PFM] Action needed: the 2026-11-09 alert's trades"]
+    assert outbox[sent:] == [NOTICE]
     svc.pos = 7
     jobs.run_daily(svc, now=et("2026-11-12 06:40"))                   # the next morning
-    assert outbox[sent + 1:] == ["[PFM] Waiting for you: orders on hold"]
+    assert outbox[sent + 1:] == [REMINDER]
     svc.ledger.close()
 
 
@@ -1876,3 +1906,168 @@ def test_daily_show_once_auto_record_is_off_doesnt_wait_for_it(outbox, monkeypat
     assert "Rebalance" in out                                          # the latest signal
     assert jobs.run_daily(svc, now=et("2026-11-11 17:45"))["status"] == "processed"
     svc.ledger.close()
+
+
+# ------------------------- check of the reminder clock and --show (2001823)
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
+@pytest.mark.parametrize("change", ["record as executed", "sync after the close",
+                                    "unrelated fill"])
+def test_daily_show_in_back_off_decides_a_waiting_batch_again(
+        outbox, monkeypatch, capsys, change, up):
+    """P3: in back-off, --show repeated the last run's "auto-record settles
+    the alert's fills first" after you recorded them or synced after their
+    close (the next run stands down and sends orders), or entered another
+    fill (it holds orders). The waiting batch is decided again, as the run
+    will decide it."""
+    svc = _bull_then_bear_ledger()
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    pfm("2026-11-09 16:40", "daily")                                   # the alert
+    _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    assert '"awaiting_fills"' in pfm("2026-11-11 16:40", "daily")
+    if change == "record as executed":
+        _record_as_executed(svc, "2026-11-09", [("SPY", "buy", 1.7, 705.0, "2026-11-10")])
+    elif change == "sync after the close":
+        svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-11", cash=500.0,
+                                  at=et("2026-11-11 16:50"))
+    else:
+        svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-11")])
+    out = pfm("2026-11-11 17:00", "daily", "--show")
+    assert '"backoff"' in out and "auto-record settles" not in out
+    run = jobs.run_daily(svc, now=et("2026-11-11 17:45"))["status"]
+    if change == "unrelated fill":
+        assert "the scheduled run will hold new orders until you settle them" in out
+        assert "ORDERS" not in out and run == "awaiting_reconciliation"
+    else:
+        assert "Rebalance" in out and run == "processed"               # the latest signal
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
+@pytest.mark.parametrize("change", ["auto-record off", "fills recorded by hand"])
+def test_the_wait_for_auto_record_is_no_error_once_nothing_waits_for_it(
+        outbox, monkeypatch, capsys, change, up):
+    """P3: once the wait was reported (the next morning), switching
+    auto-record off — or recording the alert's fills — left `pfm status` and
+    the page saying "auto-record failed: the decision waits for auto-record
+    ... retrying automatically" until a run got that far, up to an hour,
+    though --show and that run no longer wait. Ticked on again, it waits."""
+    from asgi import ASGIClient
+
+    from app import main
+    svc = _bull_then_bear_ledger()
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    pfm("2026-11-09 16:40", "daily")
+    _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    pfm("2026-11-11 16:40", "daily")
+    assert '"awaiting_fills"' in pfm("2026-11-12 07:00", "daily")        # the next morning
+    assert outbox[-1] == "[PFM] Problem: auto-record failed"
+    assert ("LAST ERROR       2026-11-12T07:00:00-05:00 auto-record: RuntimeError: the "
+            "decision waits for auto-record") in pfm("2026-11-12 07:05", "status")
+    if change == "auto-record off":
+        svc.ledger.set_setting("auto_record_fills", "0")               # unticked on the page
+    else:
+        _record_as_executed(svc, "2026-11-09", [("SPY", "buy", 1.7, 705.0, "2026-11-10")])
+    assert "LAST ERROR" not in pfm("2026-11-12 07:10", "status")
+    assert ASGIClient(main.app).get("/api/alerts/status").json()["last_error"] is None
+    if change == "auto-record off":
+        svc.ledger.set_setting("auto_record_fills", "1")               # ticked on again
+        assert "LAST ERROR" in pfm("2026-11-12 07:15", "status")
+        assert ASGIClient(main.app).get("/api/alerts/status").json()["last_error"]
+    svc.ledger.close()
+
+
+def test_a_failure_is_reported_once_each_day_not_every_20_hours(outbox, monkeypatch):
+    """P3: failure reports waited 20 hours from the last one, so a refit
+    failing on every catch-up tick was reported at drifting night hours —
+    Sunday 4:20, Monday 0:40 and 21:00, two on one date — not once a day as
+    promised. The first goes at once; then once a day, from the first run
+    after 6 am."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    monkeypatch.setattr(jobs, "weekly_refit", lambda services, refit_all=False: ["XYZ"])
+    reports, when = [], et("2026-11-14 08:00")
+    while when < et("2026-11-17 12:00"):
+        sent = len(outbox)
+        jobs.run_weekly_refit(svc, now=when)                           # each catch-up tick
+        reports += [when.strftime("%a %H:%M") for _ in outbox[sent:]]
+        when += timedelta(minutes=jobs.CATCH_UP_MINUTES)
+    assert reports == ["Sat 08:00", "Sun 06:00", "Mon 06:00", "Tue 06:00"]
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
+@pytest.mark.parametrize("queued", ["notice", "reminder"])
+def test_a_settled_holds_queued_email_isnt_said_to_be_retried(
+        outbox, monkeypatch, capsys, queued, up):
+    """P3: settled while its notice or reminder waited in the retry queue,
+    the hold left `pfm status` and the page at once, but its email was still
+    "(retrying)" — the next run drops it unsent."""
+    from asgi import ASGIClient
+
+    from app import main
+    if queued == "notice":
+        svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=1)    # Tue 16:40
+        at = "2026-11-10 16:50"
+    else:
+        svc = _held_since_monday(monkeypatch)
+        _failing_then(monkeypatch, outbox, fail_times=1)
+        jobs.run_daily(svc, now=et("2026-11-17 06:40"))
+        at = "2026-11-17 07:00"
+    subject = load_state()["pending_email"]["subject"]
+    assert subject == (NOTICE if queued == "notice" else REMINDER)
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    assert f"pending email    {subject} (retrying)" in pfm(at, "status")
+    assert _settled_by_hand(svc, monkeypatch, 500.0).status_code == 200
+    out = pfm(at, "status")
+    assert "pending email" not in out and "WAITING FOR YOU" not in out
+    assert ASGIClient(main.app).get("/api/alerts/status").json()["pending_email"] is False
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("back_at", ["16:20", "20:00"])
+@pytest.mark.parametrize("refit", ["fails", "works"])
+def test_a_failure_report_never_takes_a_holds_place_in_the_retry_queue(
+        outbox, monkeypatch, refit, back_at):
+    """P3: with SMTP down, a refit failing on every tick took the queued hold
+    reminder's place in the retry slot (the same priority); after the 16:35
+    run, when no new reminder is tried that day, it kept it — SMTP back that
+    evening, the report went out twice and that day's reminder never. A
+    failure report doesn't displace a hold's notice or reminder: its clock
+    isn't started, so the next failure tries it again."""
+    svc = _held_since_monday(monkeypatch)                              # its notice went out
+    failed = ["XYZ"] if refit == "fails" else []
+    monkeypatch.setattr(jobs, "weekly_refit", lambda services, refit_all=False: failed)
+    _failing_then(monkeypatch, outbox, fail_times=10**6)               # SMTP down from 05:00
+    ticks = [et("2026-11-17 05:00") + timedelta(minutes=20 * k) for k in range(48)]  # to 20:40
+    emails = []
+    for when in sorted(ticks + [et("2026-11-17 16:35")]):              # and the 16:35 cron run
+        if when == et(f"2026-11-17 {back_at}"):
+            _failing_then(monkeypatch, outbox, fail_times=0)           # SMTP is back
+        svc.pos = svc.mp.index.get_loc(pd.Timestamp(latest_completed_session(when)))
+        sent = len(outbox)
+        if when in ticks:
+            jobs.run_weekly_refit(svc, now=when)                       # a tick refits first
+        jobs.run_daily(svc, now=when)
+        emails += [(when.strftime("%H:%M"), subject) for subject in outbox[sent:]]
+    report = [(back_at, "[PFM] Problem: model refit failed")] if refit == "fails" else []
+    assert emails == report + [(back_at, REMINDER)]
+    svc.ledger.close()
+
+
+def test_a_failure_report_queued_then_sent_afresh_goes_out_once(outbox, monkeypatch):
+    """P3: SMTP down for a catch-up tick queued the failing refit's report;
+    back for the next tick, the refit sent a fresh one and the daily run then
+    flushed the queued copy — the same report twice in a minute. One that
+    goes out drops a queued report on the same once-a-day clock."""
+    svc = FakeServices(regime_path(["bull"] * 10), upto=4)              # Fri 11-06
+    jobs.run_daily(svc, now=et("2026-11-06 16:40"))
+    sent = len(outbox)
+    monkeypatch.setattr(jobs, "weekly_refit", lambda services, refit_all=False: ["XYZ"])
+    _failing_then(monkeypatch, outbox, fail_times=2)                    # down for the 08:00 tick
+    for at in ("08:00", "08:20"):                                       # refit first, then the run
+        jobs.run_weekly_refit(svc, now=et(f"2026-11-07 {at}"))
+        jobs.run_daily(svc, now=et(f"2026-11-07 {at}"))
+    assert outbox[sent:] == ["[PFM] Problem: model refit failed"]
+    assert "pending_email" not in load_state()

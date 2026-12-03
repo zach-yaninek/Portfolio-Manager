@@ -102,11 +102,12 @@ def cmd_open(_args) -> None:
 
 def cmd_daily(args) -> None:
     query = f"?force={str(args.force).lower()}&send={str(not args.no_email).lower()}"
-    result = _api(f"/api/jobs/daily{query}", method="POST")
+    result, services = _api(f"/api/jobs/daily{query}", method="POST"), None
     if result is None:  # no service running: do it in-process
         _setup_logging(to_file=True)
         from app.jobs import run_daily
-        result = run_daily(_services(), force=args.force, send=not args.no_email)
+        services = _services()
+        result = run_daily(services, force=args.force, send=not args.no_email)
     preview = result.pop("report", None)   # --no-email over an unprocessed session
     _print(result)
     if args.show:
@@ -116,8 +117,8 @@ def cmd_daily(args) -> None:
             state = load_state()
             if result.get("status") != "processed":
                 # it stopped before it got to what holds orders back (in
-                # back-off, say, or on a missing close): the state it left says
-                stop = _no_orders_yet(_held_back(state, _auto_record_on))
+                # back-off, say, or on a missing close): as it stands now
+                stop = _no_orders_yet(_standing(state, services)["held_back"] or {})
         if stop:   # not the latest signal's orders: you may have traded them already
             print("\n" + stop)
             return
@@ -143,32 +144,20 @@ def _no_orders_yet(result: dict) -> str | None:
     return None
 
 
-def _held_back(state: dict, auto_record_on) -> dict:
-    """What the state a run left says holds orders back, as that run's result
-    would have: alerts on hold (a run drops one settled since), or a batch
-    auto-record is waiting to book — while it's on: switched off since, the
-    next run drops its batches and decides at once."""
-    holds = (state.get("needs_reconciliation") or {}).get("holds")
-    if holds:
-        return {"status": "awaiting_reconciliation",
-                "alerts": [h["alert_session"] for h in holds]}
-    pending = (state.get("pending_fills") or {}).get("alert_session")
-    for outcome in state.get("last_auto_records") or []:
-        if outcome.get("waiting") and outcome["alert_session"] == pending:
-            if not auto_record_on():
-                break
-            return {"status": "awaiting_fills", "alert_session": pending,
-                    "waiting": outcome["waiting"]}
-    return {}
-
-
-def _auto_record_on() -> bool:
-    """Whether auto-record is on now: the service's setting, or the ledger's."""
-    settings = _api("/api/settings", timeout=10)
-    if settings is not None:
-        return bool(settings.get("auto_record_fills"))
-    from app.jobs import auto_record_enabled
-    return auto_record_enabled(_services())
+def _standing(state: dict, services=None) -> dict:
+    """jobs.standing — what a run would find now, not what the last one left
+    (a hold you settled is gone, with its queued email; a batch the last run
+    left waiting is decided again; an error saying the decision waits for
+    auto-record is moot once nothing waits for it): the running service's
+    view, or worked out here (through ``services``, when the job ran
+    in-process)."""
+    status = _api("/api/alerts/status", timeout=10) if services is None else None
+    if status is None:
+        from app.jobs import standing
+        return standing(services or _services(), state)
+    return {"holds": (status.get("needs_reconciliation") or {}).get("holds") or [],
+            "pending_email": state.get("pending_email") if status.get("pending_email") else None,
+            "held_back": status.get("held_back"), "last_error": status.get("last_error")}
 
 
 def cmd_refit(_args) -> None:
@@ -197,32 +186,26 @@ def cmd_status(_args) -> None:
     last_email = state.get("last_email")
     print("last email       " + (f"{last_email['at']}  {last_email['subject']}"
                                  if last_email else "—"))
-    if state.get("pending_email"):
-        print(f"pending email    {state['pending_email']['subject']} (retrying)")
+    # what you can end between runs, as it stands now — worked out only when
+    # the state has any of it: with no service to ask, that opens the ledger
+    now = {"holds": [], "pending_email": state.get("pending_email"),
+           "last_error": state.get("last_error")}
+    if ((state.get("needs_reconciliation") or {}).get("holds")
+            or (state.get("last_error") or {}).get("what") == "auto-record"):
+        now = _standing(state, None if up else _services())
+    if now["pending_email"]:
+        print(f"pending email    {now['pending_email']['subject']} (retrying)")
     report = state.get("last_report")
     if report and report.get("market"):
         m = report["market"]
         print(f"market regime    {m['regime']} (P(bear)={m['p_bear']:.0%}) as of {m['as_of']}")
         print(f"latest signal    {report['kind']} for {report['session']}")
-    held = _holds_now(state, up)
-    if held:   # no failure: only you can end it
+    if now["holds"]:   # no failure: only you can end it
         from app.jobs import on_hold
-        print(f"WAITING FOR YOU  {on_hold([h['alert_session'] for h in held])}")
-    err = state.get("last_error")
+        print(f"WAITING FOR YOU  {on_hold([h['alert_session'] for h in now['holds']])}")
+    err = now["last_error"]
     if err and not err.get("waits_for_you"):
         print(f"LAST ERROR       {err['at']} {err['what']}: {err['error']}")
-
-
-def _holds_now(state: dict, up: bool) -> list[dict]:
-    """The holds open now: one you settled is gone at once, not after the
-    next run (only a run places a hold, and it saves it to the state first)."""
-    if not (state.get("needs_reconciliation") or {}).get("holds"):
-        return []
-    status = _api("/api/alerts/status", timeout=10) if up else None
-    if status is not None:
-        return (status.get("needs_reconciliation") or {}).get("holds") or []
-    from app.jobs import open_holds
-    return open_holds(_services(), state)
 
 
 def cmd_email(args) -> None:

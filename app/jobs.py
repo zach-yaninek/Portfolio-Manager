@@ -45,11 +45,11 @@ from core.regimes import settings_key
 
 log = logging.getLogger("pfm.jobs")
 RETRY_MINUTES = 60          # back-off while an expected session's close is missing
-ERROR_EMAIL_INTERVAL = timedelta(hours=20)
 CATCH_UP_MINUTES = 20
 NON_TRADE_EMAIL_TTL = timedelta(days=2)    # check-ins, regime notes, problem reports
 STALE_CLOSE_ALERT = timedelta(hours=14)    # close still missing next morning -> tell user
-MORNING = time(6, 0)       # STALE_CLOSE_ALERT after a 4 pm close: hold reminders go from then
+MORNING = time(6, 0)       # STALE_CLOSE_ALERT after a 4 pm close: once-a-day emails
+                           # (failure reports, hold reminders) go from then
 AUTO_RECORD_PATIENCE = pd.Timedelta(days=5)   # wait this long for a fill session's closes
                                               # (decisions wait with it)
 
@@ -98,18 +98,38 @@ def _priority(message: dict) -> int:
 
 def _supersedes(new: dict, queued: dict) -> bool:
     """A delivered report makes a queued, no-more-important report for an
-    earlier session moot (problem reports stand on their own)."""
-    return ("error" not in (new.get("kind"), queued.get("kind"))
-            and (queued.get("session") or "") < (new.get("session") or "")
+    earlier session moot. Problem reports stand on their own — but one that
+    goes out is that day's on its once-a-day clock, so a queued one on the
+    same clock is dropped (a failure report's, or a hold reminder's)."""
+    if "error" in (new.get("kind"), queued.get("kind")):
+        return (new.get("kind") == queued.get("kind") == "error"
+                and bool(new.get("waits_for_you")) == bool(queued.get("waits_for_you")))
+    return ((queued.get("session") or "") < (new.get("session") or "")
             and _priority(queued) <= _priority(new))
+
+
+def _waits_on_you(message: dict) -> bool:
+    """A hold's notice or daily reminder: only you can end what it says."""
+    return message.get("kind") == "reconcile" or bool(message.get("waits_for_you"))
+
+
+def _takes_slot(message: dict, queued: dict) -> bool:
+    """Whether a message that failed to send takes the retry slot from the
+    one waiting there: a more important one does, and one as important —
+    except that a failure report never displaces a hold's notice or reminder
+    (its clock isn't started, so the next failure tries it again)."""
+    if _priority(message) != _priority(queued):
+        return _priority(message) > _priority(queued)
+    return _waits_on_you(message) or not _waits_on_you(queued)
 
 
 def _deliver(state: dict, message: dict, now: datetime) -> bool:
     """Send a message dict. On failure it is queued for retry with its
     *original* queued_at and deadline, unless a more important message is
     already waiting (one slot: a trade alert is never displaced by a problem
-    report or a note). On success it is logged and — only for a trade alert
-    delivered while its orders are still executable — arms auto-record."""
+    report or a note, nor a hold's notice or reminder by a failure report).
+    On success it is logged and — only for a trade alert delivered while its
+    orders are still executable — arms auto-record."""
     queued = state.get("pending_email")
     deadline = message.get("deadline")
     if _priority(message) == 3 and deadline and now > datetime.fromisoformat(deadline):
@@ -126,7 +146,7 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
         log.warning("email failed, will retry: %s", exc)
         message["error"] = str(exc)
         message["attempts"] = int(message.get("attempts", 0)) + 1
-        if queued is None or queued is message or _priority(message) >= _priority(queued):
+        if queued is None or queued is message or _takes_slot(message, queued):
             state["pending_email"] = message
         else:
             log.warning("not queueing %r: %r is waiting to be sent",
@@ -238,7 +258,8 @@ def _email_clock(waits_for_you: bool) -> str:
 def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
                     may_send: bool, holds: list[str] | None = None,
                     waits_for_you: bool = False) -> None:
-    """Record what stops the job and email it at most once a day. With
+    """Record what stops the job and email it at most once a day (by the
+    calendar, from 6 am; the first failure report at once). With
     ``waits_for_you`` it is no failure but a stop only you can end (orders on
     hold): no retry clears it, and it says so — on its own daily clock."""
     if waits_for_you:
@@ -258,11 +279,11 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
                 "Run `pfm status` for details.")
     clock = _email_clock(waits_for_you)
     last = state.get(clock)
-    if waits_for_you:   # each morning, by the calendar: 20 hours apart, each would come
-        # earlier than the last while "the next morning" lasts (all weekend)
-        due = now.time() >= MORNING and (last is None or _day(last) < now.date())
-    else:
-        due = last is None or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL
+    # once a day by the calendar, from the first run after 6 am: 20 hours
+    # apart, each would come earlier than the last — at night, two on one
+    # date. The first failure report goes at once ("loud failures")
+    due = ((last is None and not waits_for_you)
+           or (now.time() >= MORNING and (last is None or _day(last) < now.date())))
     # a report about holds goes with them: settled, it is never sent
     if may_send and due and _send_or_queue(state, subject, text, None, now, "error",
                                            holds=holds, waits_for_you=waits_for_you):
@@ -443,15 +464,28 @@ def open_holds(services: Services, state: dict) -> list[dict]:
                     or services.ledger.get_setting(resolved_key(h["id"])))]
 
 
+def _goes_with_a_settled_hold(state: dict, still: list[dict]) -> bool:
+    """Whether the email waiting in the retry queue was for a hold settled
+    since (``still`` are the open ones): its notice, or the reminder saying
+    no new orders go out until it's settled — it would stop orders that have
+    resumed."""
+    held = {h["id"] for h in (state.get("needs_reconciliation") or {}).get("holds", [])}
+    settled = held - {h["id"] for h in still}
+    return bool(settled & set((state.get("pending_email") or {}).get("holds") or []))
+
+
+def pending_email(state: dict, still: list[dict]) -> dict | None:
+    """The email being retried, as the page and `pfm status` say it: not one
+    going with a hold settled since (``still`` are the open ones) — the next
+    run drops it unsent."""
+    return None if _goes_with_a_settled_hold(state, still) else state.get("pending_email")
+
+
 def _unsettled(services: Services, state: dict) -> list[dict]:
     """The holds still open. Settled ones are dropped, with anything still
-    waiting in the retry queue on their behalf — their notice, or the problem
-    report saying no new orders go out until they're settled: it would stop
-    orders that have resumed."""
-    held = (state.get("needs_reconciliation") or {}).get("holds", [])
+    waiting in the retry queue on their behalf (_goes_with_a_settled_hold)."""
     still = open_holds(services, state)
-    settled = {h["id"] for h in held} - {h["id"] for h in still}
-    if settled & set((state.get("pending_email") or {}).get("holds") or []):
+    if _goes_with_a_settled_hold(state, still):
         state.pop("pending_email")
     if still:
         state["needs_reconciliation"] = {"holds": still}
@@ -785,14 +819,47 @@ def _no_orders_yet(services: Services, state: dict, session: str) -> dict | None
             continue
         if fate == "book":
             return {"status": "awaiting_fills", "session": session, "alert_session": alert,
-                    "waiting": "a preview doesn't book them; the scheduled run does, then "
-                               "sizes the orders"}
+                    "waiting": "the scheduled run books them, then sizes the orders"}
         if fate == "waiting":
             return {"status": "awaiting_fills", "session": session, "alert_session": alert,
                     "waiting": detail}
         return {"status": "would_hold", "session": session, "alert_session": alert,
                 "reason": detail}
     return None
+
+
+def held_back(services: Services, state: dict, now: datetime | None = None) -> dict | None:
+    """What holds new orders back now, read only, as the next run will find
+    it — for `pfm daily --show` after a run that stopped short of deciding
+    (in back-off, say): alerts on hold, or the batch the last run left
+    waiting for auto-record, decided again (_no_orders_yet) — recorded since,
+    or synced after its close, it stands down; any other fill since will
+    hold orders; with auto-record off, the run drops it. Nothing else is
+    decided ahead of the run: on a missing close, the latest signal stands."""
+    pending = (state.get("pending_fills") or {}).get("alert_session")
+    waited = any(o.get("waiting") and o["alert_session"] == pending
+                 for o in state.get("last_auto_records") or [])
+    if not (waited or (state.get("needs_reconciliation") or {}).get("holds")):
+        return None
+    return _no_orders_yet(services, state, latest_completed_session(_now(now)).isoformat())
+
+
+def standing(services: Services, state: dict) -> dict:
+    """What the page and `pfm status` show that you can change between runs,
+    as it stands now (read only): the holds still open — one you settled is
+    gone at once; the email being retried — not one going with a hold you
+    settled (pending_email); what holds orders back (held_back); and the last
+    error — not one saying the decision waits for auto-record once nothing
+    waits for it (switched off, or the alert's fills recorded or synced
+    since): the next run decides."""
+    holds = open_holds(services, state)
+    held = held_back(services, state)
+    error = state.get("last_error")
+    if (error and error.get("what") == "auto-record"
+            and (held or {}).get("status") != "awaiting_fills"):
+        error = None
+    return {"holds": holds, "pending_email": pending_email(state, holds),
+            "held_back": held, "last_error": error}
 
 
 def _run_daily(services: Services, state: dict, force: bool, send: bool,
