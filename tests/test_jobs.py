@@ -1551,3 +1551,253 @@ def test_the_daily_reminder_of_a_hold_says_it_waits_for_you(outbox, monkeypatch)
     error = load_state()["last_error"]
     assert error["waits_for_you"] is True and "RuntimeError" not in error["error"]
     svc.ledger.close()
+
+
+# ----------------------- check of the preview gate and hold reminder (81c0e38)
+
+
+def _pfm(monkeypatch, capsys, svc):
+    """``pfm ...`` while the login service runs: the CLI calls the app's API,
+    whose jobs run at the time passed with each command."""
+    from asgi import ASGIClient
+
+    from app import cli, main
+    monkeypatch.setattr(main, "services", svc)
+    client = ASGIClient(main.app)
+
+    def api(path, method="GET", timeout=0):
+        res = client.request(method, path)
+        assert res.status_code == 200, res.text
+        return res.json()
+    monkeypatch.setattr(cli, "_api", api)
+    clock = {"t": None}
+    real_now = jobs._now
+    monkeypatch.setattr(jobs, "_now", lambda now=None: real_now(now or clock["t"]))
+
+    def pfm(when, *argv):
+        clock["t"] = et(when)
+        capsys.readouterr()
+        cli.main(list(argv))
+        return capsys.readouterr().out
+    return pfm
+
+
+SETTLE = "No new orders until the 2026-11-09 alert's trades are settled"
+
+
+@pytest.mark.parametrize("argv", [["daily", "--show"], ["daily", "--no-email", "--show"]])
+def test_daily_show_in_back_off_during_a_hold_says_what_settles_it(
+        outbox, monkeypatch, capsys, argv):
+    """P3: `pfm daily --show` printed the held alert's ORDERS whenever the run
+    was in back-off — nearly always, with the service retrying every hour —
+    as the README promised it wouldn't. It now reads what holds orders back
+    from the state the run left, whatever the run's own status."""
+    svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=0)      # held at Tue 16:40
+    pfm = _pfm(monkeypatch, capsys, svc)
+    out = pfm("2026-11-10 17:00", *argv)
+    assert '"backoff"' in out
+    assert SETTLE in out and "ORDERS" not in out
+    svc.ledger.close()
+
+
+def test_daily_show_in_back_off_while_auto_record_waits_says_so(outbox, monkeypatch, capsys):
+    """The same gap while auto-record waits for a missing close: the run says
+    "No orders yet", the back-off tick printed the alert's orders again."""
+    svc = _bull_then_bear_ledger()
+    pfm = _pfm(monkeypatch, capsys, svc)
+    out = pfm("2026-11-09 16:40", "daily", "--show")                  # the alert
+    assert "ORDERS" in out                                             # yours to place
+    _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    assert '"awaiting_fills"' in pfm("2026-11-11 16:40", "daily")
+    out = pfm("2026-11-11 17:00", "daily", "--show")
+    assert '"backoff"' in out and "ORDERS" not in out
+    assert ("No orders yet: auto-record settles the 2026-11-09 alert's fills first "
+            "(no final 2026-11-10 close yet for SPY)") in out
+    svc.ledger.close()
+
+
+def test_a_hold_replaces_the_retrying_error_of_the_wait_it_ends(outbox, monkeypatch, capsys):
+    """P3: for a hold's first evening the page said "auto-record failed ...
+    the decision waits for auto-record ... — retrying automatically", and
+    `pfm status` printed it as the last error, beside a hold saying
+    auto-record gave up. The hold is recorded as waiting for you at once;
+    its reminder email still waits for the next morning."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    jobs.run_daily(svc, now=et("2026-11-14 07:00"))                    # still waiting
+    assert load_state()["last_error"]["what"] == "auto-record"
+    sent = len(outbox)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    assert outbox[sent:] == ["[PFM] Action needed: the 2026-11-09 alert's trades"]
+    assert load_state()["last_error"]["waits_for_you"] is True
+    out = _pfm(monkeypatch, capsys, svc)("2026-11-16 16:50", "status")
+    assert f"WAITING FOR YOU  {SETTLE[:1].lower()}{SETTLE[1:]}" in out
+    assert "LAST ERROR" not in out and "retrying" not in out
+    svc.ledger.close()
+
+
+def _held_since_monday(monkeypatch):
+    """A hold from Monday's 16:40 run, its close never having come."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    return svc
+
+
+def test_a_failing_refit_doesnt_take_the_holds_daily_reminder(outbox, monkeypatch):
+    """P3: the hold's daily reminder shared the failure reports' once-a-day
+    clock, and the catch-up tick runs the refit first: a refit failing every
+    day took the slot, and no "Waiting for you" went out while the hold
+    stood. The reminder has its own clock."""
+    svc = _held_since_monday(monkeypatch)
+    monkeypatch.setattr(jobs, "weekly_refit", lambda services, refit_all=False: ["XYZ"])
+    sent = len(outbox)
+    for day, pos in (("2026-11-17", 10), ("2026-11-18", 11)):
+        svc.pos = pos
+        jobs.run_weekly_refit(svc, now=et(f"{day} 06:20"))             # the tick: refit first
+        jobs.run_daily(svc, now=et(f"{day} 06:20"))
+    assert outbox[sent:] == ["[PFM] Problem: model refit failed",
+                             "[PFM] Waiting for you: orders on hold"] * 2
+    svc.ledger.close()
+
+
+def test_a_reminder_delivered_late_keeps_to_its_own_clock(outbox, monkeypatch):
+    """Queued while SMTP was down and delivered by a later run, the reminder
+    started the failure reports' clock instead of its own: that day's real
+    failure report was held back, and a second reminder went out."""
+    svc = _held_since_monday(monkeypatch)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et("2026-11-17 06:20"))                    # reminder: queued
+    assert load_state()["pending_email"]["subject"] == "[PFM] Waiting for you: orders on hold"
+    jobs.run_daily(svc, now=et("2026-11-17 07:30"))                    # delivered from the queue
+    monkeypatch.setattr(jobs, "weekly_refit", lambda services, refit_all=False: ["XYZ"])
+    jobs.run_weekly_refit(svc, now=et("2026-11-17 08:40"))
+    jobs.run_daily(svc, now=et("2026-11-17 08:40"))
+    assert outbox.count("[PFM] Waiting for you: orders on hold") == 1
+    assert outbox[-1] == "[PFM] Problem: model refit failed"
+    svc.ledger.close()
+
+
+def test_a_hold_found_in_the_morning_sends_one_email_not_two(outbox, monkeypatch):
+    """A hold first found by a morning run (the Mac slept through the close)
+    sent its notice and that morning's reminder together, saying the same
+    thing twice. The notice is that morning's reminder."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-10")])
+    svc.pos = 6
+    sent = len(outbox)
+    assert jobs.run_daily(svc, now=et("2026-11-11 07:00"))["status"] == "awaiting_reconciliation"
+    assert outbox[sent:] == ["[PFM] Action needed: the 2026-11-09 alert's trades"]
+    svc.pos = 7
+    jobs.run_daily(svc, now=et("2026-11-12 07:00"))                    # the next morning
+    assert outbox[-1] == "[PFM] Waiting for you: orders on hold"
+    svc.ledger.close()
+
+
+def test_pfm_status_stops_waiting_for_you_once_you_settle(outbox, monkeypatch, capsys):
+    """P3: after "Nothing more to record", `pfm status` (which the reminder
+    points you to) still said WAITING FOR YOU ... settle it, until a run
+    processed a session — up to an hour with the service backing off."""
+    svc = _held_since_monday(monkeypatch)
+    jobs.run_daily(svc, now=et("2026-11-17 07:00"))                    # the reminder
+    pfm = _pfm(monkeypatch, capsys, svc)
+    assert "WAITING FOR YOU" in pfm("2026-11-17 07:05", "status")
+    assert _settled_by_hand(svc, monkeypatch, 500.0).status_code == 200
+    out = pfm("2026-11-17 07:10", "status")
+    assert "WAITING FOR YOU" not in out and "LAST ERROR" not in out
+    assert jobs.run_daily(svc, now=et("2026-11-17 07:20"))["status"] == "backoff"
+    assert "last_error" not in load_state()                            # nor in the API
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("settle", ["record as executed", "sync after the close"])
+def test_a_preview_shows_the_orders_the_run_sends_after_standing_down(
+        outbox, monkeypatch, capsys, settle):
+    """P3: a preview withheld orders for any batch auto-record had yet to
+    settle, saying the run would book it — even one the run stands down for
+    (you recorded or synced the alert's trades), whose orders it then sent.
+    It shows them."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert, armed
+    if settle == "record as executed":
+        _record_as_executed(svc, "2026-11-09", [("SPY", "buy", 1.7, 705.0, "2026-11-10")])
+    else:
+        svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-10", cash=500.0,
+                                  at=et("2026-11-10 16:20"))
+    svc.pos = 7                                                        # Wednesday: bear flip
+    pfm = _pfm(monkeypatch, capsys, svc)
+    out = pfm("2026-11-11 16:38", "daily", "--no-email", "--show")
+    assert '"preview"' in out and "ORDERS" in out
+    preview = jobs.run_daily(svc, send=False, now=et("2026-11-11 16:39"))
+    run = jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    assert run["status"] == "processed" and run["kind"] == preview["kind"] == "urgent"
+    assert _orders(preview["report"]["trades"]) == _orders(load_state()["last_report"]["trades"])
+    assert _auto_days(svc) == []                                       # it booked nothing
+    svc.ledger.close()
+
+
+def _orders(trades):
+    return [(t["symbol"], t["side"], round(t["dollars"], 2)) for t in trades]
+
+
+def test_a_preview_says_when_the_run_will_hold_orders(outbox, monkeypatch, capsys):
+    """P3: with a fill entered since the alert, the preview said the
+    scheduled run would book the alert's fills and then size orders; the run
+    booked nothing and held orders instead. The preview says it will hold
+    them (and places no hold itself)."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-10")])   # unrelated
+    svc.pos = 6
+    before = load_state()
+    out = _pfm(monkeypatch, capsys, svc)("2026-11-10 16:38", "daily", "--no-email", "--show")
+    assert '"would_hold"' in out and "ORDERS" not in out
+    assert "the scheduled run does" not in out
+    assert ("auto-record can't book the 2026-11-09 alert's trades (the ledger changed since "
+            "the alert, so auto-record can't tell which of its trades were made)") in out
+    after = load_state()
+    for key in ("needs_reconciliation", "pending_fills", "last_auto_record", "pending_email"):
+        assert after.get(key) == before.get(key), key
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    svc.ledger.close()
+
+
+def test_a_preview_while_a_close_is_missing_says_what_the_run_waits_for(outbox, monkeypatch):
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    preview = jobs.run_daily(svc, send=False, now=et("2026-11-11 16:38"))
+    run = jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    assert preview == {**run, "status": "awaiting_fills"}
+    assert preview["waiting"] == "no final 2026-11-10 close yet for SPY"
+    svc.ledger.close()
+
+
+def test_a_preview_after_a_crash_sees_the_batch_the_run_recognizes_as_booked(
+        outbox, monkeypatch):
+    """A batch booked by a run that died before saving it: the run takes the
+    booking as its own and books the batch queued behind it; a preview that
+    took it for a fill entered by hand would say orders will be held."""
+    svc = _bull_then_bear_ledger()
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    _queue_behind("2026-11-10")
+    real_record, real_save = svc.ledger.record_trades, jobs.save_state
+
+    def killed_after_commit(*a, **k):
+        real_record(*a, **k)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(svc.ledger, "record_trades", killed_after_commit)
+    monkeypatch.setattr(jobs, "save_state", lambda state: None)
+    svc.pos = 7
+    with pytest.raises(KeyboardInterrupt):
+        jobs.run_daily(svc, now=et("2026-11-11 16:40"))
+    monkeypatch.setattr(svc.ledger, "record_trades", real_record)
+    monkeypatch.setattr(jobs, "save_state", real_save)
+    preview = jobs.run_daily(svc, send=False, now=et("2026-11-11 16:44"))
+    assert preview["status"] == "awaiting_fills" and preview["alert_session"] == "2026-11-10"
+    jobs.run_daily(svc, now=et("2026-11-11 16:45"))
+    assert _auto_days(svc) == ["2026-11-10", "2026-11-11"]
+    svc.ledger.close()

@@ -716,8 +716,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   normally, alert included. A send-free run (`pfm daily --no-email`) over such a
   session is only a preview: nothing is marked processed, so the scheduled job still
   sends that session's alert. It shows no orders where the run would send none:
-  while an alert's trades are on hold, or before auto-record settles a batch the run
-  would book first (a preview books nothing).
+  while an alert's trades are on hold, where the run would put them on hold (it says
+  so), or before auto-record books a batch the run would book first (a preview books
+  nothing and places no hold). It decides each batch with the run's own checks, so a
+  batch auto-record would stand down for stops nothing: the run books nothing for it
+  either, and sends the orders the preview shows.
 - **Alert policy.** Email when trades are due (decision day or regime trigger, and the
   trade rule says the gain beats the cost) with the exact orders (sells first, dollars
   and shares, PDT notes, execution timing); one check-in per period when nothing is
@@ -731,8 +734,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   in 12.2–12.5) with live's rule, leftover proceeds earning nothing: Sharpe 0.81 vs
   0.83, CAGR 8.6% vs 8.75%, same drawdown and turnover. That is noise-level (12.6), so section 12's tables keep the
   engine's rule. Failures (Yahoo, refit) email at most once a day while
-  retrying. An email that fails to send is retried only while alerts are on, until its
-  deadline: for orders, the next session's close (1 pm on early-close days), after
+  retrying (a hold's daily reminder, below, keeps its own clock). An email that
+  fails to send is retried only while alerts are on, until its deadline: for
+  orders, the next session's close (1 pm on early-close days), after
   which they're stale; two days for anything else. The retry slot never lets a problem
   report or note displace a waiting trade alert, and state is saved on every run, so a
   retry is never sent twice. "In time" is judged when the email actually goes out,
@@ -763,7 +767,7 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   missing fills you made would repeat them — until the batch is booked. If it isn't
   booked (its close never came, it couldn't be booked, or the ledger changed in a
   way that doesn't say which of its trades were made — an unrelated fill, an
-  import, a sync made before they could be), its trades are unknown, so no new
+  import, a pre-close sync that adjusted shares), its trades are unknown, so no new
   orders go out until you settle that alert, positions and cash: "Nothing more to
   record" for that hold, with the cash your brokerage shows (set in the same
   transaction), once the ledger shows what you did — the fills you made entered
@@ -776,8 +780,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   (nor the sync dialog's): you type what your brokerage shows, the ledger's
   beside it. You are emailed once per hold, again if that email expires
   undelivered, never once it is settled; a daily reminder ("Waiting for you", not a
-  failure report: nothing clears a hold by retrying) says so each day it lasts, and
-  one still queued when the hold is settled is dropped. Auto-record
+  failure report: nothing clears a hold by retrying) says so each morning it lasts,
+  on its own once-a-day clock — a failure report that day doesn't replace it, and a
+  notice going out that morning is that day's reminder — and one still queued when
+  the hold is settled is dropped. `pfm status` says it's waiting for you from the
+  start (an error from before the hold, which the run has outlived, gives way to
+  it) until you settle it, and `pfm daily --show` says what settles it even when
+  the run backed off. Auto-record
   stands down without a hold for the alert's own Record as executed, or for a
   sync with cash made after its fill session closed (even one that adjusted
   nothing: it says the trades weren't made); a sync made earlier — that evening,
