@@ -115,7 +115,8 @@ function Alerts({ onRecomputed, onCashSaved }) {
           Scheduler is off in this process (PFM_SCHEDULER=0) — no automatic alerts.
         </div>
       )}
-      {status.last_error && (
+      {/* a stop only you can end (orders on hold) is the hold line below */}
+      {status.last_error && !status.last_error.waits_for_you && (
         <div className="error">
           {status.last_error.what} failed {fmtDateTime(status.last_error.at)}:{" "}
           {status.last_error.error} — retrying automatically.

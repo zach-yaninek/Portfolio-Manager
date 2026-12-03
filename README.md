@@ -48,10 +48,12 @@ After that:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The
     app books each emailed alert's trades at the next session's close, only for alerts
     that actually reached you in time, and stands down if you recorded them yourself
-    (*Record as executed*) or synced with your brokerage after trading. If it can't
-    tell what you traded (a close never came, or you entered other fills since the
-    alert), no new orders go out until you settle that alert on the Execution page:
-    you're emailed once, and settling asks for the cash your brokerage shows.
+    (*Record as executed*) or synced with your brokerage, cash included, after that
+    close. If it can't tell what you traded — a close never came, you entered other
+    fills since the alert, or you synced before that close (you could still trade
+    after it) — no new orders go out until you settle that alert on the
+    Execution page: you're emailed once, and settling asks for the cash your
+    brokerage shows.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
     automatically). The optimizer's current output below it is just a preview.
@@ -70,7 +72,8 @@ After that:
 Handy commands (all optional): `pfm status` · `pfm email test` · `pfm daily --show`
 (print the latest signal) · `pfm daily --no-email --show` (preview a close the app
 hasn't processed yet, without using up its alert) · `pfm service logs` ·
-`pfm app install` · `pfm service uninstall`.
+`pfm app install` · `pfm service uninstall`. While orders are on hold, the `daily`
+commands print what settles the hold instead of orders.
 
 ## Status
 

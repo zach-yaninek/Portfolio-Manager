@@ -1396,7 +1396,7 @@ def test_a_settled_holds_queued_problem_report_is_never_sent(outbox, monkeypatch
     _failing_then(monkeypatch, outbox, fail_times=1)
     jobs.run_daily(svc, now=et("2026-11-17 07:00"))                   # next morning: queued
     state = load_state()
-    assert state["pending_email"]["subject"] == "[PFM] Problem: auto-record failed"
+    assert state["pending_email"]["subject"] == "[PFM] Waiting for you: orders on hold"
     monkeypatch.setattr(main, "services", svc)
     hold = state["needs_reconciliation"]["holds"][0]
     assert _nothing_more_to_record(ASGIClient(main.app), hold["id"], 500.0).status_code == 200
@@ -1476,4 +1476,78 @@ def test_settling_by_hand_takes_your_brokerage_cash(outbox, monkeypatch):
     assert _nothing_more_to_record(client, hold["id"], 300.0).status_code == 200
     assert svc.ledger.cash == 300.0                                   # what orders are sized from
     assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
+    svc.ledger.close()
+
+
+# ------------------------------------------ check of the cash follow-up (f4efd68)
+
+
+def test_the_booking_note_says_an_import_leaves_your_cash_to_you(outbox):
+    """P2: after a booking, the report said "If you traded differently, fix it
+    with Sync with brokerage or a Robinhood import". An import doesn't change
+    cash, so after one (you sold TLT, skipped the SPY buy) the ledger kept
+    auto-record's $500 while your brokerage had $1,700, and the next orders
+    were sized from it. The note now says to set your cash after an import."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))      # alert: sell TLT $1200, buy SPY $1200
+    svc.advance_on_refresh = True
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))      # auto-record books both legs
+    note = next(n for n in load_state()["last_report"]["notes"]
+                if n.startswith("Auto-recorded"))
+    assert "shares and cash" in note                     # the sync: with your cash
+    assert "an import doesn't change it" in note         # the import: then your cash
+    svc.ledger.close()
+
+
+def test_a_preview_during_a_hold_shows_no_orders(outbox, monkeypatch):
+    """P3: a send-free run (`pfm daily --no-email`) skipped the hold and
+    returned orders sized from the ledger the hold distrusts, while the run
+    itself sends none. It now says orders are on hold, and leaves no trace."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    before = load_state()
+    svc.pos = 11
+    res = jobs.run_daily(svc, send=False, now=et("2026-11-17 17:30"))   # a new close
+    assert res["status"] == "awaiting_reconciliation" and res["alerts"] == ["2026-11-09"]
+    assert "report" not in res
+    after = load_state()
+    for key in ("needs_reconciliation", "pending_email", "last_attempt_at", "last_report",
+                "last_processed_session"):
+        assert after.get(key) == before.get(key), key
+    svc.ledger.close()
+
+
+def test_a_preview_before_auto_record_books_shows_no_orders(outbox):
+    """A preview after the fill session's close, before the scheduled run
+    booked the alert's fills, sized orders from a ledger without them: the
+    alert's own orders again. It says auto-record settles them first."""
+    svc = _real_ledger_services(auto=True)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                   # alert, armed
+    svc.advance_on_refresh = True
+    res = jobs.run_daily(svc, send=False, now=et("2026-11-10 16:40"))
+    assert res["status"] == "awaiting_fills" and res["alert_session"] == "2026-11-09"
+    assert "report" not in res
+    assert load_state()["pending_fills"]["alert_session"] == "2026-11-09"   # nothing booked
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:45"))["status"] == "processed"
+    assert load_state()["last_auto_record"]["count"] == 2           # the run books them
+    svc.ledger.close()
+
+
+def test_the_daily_reminder_of_a_hold_says_it_waits_for_you(outbox, monkeypatch):
+    """P3: the daily report while orders were on hold read "auto-record
+    failed ... It will keep retrying automatically", and the page added
+    "retrying automatically". No retry ends a hold; only you can."""
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    texts = {}
+    monkeypatch.setattr(notify, "send_email", lambda subject, text, html=None, **kw:
+                        texts.setdefault(subject, text))
+    jobs.run_daily(svc, now=et("2026-11-17 07:00"))                    # the next morning
+    text = texts["[PFM] Waiting for you: orders on hold"]
+    assert text.startswith("No new orders until the 2026-11-09 alert's trades are settled")
+    assert "retrying" not in text and "waits for you" in text
+    error = load_state()["last_error"]
+    assert error["waits_for_you"] is True and "RuntimeError" not in error["error"]
     svc.ledger.close()

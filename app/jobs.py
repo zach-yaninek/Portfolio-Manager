@@ -224,28 +224,45 @@ def _flush_pending_email(state: dict, now: datetime, may_send: bool) -> None:
 
 
 def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
-                    may_send: bool, holds: list[str] | None = None) -> None:
-    state["last_error"] = {"at": _iso(now), "what": what, "error": f"{type(exc).__name__}: {exc}"}
-    last = state.get("last_error_email_at")
-    if may_send and (last is None or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL):
-        text = (f"The portfolio manager's {what} failed at {_iso(now)}:\n\n"
-                f"{type(exc).__name__}: {exc}\n\n"
+                    may_send: bool, holds: list[str] | None = None,
+                    waits_for_you: bool = False) -> None:
+    """Record what stops the job and email it at most once a day. With
+    ``waits_for_you`` it is no failure but a stop only you can end (orders on
+    hold): no retry clears it, and it says so."""
+    if waits_for_you:
+        error = str(exc)
+        state["last_error"] = {"at": _iso(now), "what": what, "error": error,
+                               "waits_for_you": True}
+        subject = f"[PFM] Waiting for you: {what}"
+        text = (f"{error[:1].upper()}{error[1:]}.\n\n"
+                "This doesn't clear by itself: it waits for you, and orders resume with "
+                "the next run after you settle it. Run `pfm status` for details.")
+    else:
+        error = f"{type(exc).__name__}: {exc}"
+        state["last_error"] = {"at": _iso(now), "what": what, "error": error}
+        subject = f"[PFM] Problem: {what} failed"
+        text = (f"The portfolio manager's {what} failed at {_iso(now)}:\n\n{error}\n\n"
                 "It will keep retrying automatically. Logs: data/logs/. "
                 "Run `pfm status` for details.")
-        # a report about holds goes with them: settled, it is never sent
-        if _send_or_queue(state, f"[PFM] Problem: {what} failed", text, None, now, "error",
-                          holds=holds):
-            state["last_error_email_at"] = _iso(now)
+    last = state.get("last_error_email_at")
+    due = may_send and (last is None
+                        or now - datetime.fromisoformat(last) > ERROR_EMAIL_INTERVAL)
+    # a report about holds goes with them: settled, it is never sent
+    if due and _send_or_queue(state, subject, text, None, now, "error", holds=holds):
+        state["last_error_email_at"] = _iso(now)
 
 
 def _closing_data_overdue(state: dict, expected: date, now: datetime, may_send: bool,
                           detail: str, what: str = "closing-price download",
-                          holds: list[str] | None = None) -> None:
+                          holds: list[str] | None = None,
+                          waits_for_you: bool = False) -> None:
     """Keep retrying quietly; once the session is still blocked the next
-    morning, record it as a failure (emailed at most once a day)."""
+    morning, record it as a failure (emailed at most once a day) — or, when
+    only you can end it, as waiting for you."""
     close = datetime.combine(expected, time(16, 0), tzinfo=ET)
     if now - close > STALE_CLOSE_ALERT:
-        _record_failure(state, what, RuntimeError(detail), now, may_send, holds)
+        _record_failure(state, what, RuntimeError(detail), now, may_send, holds,
+                        waits_for_you)
 
 
 def _snapshot(services: Services, session: str) -> None:
@@ -331,6 +348,12 @@ def recorded_key(alert: str) -> str:
     ticked were made, the rest weren't, so auto-record leaves that alert be.
     It doesn't settle a hold: fills entered otherwise moved no cash."""
     return f"alert_recorded:{alert}"
+
+
+# what settles a hold, wherever it is said again (the daily reminder, the CLI)
+SETTLE_HOW = ("record the ones you made that aren't in the ledger yet, then enter your "
+              "brokerage cash and press Nothing more to record; or sync with your "
+              "brokerage, cash included")
 
 
 def resolved_key(hold_id: str) -> str:
@@ -600,14 +623,16 @@ def _auto_record_note(info: dict) -> str | None:
                   "proceeds at those prices)" if info.get("buys_scaled") else "")
         return (f"Auto-recorded {info['count']} trades from the {alert} alert at "
                 f"{info['fill_session']} closing prices{scaled}. If you traded differently, "
-                "fix it with Sync with brokerage or a Robinhood import.")
+                "fix it with Sync with brokerage (shares and cash), or with a Robinhood "
+                "import and then your cash: an import doesn't change it.")
     if info.get("waiting"):
         return (f"Auto-record is waiting to book the {alert} alert's trades "
                 f"({info['waiting']}); until it can, the positions here leave them out.")
     if _left_to_you(info):
         return (f"Auto-record didn't book the {alert} alert's trades ({info['skipped']}). "
-                "If you made them and they aren't recorded yet, enter them on the Portfolio "
-                "page or use Sync with brokerage.")
+                "If you made them and they aren't recorded yet, record them (Record as "
+                "executed moves cash; a Portfolio-page entry doesn't) or use Sync with "
+                "brokerage (shares and cash).")
     return None
 
 
@@ -644,6 +669,23 @@ def run_daily(services: Services, *, force: bool = False, send: bool = True,
             return result
         finally:
             save_state(state)
+
+
+def _no_orders_yet(services: Services, state: dict, session: str) -> dict | None:
+    """Why a run for this close would send no orders yet, read only, for a
+    preview: it books nothing and sends no notice, but it mustn't show orders
+    the run would hold, or size them on a ledger missing fills auto-record
+    settles first."""
+    if held := open_holds(services, state):
+        return {"status": "awaiting_reconciliation", "session": session,
+                "alerts": [h["alert_session"] for h in held]}
+    pending = state.get("pending_fills")
+    if pending and session > pending["alert_session"] and auto_record_enabled(services):
+        return {"status": "awaiting_fills", "session": session,
+                "alert_session": pending["alert_session"],
+                "waiting": "a preview doesn't book them; the scheduled run does, then "
+                           "sizes the orders"}
+    return None
 
 
 def _run_daily(services: Services, state: dict, force: bool, send: bool,
@@ -707,6 +749,8 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             return {"status": "models_not_ready", "session": session,
                     "missing": missing_models}
         attention: list[str] = []
+        if preview and (stop := _no_orders_yet(services, state, session)):
+            return stop
         if not preview:
             settled = _auto_record_fills(services, state, session)
             waiting = next((o for o in settled if o.get("waiting")), None)
@@ -731,10 +775,9 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 _closing_data_overdue(
                     state, expected, now, may_send,
                     f"no new orders until the {' and '.join(alerts)} alert's trades are "
-                    "settled (Execution page): record the ones you made that aren't in the "
-                    "ledger yet, then enter your brokerage cash and press Nothing more to "
-                    "record; or sync with your brokerage, with cash",
-                    what="auto-record", holds=[h["id"] for h in held])
+                    f"settled (Execution page): {SETTLE_HOW}",
+                    what="orders on hold", holds=[h["id"] for h in held],
+                    waits_for_you=True)
                 return {"status": "awaiting_reconciliation", "session": session,
                         "alerts": alerts}
         # what "recorded since this alert" is measured from: read before the

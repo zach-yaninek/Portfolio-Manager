@@ -2,6 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { fmtNum, fmtPct, fmtUsd, get, post, upload } from "../api.js";
 
 const EMPTY_TRADE = { symbol: "", side: "buy", quantity: "", price: "", executed_at: "" };
+// what an import or a trade entered here leaves to you: alert orders are sized from cash
+const CASH_UNCHANGED = "Your cash wasn't changed: set it to what your brokerage shows " +
+  "(the cash box at the top, or Sync with brokerage).";
 
 function SyncHoldings({ holdings, cash, onDone }) {
   const [open, setOpen] = useState(false);
@@ -109,7 +112,7 @@ function Stat({ label, value }) {
   );
 }
 
-export default function Portfolio({ onCashChange }) {
+export default function Portfolio({ onCashSaved }) {
   const [data, setData] = useState(null);
   const [trade, setTrade] = useState(EMPTY_TRADE);
   const [error, setError] = useState("");
@@ -125,6 +128,7 @@ export default function Portfolio({ onCashChange }) {
   const submitTrade = async (e) => {
     e.preventDefault();
     setError("");
+    setImported("");
     setBusy(true);
     try {
       await post("/api/trades", {
@@ -132,6 +136,7 @@ export default function Portfolio({ onCashChange }) {
         quantity: Number(trade.quantity),
         price: Number(trade.price),
       });
+      setImported(`Recorded: ${trade.side} ${trade.symbol.toUpperCase()}. ${CASH_UNCHANGED}`);
       setTrade(EMPTY_TRADE);
       load();
     } catch (err) {
@@ -152,9 +157,9 @@ export default function Portfolio({ onCashChange }) {
           .map(([code, n]) => `${n} ${code}`).join(", ");
         setImported(`Robinhood ${res.start} → ${res.end}: recorded ${res.imported} fills` +
           (res.replaced ? `, replacing ${res.replaced} app-recorded trades in that range` : "") +
-          (other ? ` · not booked: ${other}` : ""));
+          (other ? ` · not booked: ${other}` : "") + `. ${CASH_UNCHANGED}`);
       } else {
-        setImported(`Imported ${res.imported} trades.`);
+        setImported(`Imported ${res.imported} trades. ${CASH_UNCHANGED}`);
       }
       load();
     } catch (err) {
@@ -217,7 +222,9 @@ export default function Portfolio({ onCashChange }) {
           </table>
         )}
         <SyncHoldings holdings={data.holdings} cash={data.cash}
-          onDone={(c) => { onCashChange?.(c); load(); }} />
+          // the header takes the synced cash; this page reloads itself, so the
+          // dialog's result ("Recorded 1 adjustment(s): …") stays on screen
+          onDone={(c) => { onCashSaved?.(c); load(); }} />
       </section>
 
       <section>

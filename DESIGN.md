@@ -715,7 +715,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   it again; if it finds a session nothing has processed yet, it processes it
   normally, alert included. A send-free run (`pfm daily --no-email`) over such a
   session is only a preview: nothing is marked processed, so the scheduled job still
-  sends that session's alert.
+  sends that session's alert. It shows no orders where the run would send none:
+  while an alert's trades are on hold, or before auto-record settles a batch the run
+  would book first (a preview books nothing).
 - **Alert policy.** Email when trades are due (decision day or regime trigger, and the
   trade rule says the gain beats the cost) with the exact orders (sells first, dollars
   and shares, PDT notes, execution timing); one check-in per period when nothing is
@@ -773,8 +775,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   for the rest would leave cash off by its amount. The page never pre-fills that cash
   (nor the sync dialog's): you type what your brokerage shows, the ledger's
   beside it. You are emailed once per hold, again if that email expires
-  undelivered, never once it is settled; the problem report says so each day it
-  lasts, and one still queued when the hold is settled is dropped. Auto-record
+  undelivered, never once it is settled; a daily reminder ("Waiting for you", not a
+  failure report: nothing clears a hold by retrying) says so each day it lasts, and
+  one still queued when the hold is settled is dropped. Auto-record
   stands down without a hold for the alert's own Record as executed, or for a
   sync with cash made after its fill session closed (even one that adjusted
   nothing: it says the trades weren't made); a sync made earlier — that evening,

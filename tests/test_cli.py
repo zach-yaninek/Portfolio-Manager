@@ -54,3 +54,20 @@ def test_daily_delegates_to_running_service(monkeypatch, capsys):
         (path, method)) or {"status": "processed"})
     cli.main(["daily", "--force"])
     assert calls == [("/api/jobs/daily?force=true&send=true", "POST")]
+
+
+def test_daily_show_during_a_hold_prints_the_hold_not_orders(monkeypatch, capsys):
+    """Check of f4efd68 (P3): `pfm daily --show` printed an alert's ORDERS
+    while orders were on hold — the preview's, or the held alert's own. It
+    says what settles the hold instead."""
+    monkeypatch.setattr(cli, "_api", lambda *a, **k: {
+        "status": "awaiting_reconciliation", "session": "2026-11-17", "alerts": ["2026-11-09"]})
+    import app.state
+
+    def held_alerts_orders():
+        raise AssertionError("the held alert's orders must not be printed")
+    monkeypatch.setattr(app.state, "load_state", held_alerts_orders)
+    cli.main(["daily", "--no-email", "--show"])
+    out = capsys.readouterr().out
+    assert "No new orders until the 2026-11-09 alert's trades are settled" in out
+    assert "Nothing more to record" in out and "ORDERS" not in out

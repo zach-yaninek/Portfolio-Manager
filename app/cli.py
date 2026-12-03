@@ -110,11 +110,27 @@ def cmd_daily(args) -> None:
     preview = result.pop("report", None)   # --no-email over an unprocessed session
     _print(result)
     if args.show:
+        stop = _no_orders_yet(result)
+        if stop:   # not the latest signal's orders: you may have traded them already
+            print("\n" + stop)
+            return
         from app.signals import SignalReport, render_text
         from app.state import load_state
         report = preview or load_state().get("last_report")
         if report:
             print("\n" + render_text(SignalReport(**report)))
+
+
+def _no_orders_yet(result: dict) -> str | None:
+    """What a run (or a preview) that sends no orders yet is waiting for."""
+    if result.get("status") == "awaiting_reconciliation":
+        from app.jobs import SETTLE_HOW
+        return (f"No new orders until the {' and '.join(result['alerts'])} alert's trades "
+                f"are settled (Execution page): {SETTLE_HOW}.")
+    if result.get("status") == "awaiting_fills":
+        return (f"No orders yet: auto-record settles the {result['alert_session']} alert's "
+                f"fills first ({result['waiting']}).")
+    return None
 
 
 def cmd_refit(_args) -> None:
@@ -152,7 +168,10 @@ def cmd_status(_args) -> None:
         print(f"latest signal    {report['kind']} for {report['session']}")
     if state.get("last_error"):
         err = state["last_error"]
-        print(f"LAST ERROR       {err['at']} {err['what']}: {err['error']}")
+        if err.get("waits_for_you"):   # no failure: only you can end it
+            print(f"WAITING FOR YOU  {err['error']}")
+        else:
+            print(f"LAST ERROR       {err['at']} {err['what']}: {err['error']}")
 
 
 def cmd_email(args) -> None:
