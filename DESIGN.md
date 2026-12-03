@@ -757,19 +757,25 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   alert's legs or none: if a fill-day close is missing it waits for it (up to five
   days) rather than book half a rebalance, and says so on the Execution page and in
   the next email. The next decision waits with it — orders sized on a ledger
-  missing fills you made would repeat them — until the batch is booked. If it is
-  left to you instead (its close never came, or it couldn't be booked), your
-  holdings are unknown, so no new orders go out until they are reconciled: fills
-  entered or imported in that alert's symbols, dated from its fill session on (an
-  unrelated fill says nothing about them), a brokerage sync (which sets its cash in
-  the same transaction), or your word on the Execution page that you didn't trade. You are
-  told once by email, and in the problem report each day it lasts. A newer alert's fills (one already sent) queue behind a waiting batch and
-  are booked after it, in the order they were traded. A booking commits which
-  alert it booked together with the fills, so a restart after a crash recognizes
-  it instead of taking it for a fill entered by hand. Every batch it books, skips or stands
-  down for is noted in the next report and listed on the Execution page (which
-  doesn't pre-select orders auto-record is set to book), and one it leaves to you
-  is emailed, even on a quiet day — kept pending until an email carrying it is
+  missing fills you made would repeat them — until the batch is booked. If it isn't
+  booked (its close never came, it couldn't be booked, or the ledger changed in a
+  way that doesn't say which of its trades were made — an unrelated fill, an
+  import), its trades are unknown, so no new orders go out until you settle that
+  alert: Record as executed for its orders (the legs you tick were made, the rest
+  weren't), "I didn't make those trades" for that hold (a stale page can't settle
+  another), or a brokerage sync with your cash — a complete snapshot (an import
+  sets no cash). A hand fill entered for one leg settles nothing. You are emailed
+  once per hold, again if that email expires undelivered, never once it is
+  settled; and the problem report says so each day it lasts. The alert's own
+  Record as executed, or a sync with cash since it, makes auto-record stand down
+  without a hold. A newer alert's fills (one already sent) queue behind a waiting
+  batch and are booked after it, in the order they were traded. A booking commits
+  which alert it booked together with the fills, so a restart after a crash
+  recognizes it instead of taking it for a fill entered by hand. Every batch it
+  books, skips or stands down for is noted in the next report and listed on the
+  Execution page (which doesn't pre-select orders auto-record is set to book), and
+  one it leaves to you is emailed, even on a quiet day — kept pending until an email
+  carrying it is
   sent (a queued email that is displaced or expires leaves it pending). *Record as
   executed* books the fills the Execution page shows — the last alert's orders, the
   same ones the email carried, editable — all or nothing, dated the session they were

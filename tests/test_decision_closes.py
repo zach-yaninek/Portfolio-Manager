@@ -113,3 +113,29 @@ def test_a_refused_symbol_holds_the_decision_even_with_a_cached_close(monkeypatc
     (tmp_path / "prices.coverage.json").write_text(json.dumps({"TLT": {
         "problem": "came back empty", "manual": False, "last": idx[-1].date().isoformat()}}))
     assert s.missing_closes(idx[-1]) == ["TLT"]
+
+
+def test_a_disputed_risk_free_rate_holds_the_decision(monkeypatch, tmp_path):
+    """Review (P2): the decision gate covered the decision symbols, but the
+    risk-free quote sets the optimizer's hurdle; a refused ^IRX correction
+    passed (the target moved from 72% SPY/TLT to 100% BIL)."""
+    import json
+    idx = pd.bdate_range("2026-11-02", periods=6)
+    panel, _ = _panel(["^GSPC", *MODEL, "^IRX"])
+    s = _services(monkeypatch, tmp_path, panel)
+    assert s.missing_closes(idx[-1]) == []
+    (tmp_path / "prices.coverage.json").write_text(json.dumps({"^IRX": {
+        "problem": "came back empty", "manual": False, "last": idx[-1].date().isoformat()}}))
+    assert s.missing_closes(idx[-1]) == ["^IRX"]
+
+
+def test_a_stale_proxy_behind_a_live_wrapper_holds_the_decision(monkeypatch, tmp_path):
+    """Review (P2): a proxy quiet for the whole window read as halted, so a
+    wrapper still trading (IBIT) was sized on a regime from stale BTC-USD."""
+    idx = pd.bdate_range("2026-11-02", periods=8)
+    panel, _ = _panel(["^GSPC", *MODEL, "IBIT", "BTC-USD"], days=8,
+                      missing={("BTC-USD", d) for d in idx[1:]})       # quiet for 7 sessions
+    s = _services(monkeypatch, tmp_path, panel)
+    monkeypatch.setattr(s, "model_symbols", lambda: [*MODEL, "IBIT"])
+    monkeypatch.setattr(s, "_proxy", lambda sym: "BTC-USD" if sym == "IBIT" else None)
+    assert s.missing_closes(idx[-1]) == ["BTC-USD"]

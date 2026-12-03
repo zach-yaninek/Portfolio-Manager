@@ -26,7 +26,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import notify
-from app.jobs import alert_prefs, catch_up, make_scheduler, run_daily, run_weekly_refit
+from app.jobs import (
+    alert_prefs,
+    catch_up,
+    make_scheduler,
+    recorded_key,
+    resolved_key,
+    run_daily,
+    run_weekly_refit,
+)
 from app.services import Services
 from app.state import load_state
 from core import __version__
@@ -140,6 +148,13 @@ class ExecutedIn(BaseModel):
     # the ledger version the form was filled against: a stale tab, a double
     # click or a retried request then can't book the same fills twice
     expected_version: int | None = None
+    # the alert whose orders these are: its trades are then settled (the
+    # legs recorded were made, the rest weren't)
+    alert_session: str | None = None
+
+
+class ConfirmIn(BaseModel):
+    hold_id: str      # the hold the page showed: a stale tab can't settle another
 
 
 class SyncIn(BaseModel):
@@ -294,7 +309,8 @@ def record_executed(body: ExecutedIn):
     try:  # all or nothing, cash moved inside the same transaction
         ids = services.ledger.record_trades(
             [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
-            source="suggestion", cash_delta=delta, expected_version=body.expected_version)
+            source="suggestion", cash_delta=delta, expected_version=body.expected_version,
+            settings={recorded_key(body.alert_session): when} if body.alert_session else None)
     except LedgerChanged as exc:
         raise HTTPException(409, f"nothing was recorded: {exc}") from exc
     except ValueError as exc:
@@ -392,11 +408,15 @@ def alerts_status():
 
 
 @app.post("/api/holdings/confirm")
-def confirm_holdings():
-    """You didn't make the trades of an alert auto-record couldn't book: the
-    holdings recorded are what you hold, and orders may be sized from them."""
-    services.ledger.confirm_holdings()
-    return {"confirmed": True}
+def confirm_holdings(body: ConfirmIn):
+    """You didn't make the trades of the alert this hold is for: the holdings
+    recorded are what you hold, and orders may be sized from them again."""
+    holds = (load_state().get("needs_reconciliation") or {}).get("holds", [])
+    if body.hold_id not in {h["id"] for h in holds}:
+        raise HTTPException(409, "that alert's trades are already settled, or it isn't the "
+                                 "one on hold: reload the page")
+    services.ledger.set_setting(resolved_key(body.hold_id), "no trades made")
+    return {"confirmed": body.hold_id}
 
 
 @app.post("/api/alerts/test")

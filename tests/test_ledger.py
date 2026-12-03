@@ -662,6 +662,8 @@ def test_a_sync_sets_its_cash_in_the_same_transaction():
     made = led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-10", cash=900.0)
     assert made and led.cash == 900.0 and led.position_quantity("SPY") == 2
     assert led.holdings_confirmations() == 1
-    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11")          # nothing to adjust
+    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11")          # no cash: partial
+    assert led.holdings_confirmations() == 1
+    led.sync_positions({"SPY": 2}, {"SPY": 50.0}, "2026-11-11", cash=900.0)   # complete
     assert led.holdings_confirmations() == 2
     led.close()

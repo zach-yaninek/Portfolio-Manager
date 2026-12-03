@@ -285,14 +285,19 @@ class Services:
         recent = close.loc[:session].tail(6)
         refused = refused_histories(PRICES_PATH)
         window = recent.index[0].date().isoformat() if len(recent) else ""
-        missing = []
-        for sym in sorted(self.decision_symbols()):
+
+        def disputed(sym: str) -> bool:
             # refused while the provider still prints it: quiet because of us,
             # not halted. One glitchy refresh (a short or failed download)
             # doesn't release it; a provider silent through the halted rule's
             # whole window (delisted) falls back to that rule
-            held_back = sym in refused and str(refused[sym].get("last", "")) >= window
-            if held_back:   # its cached prices, this session's included, are disputed
+            return sym in refused and str(refused[sym].get("last", "")) >= window
+
+        # a model's proxy series (BTC-USD for IBIT), by the wrapper it stands for
+        wrappers = {p: w for w in self.model_symbols() if (p := self._proxy(w))}
+        missing = []
+        for sym in sorted(self.decision_symbols()):
+            if disputed(sym):   # its cached prices, this session's included
                 missing.append(sym)
                 continue
             if sym not in recent:
@@ -300,8 +305,18 @@ class Services:
                 continue
             col = recent[sym]
             today = col.get(session)
-            if (today is None or pd.isna(today)) and col.iloc[:-1].notna().any():
-                missing.append(sym)
+            if today is None or pd.isna(today):
+                # quiet for the whole window reads as halted — but not a proxy
+                # whose wrapper still trades: its model would read stale data
+                wrapper = wrappers.get(sym)
+                live_wrapper = wrapper in recent and recent[wrapper].notna().any() \
+                    if wrapper else False
+                if col.iloc[:-1].notna().any() or live_wrapper:
+                    missing.append(sym)
+        # the risk-free rate sets the optimizer's hurdle: a disputed quote is
+        # unusable (its session close isn't required: bond holidays)
+        if disputed(self.cfg.risk_free_symbol):
+            missing.append(self.cfg.risk_free_symbol)
         return missing
 
     def refused_histories(self) -> dict[str, str]:

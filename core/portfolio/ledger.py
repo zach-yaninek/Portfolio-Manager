@@ -639,8 +639,9 @@ class Ledger:
         trades are unknown, so realized P&L on synced sells is approximate.
         Sells are recorded before buys. ``cash``, the snapshot's balance, is
         set in the same transaction (a fill recorded meanwhile then moves it
-        after, never under, the sync). A sync confirms the holdings, even one
-        with nothing to adjust. Returns the adjustments made.
+        after, never under, the sync). With it, the sync is a complete
+        snapshot, counted in holdings_confirmations (even one with nothing to
+        adjust). Returns the adjustments made.
         """
         wanted = {s.upper(): float(q) for s, q in targets.items()}
         if any(q < 0 for q in wanted.values()):
@@ -668,9 +669,9 @@ class Ledger:
             # placed like any fill (a sync dated before recorded trades replays)
             self._insert_rows([(m["symbol"], m["side"], m["quantity"], m["price"], executed_at)
                                for m in made], "sync")
-            if cash is not None:
+            if cash is not None:   # positions and cash: a complete snapshot
                 self._write_setting("cash", repr(float(cash)))
-            self._count_confirmation()
+                self._count_confirmation()
         except Exception:
             self._conn.rollback()
             raise
@@ -891,37 +892,9 @@ class Ledger:
             " updated_at = datetime('now')")
 
     @_serialized
-    def confirm_holdings(self) -> None:
-        """You say the holdings recorded are what you hold (e.g. you didn't
-        make an alert's trades): counted, like a brokerage sync."""
-        try:
-            self._count_confirmation()
-        except Exception:
-            self._conn.rollback()
-            raise
-        self._conn.commit()
-
-    @_serialized
-    def clock(self) -> str:
-        """This ledger's own clock (UTC), as trades' created_at reads it."""
-        return self._conn.execute("SELECT datetime('now') AS t").fetchone()["t"]
-
-    @_serialized
-    def recorded_since(self, since: str, symbols, dated_from: str) -> bool:
-        """Was a trade in ``symbols``, dated ``dated_from`` or later, entered
-        or imported (not by auto-record) at or after ``since`` (see clock)?"""
-        symbols = list(symbols)
-        if not symbols:
-            return False
-        marks = ",".join("?" * len(symbols))
-        return self._conn.execute(
-            "SELECT 1 FROM trades WHERE created_at >= ? AND source != 'auto'"
-            f" AND date(executed_at) >= date(?) AND symbol IN ({marks}) LIMIT 1",
-            (since, dated_from, *symbols)).fetchone() is not None
-
-    @_serialized
     def holdings_confirmations(self) -> int:
-        """How many times the holdings were confirmed (syncs, your word)."""
+        """How many complete brokerage snapshots (positions and cash) were
+        synced."""
         row = self._conn.execute(
             "SELECT value FROM settings WHERE key = 'holdings_confirmations'").fetchone()
         return int(row["value"]) if row else 0

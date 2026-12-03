@@ -126,18 +126,18 @@ function Alerts({ onRecomputed }) {
           assume I trade each alert (auto-record fills at the next close)
         </label>
       </div>
-      {status.needs_reconciliation && (
-        <div className="sub" style={{ marginTop: 8 }}>
-          No new orders until the {status.needs_reconciliation.alerts.join(" and ")} alert's
-          fills are reconciled: auto-record couldn't book them. Record the fills you made,
-          sync with your brokerage, or{" "}
+      {(status.needs_reconciliation?.holds ?? []).map((h) => (
+        <div key={h.id} className="sub" style={{ marginTop: 8 }}>
+          No new orders until the {h.alert_session} alert's trades are settled — auto-record
+          didn't book them ({h.reason}). Record the ones you made below (tick only those),
+          sync with your brokerage with your cash, or{" "}
           <button className="ghost" disabled={busy}
-            onClick={() => act(() => post("/api/holdings/confirm", {}),
+            onClick={() => act(() => post("/api/holdings/confirm", { hold_id: h.id }),
               () => { onRecomputed?.(); return "Noted: orders resume with the next run."; })}>
             I didn't make those trades
           </button>
         </div>
-      )}
+      ))}
       {(status.auto_record_log ?? [])
         // a batch still waiting means nothing once auto-record is switched off
         .filter((r) => status.auto_record_fills || !r.waiting)
@@ -277,7 +277,9 @@ export default function Execution({ onCashChange }) {
         trades, adjust_cash: true, executed_at: execDate || null,
         // the ledger this form was filled against: a double submit or a stale
         // tab books nothing (409) instead of the same fills twice
-        expected_version: signal?.ledger_version ?? null });
+        expected_version: signal?.ledger_version ?? null,
+        // whose orders these are: that alert's trades are then settled
+        alert_session: signal?.alert?.session ?? null });
       onCashChange?.(res.cash);   // remounts the page with the recorded state
     } catch (err) {
       // nothing was booked (all or nothing): keep the edits so the row can be fixed
