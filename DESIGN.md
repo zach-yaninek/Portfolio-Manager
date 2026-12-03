@@ -762,13 +762,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   booked (its close never came, it couldn't be booked, or the ledger changed in a
   way that doesn't say which of its trades were made — an unrelated fill, an
   import, a sync made before they could be), its trades are unknown, so no new
-  orders go out until you settle that alert: Record as executed for its orders
-  (the legs you tick were made, the rest weren't — tick only those not in the
-  ledger yet), "Nothing more to record" for that hold once the ledger shows what
-  you did (you didn't trade, or you entered your fills yourself; a stale page
-  can't settle another hold), or a brokerage sync with your cash — a complete
-  snapshot (an import sets no cash). A hand fill entered for one leg settles
-  nothing. You are emailed once per hold, again if that email expires
+  orders go out until you settle that alert, positions and cash: "Nothing more to
+  record" for that hold, with the cash your brokerage shows (set in the same
+  transaction), once the ledger shows what you did — the fills you made entered
+  (Record as executed for its orders, ticking only those not in the ledger yet,
+  or by hand), or none if you didn't trade; a stale page can't settle another
+  hold — or a brokerage sync with your cash, a complete snapshot. Entering fills
+  settles nothing by itself: one leg says nothing of the others, and a fill
+  entered on the Portfolio page or imported moves no cash, so Record as executed
+  for the rest would leave cash off by its amount. The page never pre-fills that cash
+  (nor the sync dialog's): you type what your brokerage shows, the ledger's
+  beside it. You are emailed once per hold, again if that email expires
   undelivered, never once it is settled; the problem report says so each day it
   lasts, and one still queued when the hold is settled is dropped. Auto-record
   stands down without a hold for the alert's own Record as executed, or for a

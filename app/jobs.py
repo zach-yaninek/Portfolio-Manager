@@ -328,12 +328,14 @@ def _left_to_you(outcome: dict) -> bool:
 def recorded_key(alert: str) -> str:
     """The ledger setting Record as executed writes — in the fills' own
     transaction — for the alert whose orders it recorded: whichever legs you
-    ticked were made, the rest weren't."""
+    ticked were made, the rest weren't, so auto-record leaves that alert be.
+    It doesn't settle a hold: fills entered otherwise moved no cash."""
     return f"alert_recorded:{alert}"
 
 
 def resolved_key(hold_id: str) -> str:
-    """The ledger setting "Nothing more to record" writes for one hold."""
+    """The ledger setting "Nothing more to record" writes for one hold, in
+    the transaction that sets the cash your brokerage shows."""
     return f"hold_resolved:{hold_id}"
 
 
@@ -354,11 +356,12 @@ def _holdings_unknown(info: dict) -> bool:
 def _hold_for_reconciliation(services: Services, state: dict, info: dict,
                              batch: dict) -> None:
     """No new orders until this alert is settled, by you, for this alert:
-    Record as executed for its orders (the legs you tick were made; the rest
-    weren't), "Nothing more to record" for it (the ledger already shows what
-    you did), or a brokerage sync with your cash (a complete snapshot) — made
-    from now on, after its trades could be made. Nothing else says which of
-    its legs were made, or what cash they left."""
+    "Nothing more to record" for it, with the cash your brokerage shows, once
+    the ledger shows what you did (the fills you made entered, by Record as
+    executed or otherwise), or a brokerage sync with your cash (a complete
+    snapshot) made from now on, after its trades could be made. Nothing else
+    says which of its legs were made, and what cash they left: a fill entered
+    on the Portfolio page or imported moves no cash."""
     holds = state.setdefault("needs_reconciliation", {"holds": []}).setdefault("holds", [])
     alert = info["alert_session"]
     if not any(h["alert_session"] == alert for h in holds):
@@ -378,14 +381,13 @@ def _hold_for_reconciliation(services: Services, state: dict, info: dict,
 
 
 def open_holds(services: Services, state: dict) -> list[dict]:
-    """The holds not settled yet: by Record as executed for the alert, by
-    "Nothing more to record" for the hold, or by a sync with cash made since
-    the hold (after the alert's trades could be made)."""
+    """The holds not settled yet: by "Nothing more to record" for the hold
+    (with your brokerage cash), or by a sync with cash made since the hold
+    (after the alert's trades could be made)."""
     synced = services.ledger.holdings_confirmations()
     return [h for h in (state.get("needs_reconciliation") or {}).get("holds", [])
             if not (synced > h["confirmations"]
-                    or services.ledger.get_setting(resolved_key(h["id"]))
-                    or services.ledger.get_setting(recorded_key(h["alert_session"])))]
+                    or services.ledger.get_setting(resolved_key(h["id"])))]
 
 
 def _unsettled(services: Services, state: dict) -> list[dict]:
@@ -421,13 +423,13 @@ def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
         text = (f"Auto-record didn't book the {h['alert_session']} alert's trades ({legs}): "
                 f"{h['reason']}.\n\n"
                 "Until you settle them, no new orders are sent: they could repeat trades "
-                "you may already have made. On the Execution page, either:\n"
-                "- record the ones you made that aren't in the ledger yet (Record as "
-                "executed, ticking only those), or\n"
-                "- if the ledger already shows what you did (you didn't trade, or you "
-                "entered your fills yourself), press \"Nothing more to record\".\n"
-                "Or sync with your brokerage, including your cash balance (a Robinhood "
-                "import doesn't set cash).")
+                "you may already have made, or be sized from cash that is out of date. "
+                "On the Execution page:\n"
+                "1. Record the ones you made that aren't in the ledger yet (Record as "
+                "executed, ticking only those).\n"
+                "2. Then enter the cash your brokerage shows and press \"Nothing more to "
+                "record\" (also if you didn't trade).\n"
+                "Or sync with your brokerage, including your cash balance: that does both.")
         if _send_or_queue(state, subject, text, None, now, "reconcile", holds=[h["id"]]):
             h["notified"] = True
 
@@ -730,8 +732,9 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                     state, expected, now, may_send,
                     f"no new orders until the {' and '.join(alerts)} alert's trades are "
                     "settled (Execution page): record the ones you made that aren't in the "
-                    "ledger yet, or say there is nothing more to record; or sync with your "
-                    "brokerage, with cash", what="auto-record", holds=[h["id"] for h in held])
+                    "ledger yet, then enter your brokerage cash and press Nothing more to "
+                    "record; or sync with your brokerage, with cash",
+                    what="auto-record", holds=[h["id"] for h in held])
                 return {"status": "awaiting_reconciliation", "session": session,
                         "alerts": alerts}
         # what "recorded since this alert" is measured from: read before the

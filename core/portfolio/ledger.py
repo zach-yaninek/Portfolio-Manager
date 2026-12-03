@@ -915,10 +915,21 @@ class Ledger:
             "SELECT value FROM settings WHERE key = 'holdings_confirmations'").fetchone()
         return int(row["value"]) if row else 0
 
-    def set_cash(self, value: float) -> None:
+    @_serialized
+    def set_cash(self, value: float, settings: dict[str, str] | None = None) -> None:
+        """Set the cash balance, and ``settings`` in the same transaction:
+        both or neither (e.g. a hold settled by hand with your brokerage
+        cash)."""
         if value < 0:
             raise ValueError("cash cannot be negative")
-        self.set_setting("cash", repr(float(value)))
+        try:
+            self._write_setting("cash", repr(float(value)))
+            for key, setting in (settings or {}).items():
+                self._write_setting(key, setting)
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
 
 
 def _to_date(value: str) -> pd.Timestamp:

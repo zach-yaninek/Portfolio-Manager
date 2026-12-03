@@ -796,8 +796,20 @@ def _alert_then_no_tuesday_close(monkeypatch):
     return svc
 
 
-def _nothing_more_to_record(client, hold_id):
-    return client.post("/api/holdings/confirm", json={"hold_id": hold_id})
+def _nothing_more_to_record(client, hold_id, cash):
+    """Settle a hold by hand, with the cash your brokerage shows."""
+    return client.post("/api/holdings/confirm", json={"hold_id": hold_id, "cash": cash})
+
+
+def _settled_by_hand(svc, monkeypatch, cash):
+    """Nothing more to record for the one open hold, as the page sends it."""
+    from asgi import ASGIClient
+
+    from app import main
+    monkeypatch.setattr(main, "services", svc)
+    client = ASGIClient(main.app)
+    (hold,) = client.get("/api/alerts/status").json()["needs_reconciliation"]["holds"]
+    return _nothing_more_to_record(client, hold["id"], cash)
 
 
 def test_when_auto_record_gives_up_no_orders_go_out_until_you_reconcile(outbox, monkeypatch):
@@ -805,7 +817,8 @@ def test_when_auto_record_gives_up_no_orders_go_out_until_you_reconcile(outbox, 
     the same run sized new orders from the unchanged holdings, repeating the
     first alert's orders to a user who may already have traded them. Now no
     orders go out until that alert is settled: you are told once, and your
-    word that you didn't trade it (for that hold) ends it."""
+    word that there is nothing more to record (for that hold, with your
+    brokerage cash) ends it."""
     from asgi import ASGIClient
 
     from app import main
@@ -819,24 +832,44 @@ def test_when_auto_record_gives_up_no_orders_go_out_until_you_reconcile(outbox, 
     assert len(outbox) == sent + 1
     monkeypatch.setattr(main, "services", svc)
     hold = load_state()["needs_reconciliation"]["holds"][0]
-    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"]).status_code == 200
+    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"], 500.0).status_code == 200
     assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
     assert "needs_reconciliation" not in load_state()
     svc.ledger.close()
 
 
-def test_recording_the_alerts_fills_ends_the_wait_entering_one_leg_does_not(
-        outbox, monkeypatch):
+def test_entering_one_leg_doesnt_end_the_wait_nor_recording_the_other(outbox, monkeypatch):
     """Review (P1): one leg entered by hand (the TLT sale) ended the hold, and
-    the job emailed the SPY buy again. Only Record as executed for the alert
-    settles it: the legs ticked were made, the rest weren't."""
+    the job emailed the SPY buy again. Check of the fix (P2): Record as
+    executed for the SPY buy then ended it, with cash missing the sale's
+    proceeds — a Portfolio-page entry moves no cash. Only your word that there
+    is nothing more to record, with your brokerage cash, settles it (or a
+    sync with cash)."""
+    from asgi import ASGIClient
+
+    from app import main
     svc = _alert_then_no_tuesday_close(monkeypatch)
     svc.pos = 10
     assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
-    svc.ledger.record_trades([("TLT", "sell", 15, 80.0, "2026-11-10")])   # one leg, by hand
+    monkeypatch.setattr(main, "services", svc)
+    client = ASGIClient(main.app)
+    res = client.post("/api/trades", json={"symbol": "TLT", "side": "sell", "quantity": 15,
+                                           "price": 80.0, "executed_at": "2026-11-10"})
+    assert res.status_code == 200                                      # one leg, Portfolio page
     assert jobs.run_daily(svc, now=et("2026-11-16 17:45"))["status"] == "awaiting_reconciliation"
-    _record_as_executed(svc, "2026-11-09", [("SPY", "buy", 1.7, 700.0, "2026-11-10")])
-    assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
+    signal = client.get("/api/signals/latest").json()
+    assert signal["alert"]["session"] == "2026-11-09"
+    res = client.post("/api/trades/executed", json={
+        "trades": [{"symbol": "SPY", "side": "buy", "quantity": 1.7, "price": 700.0}],
+        "executed_at": "2026-11-10", "expected_version": signal["ledger_version"],
+        "alert_session": "2026-11-09"})
+    assert res.status_code == 200                                      # the other, for the alert
+    assert svc.ledger.cash == 0.0                    # $500 - $1,190: the sale's $1,200 is missing
+    assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "awaiting_reconciliation"
+    hold = client.get("/api/alerts/status").json()["needs_reconciliation"]["holds"][0]
+    assert _nothing_more_to_record(client, hold["id"], 510.0).status_code == 200
+    assert svc.ledger.cash == 510.0                                    # what orders are sized from
+    assert jobs.run_daily(svc, now=et("2026-11-16 19:55"))["status"] == "processed"
     svc.ledger.close()
 
 
@@ -887,7 +920,7 @@ def test_an_unrelated_fill_doesnt_end_the_hold(outbox, monkeypatch):
     svc.ledger.record_trades([("AAPL", "buy", 1, 200.0, "2026-11-16")])   # unrelated
     svc.ledger.record_trades([("TLT", "buy", 1, 80.0, "2026-11-06")])     # before the fill day
     assert jobs.run_daily(svc, now=et("2026-11-16 17:45"))["status"] == "awaiting_reconciliation"
-    _record_as_executed(svc, "2026-11-09", [("TLT", "sell", 15, 80.0, "2026-11-10")])
+    assert _settled_by_hand(svc, monkeypatch, cash=220.0).status_code == 200
     assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
     svc.ledger.close()
 
@@ -1162,7 +1195,7 @@ def test_a_settled_holds_queued_notice_is_never_sent(outbox, monkeypatch):
     svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=1)
     monkeypatch.setattr(main, "services", svc)
     hold = load_state()["needs_reconciliation"]["holds"][0]
-    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"]).status_code == 200
+    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"], 500.0).status_code == 200
     svc.pos = 7
     jobs.run_daily(svc, now=et("2026-11-11 16:40"))
     assert not any(s.startswith("[PFM] Action needed") for s in outbox)
@@ -1206,8 +1239,8 @@ def test_a_stale_pages_confirmation_cant_settle_a_newer_hold(outbox, monkeypatch
     svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=0)
     monkeypatch.setattr(main, "services", svc)
     client = ASGIClient(main.app)
-    res = client.post("/api/holdings/confirm", json={"hold_id": "an-old-tab"})
-    assert res.status_code == 409
+    assert _nothing_more_to_record(client, "an-old-tab", 123.0).status_code == 409
+    assert svc.ledger.cash == 500.0                                    # its cash isn't taken
     assert jobs.run_daily(svc, now=et("2026-11-10 17:45"))["status"] == "awaiting_reconciliation"
     svc.ledger.close()
 
@@ -1366,7 +1399,7 @@ def test_a_settled_holds_queued_problem_report_is_never_sent(outbox, monkeypatch
     assert state["pending_email"]["subject"] == "[PFM] Problem: auto-record failed"
     monkeypatch.setattr(main, "services", svc)
     hold = state["needs_reconciliation"]["holds"][0]
-    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"]).status_code == 200
+    assert _nothing_more_to_record(ASGIClient(main.app), hold["id"], 500.0).status_code == 200
     sent = len(outbox)
     assert jobs.run_daily(svc, now=et("2026-11-17 09:00"))["status"] == "processed"
     assert not any(s.startswith("[PFM] Problem") for s in outbox[sent:])
@@ -1390,6 +1423,7 @@ def test_the_hold_notice_offers_a_true_answer_when_your_fills_are_already_in(
     assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
     notice = texts["[PFM] Action needed: the 2026-11-09 alert's trades"]
     assert "aren't in the ledger yet" in notice and "Nothing more to record" in notice
+    assert "the cash your brokerage shows" in notice
     svc.ledger.close()
 
 
@@ -1403,7 +1437,43 @@ def test_a_settled_hold_leaves_the_page_at_once(outbox, monkeypatch):
     monkeypatch.setattr(main, "services", svc)
     client = ASGIClient(main.app)
     hold = client.get("/api/alerts/status").json()["needs_reconciliation"]["holds"][0]
-    assert _nothing_more_to_record(client, hold["id"]).status_code == 200
+    assert _nothing_more_to_record(client, hold["id"], 500.0).status_code == 200
     assert client.get("/api/alerts/status").json()["needs_reconciliation"] is None
-    assert _nothing_more_to_record(client, hold["id"]).status_code == 409    # already settled
+    assert _nothing_more_to_record(client, hold["id"], 500.0).status_code == 409  # settled
+    svc.ledger.close()
+
+
+# ------------------------------------- check of the review-6 follow-up (c381e45)
+
+
+def test_settling_by_hand_takes_your_brokerage_cash(outbox, monkeypatch):
+    """P2 (review comment 5 again): "Nothing more to record" after fills you
+    entered yourself — an import, or the Portfolio page — released the hold
+    with the cash from before them, and the rebalance was sized from the old
+    $500 instead of $300. Settling by hand now takes the cash your brokerage
+    shows; the page lists the ledger's beside it."""
+    from asgi import ASGIClient
+
+    from app import main
+    svc = _alert_then_no_tuesday_close(monkeypatch)
+    svc.pos = 10
+    assert jobs.run_daily(svc, now=et("2026-11-16 16:40"))["status"] == "awaiting_reconciliation"
+    rows = pd.DataFrame([
+        {"symbol": "TLT", "side": "sell", "quantity": 15, "price": 80.0,
+         "executed_at": "2026-11-10"},
+        {"symbol": "SPY", "side": "buy", "quantity": 2, "price": 700.0,
+         "executed_at": "2026-11-10"}])
+    svc.ledger.replace_trades(rows, "2026-11-10", "2026-11-10")      # imported: cash unchanged
+    monkeypatch.setattr(main, "services", svc)
+    client = ASGIClient(main.app)
+    status = client.get("/api/alerts/status").json()
+    assert status["cash"] == 500.0                                    # what the ledger has
+    hold = status["needs_reconciliation"]["holds"][0]
+    res = client.post("/api/holdings/confirm", json={"hold_id": hold["id"]})
+    assert res.status_code == 422                                     # no cash, no settling
+    assert _nothing_more_to_record(client, hold["id"], -1.0).status_code == 422
+    assert jobs.run_daily(svc, now=et("2026-11-16 17:45"))["status"] == "awaiting_reconciliation"
+    assert _nothing_more_to_record(client, hold["id"], 300.0).status_code == 200
+    assert svc.ledger.cash == 300.0                                   # what orders are sized from
+    assert jobs.run_daily(svc, now=et("2026-11-16 18:50"))["status"] == "processed"
     svc.ledger.close()

@@ -24,7 +24,32 @@ function signed(x) {
   return `${x >= 0 ? "+" : ""}${x}`;
 }
 
-function Alerts({ onRecomputed }) {
+// One alert auto-record couldn't book: no new orders until you say the ledger
+// shows what you did, with the cash your brokerage shows (fills entered on the
+// Portfolio page or imported moved none), or sync with your brokerage.
+function HoldLine({ hold, ledgerCash, busy, onSettle }) {
+  const [cash, setCash] = useState("");
+  const value = cash.trim() === "" ? NaN : Number(cash);
+  const valid = Number.isFinite(value) && value >= 0;
+  return (
+    <div className="sub" style={{ marginTop: 8 }}>
+      No new orders until the {hold.alert_session} alert's trades are settled — auto-record
+      didn't book them ({hold.reason}). First record the ones you made that aren't in the
+      ledger yet (Record as executed for that alert's orders, ticking only those). Then
+      enter the cash your brokerage shows and press Nothing more to record — also if you
+      didn't trade. A brokerage sync with your cash does both.{" "}
+      <input className="cell" type="number" step="0.01" min="0" value={cash}
+        placeholder="brokerage cash" aria-label="Cash your brokerage shows"
+        style={{ width: 130 }} onChange={(e) => setCash(e.target.value)} />{" "}
+      <button className="ghost" disabled={busy || !valid} onClick={() => onSettle(value)}>
+        Nothing more to record
+      </button>
+      {ledgerCash != null && <> (the ledger has {fmtUsd(ledgerCash)})</>}
+    </div>
+  );
+}
+
+function Alerts({ onRecomputed, onCashSaved }) {
   const [status, setStatus] = useState(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -127,18 +152,14 @@ function Alerts({ onRecomputed }) {
         </label>
       </div>
       {(status.needs_reconciliation?.holds ?? []).map((h) => (
-        <div key={h.id} className="sub" style={{ marginTop: 8 }}>
-          No new orders until the {h.alert_session} alert's trades are settled — auto-record
-          didn't book them ({h.reason}). Record the ones you made that aren't in the ledger
-          yet with Record as executed for that alert's orders (tick only those), or sync with
-          your brokerage with your cash. If the ledger already shows what you did — you
-          didn't trade, or you entered your fills yourself —{" "}
-          <button className="ghost" disabled={busy}
-            onClick={() => act(() => post("/api/holdings/confirm", { hold_id: h.id }),
-              () => { onRecomputed?.(); return "Noted: orders resume with the next run."; })}>
-            Nothing more to record
-          </button>
-        </div>
+        <HoldLine key={h.id} hold={h} ledgerCash={status.cash} busy={busy}
+          onSettle={(cash) => act(() => post("/api/holdings/confirm", { hold_id: h.id, cash }),
+            // cash changed: the header shows it, the orders and preview are sized from it
+            (res) => {
+              onCashSaved?.(res.cash);
+              onRecomputed?.();
+              return "Noted: orders resume with the next run.";
+            })} />
       ))}
       {(status.auto_record_log ?? [])
         // a batch still waiting means nothing once auto-record is switched off
@@ -217,7 +238,7 @@ const KIND_LABEL = {
   rebalance: "REBALANCE", urgent: "URGENT REBALANCE", hold: "HOLD", quiet: "NO DECISION DUE",
 };
 
-export default function Execution({ onCashChange }) {
+export default function Execution({ onCashChange, onCashSaved }) {
   const [signal, setSignal] = useState(undefined);   // saved report: what the alert said
   const [preview, setPreview] = useState(null);      // current optimizer output
   const [error, setError] = useState("");
@@ -413,7 +434,7 @@ export default function Execution({ onCashChange }) {
         </section>
       )}
 
-      <Alerts onRecomputed={load} />
+      <Alerts onRecomputed={load} onCashSaved={onCashSaved} />
 
       {pdt && (<section>
         <h2>Pattern day trade budget</h2>

@@ -156,6 +156,9 @@ class ExecutedIn(BaseModel):
 
 class ConfirmIn(BaseModel):
     hold_id: str      # the hold the page showed: a stale tab can't settle another
+    # the cash your brokerage shows: fills entered on the Portfolio page or
+    # imported moved none, so the ledger's may be out of date
+    cash: float = Field(ge=0)
 
 
 class SyncIn(BaseModel):
@@ -400,6 +403,7 @@ def alerts_status():
         "last_auto_record": state.get("last_auto_record"),
         # an alert's trades are unknown: no new orders until you settle it
         "needs_reconciliation": {"holds": holds} if holds else None,
+        "cash": services.cash(),        # shown beside the cash a hold is settled with
         # every batch the latest auto-record pass settled or kept waiting
         "auto_record_log": state.get("last_auto_records")
         or ([state["last_auto_record"]] if state.get("last_auto_record") else []),
@@ -413,12 +417,17 @@ def alerts_status():
 def confirm_holdings(body: ConfirmIn):
     """Nothing more to record for the alert this hold is for: the ledger
     already shows what you did (you didn't make its trades, or you entered
-    the ones you made), so orders may be sized from it again."""
+    the ones you made), and your cash is what your brokerage shows — set in
+    the same transaction — so orders may be sized from both again."""
     if body.hold_id not in {h["id"] for h in open_holds(services, load_state())}:
         raise HTTPException(409, "that alert's trades are already settled, or it isn't the "
                                  "one on hold: reload the page")
-    services.ledger.set_setting(resolved_key(body.hold_id), "nothing more to record")
-    return {"confirmed": body.hold_id}
+    try:
+        services.ledger.set_cash(
+            body.cash, settings={resolved_key(body.hold_id): "nothing more to record"})
+    finally:
+        services.invalidate()
+    return {"confirmed": body.hold_id, "cash": services.cash()}
 
 
 @app.post("/api/alerts/test")

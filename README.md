@@ -47,8 +47,11 @@ After that:
   record, so keep them current — pick whichever is least effort:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The
     app books each emailed alert's trades at the next session's close, only for alerts
-    that actually reached you in time, and stands down automatically if you recorded
-    any fills yourself.
+    that actually reached you in time, and stands down if you recorded them yourself
+    (*Record as executed*) or synced with your brokerage after trading. If it can't
+    tell what you traded (a close never came, or you entered other fills since the
+    alert), no new orders go out until you settle that alert on the Execution page:
+    you're emailed once, and settling asks for the cash your brokerage shows.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
     automatically). The optimizer's current output below it is just a preview.
@@ -57,6 +60,8 @@ After that:
     the record for its date range (replacing app-recorded or auto-booked trades there), so
     re-importing overlapping ranges never double counts. Monthly is plenty. A file the app
     can't fully read is refused with nothing changed, so a bad export can't drop a fill.
+    An import doesn't change your cash (nor does a trade entered on the Portfolio page):
+    update the cash box at the top of the page, or sync.
   - **Quick fix:** Portfolio → **Sync with brokerage…** → type the share counts and cash
     your Robinhood app shows.
 - If something breaks (Yahoo down, a failed refit), you get one email a day about it

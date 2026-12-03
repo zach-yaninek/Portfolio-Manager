@@ -128,6 +128,26 @@ def test_settings_and_cash(tmp_path):
     again.close()
 
 
+def test_cash_and_settings_are_set_together(ledger):
+    """Settling a hold by hand sets your brokerage cash and the hold's answer
+    in one transaction: both or neither."""
+    ledger.set_cash(500.0)
+    ledger.set_cash(300.0, settings={"hold_resolved:a": "nothing more to record"})
+    assert ledger.cash == 300.0 and ledger.get_setting("hold_resolved:a")
+
+    class Interrupted(dict):
+        def items(self):
+            yield "hold_resolved:b", "nothing more to record"
+            raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError):
+        ledger.set_cash(100.0, settings=Interrupted(placeholder="x"))
+    assert ledger.cash == 300.0 and ledger.get_setting("hold_resolved:b") is None
+    with pytest.raises(ValueError):
+        ledger.set_cash(-1, settings={"hold_resolved:c": "nothing more to record"})
+    assert ledger.get_setting("hold_resolved:c") is None
+
+
 def test_sync_positions_matches_brokerage_snapshot():
     led = Ledger(":memory:")
     led.record_trade("SPY", "buy", 2, 600.0, "2026-01-02")

@@ -6,17 +6,22 @@ const EMPTY_TRADE = { symbol: "", side: "buy", quantity: "", price: "", executed
 function SyncHoldings({ holdings, cash, onDone }) {
   const [open, setOpen] = useState(false);
   const [rows, setRows] = useState([]);
-  const [cashIn, setCashIn] = useState(cash);
+  // typed from your brokerage, never pre-filled: the ledger's may be out of
+  // date (an import or a Portfolio-page fill moves none), and a sync with cash
+  // is taken as a complete snapshot
+  const [cashIn, setCashIn] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
 
   const start = () => {
     setRows([...holdings.map((h) => ({ symbol: h.symbol, quantity: h.quantity })),
              { symbol: "", quantity: "" }]);
-    setCashIn(cash);
+    setCashIn("");
     setMsg("");
     setOpen(true);
   };
+  const cashValue = String(cashIn).trim() === "" ? NaN : Number(cashIn);
+  const cashOk = Number.isFinite(cashValue) && cashValue >= 0;
   const setRow = (i, patch) =>
     setRows((r) => {
       const next = r.map((row, j) => (j === i ? { ...row, ...patch } : row));
@@ -30,8 +35,7 @@ function SyncHoldings({ holdings, cash, onDone }) {
     });
     setBusy(true);
     try {
-      const res = await post("/api/holdings/sync", { holdings: snapshot,
-                                                     cash: Number(cashIn) || 0 });
+      const res = await post("/api/holdings/sync", { holdings: snapshot, cash: cashValue });
       setMsg(res.adjustments.length
         ? `Recorded ${res.adjustments.length} adjustment(s): ` + res.adjustments
             .map((a) => `${a.side} ${fmtNum(a.quantity, 4)} ${a.symbol}`).join(", ")
@@ -56,8 +60,9 @@ function SyncHoldings({ holdings, cash, onDone }) {
   return (
     <div style={{ marginTop: 14 }}>
       <div className="sub" style={{ marginBottom: 8 }}>
-        Enter exactly what your brokerage shows. Differences are recorded as adjustment
-        trades at the latest close; set a share count to 0 (or clear the symbol) to remove it.
+        Enter exactly what your brokerage shows, cash included (the ledger has{" "}
+        {fmtUsd(cash)}). Differences are recorded as adjustment trades at the latest close;
+        set a share count to 0 (or clear the symbol) to remove it.
       </div>
       <table style={{ maxWidth: 420 }}>
         <thead><tr><th>Symbol</th><th className="num">Shares</th></tr></thead>
@@ -79,13 +84,13 @@ function SyncHoldings({ holdings, cash, onDone }) {
             <td className="muted">cash $</td>
             <td className="num">
               <input className="cell" type="number" step="0.01" min="0" value={cashIn}
-                onChange={(e) => setCashIn(e.target.value)} />
+                placeholder="required" onChange={(e) => setCashIn(e.target.value)} />
             </td>
           </tr>
         </tbody>
       </table>
       <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
-        <button className="primary" disabled={busy} onClick={apply}>
+        <button className="primary" disabled={busy || !cashOk} onClick={apply}>
           {busy ? "Syncing…" : "Apply"}
         </button>
         <button className="ghost" onClick={() => setOpen(false)}>Cancel</button>

@@ -142,6 +142,11 @@ export default function App() {
           setCash(c);
           savedCash.current = c;
           setDataVersion((v) => v + 1);
+        }}
+        // cash set by the page itself, which reloads what depends on it
+        onCashSaved={(c) => {
+          setCash(c);
+          savedCash.current = c;
         }} />
     </div>
   );
