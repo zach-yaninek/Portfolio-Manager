@@ -157,7 +157,8 @@ def _standing(state: dict, services=None) -> dict:
         return standing(services or _services(), state)
     return {"holds": (status.get("needs_reconciliation") or {}).get("holds") or [],
             "pending_email": state.get("pending_email") if status.get("pending_email") else None,
-            "held_back": status.get("held_back"), "last_error": status.get("last_error")}
+            "held_back": status.get("held_back"), "last_error": status.get("last_error"),
+            "auto_record_log": status.get("auto_record_log") or []}
 
 
 def cmd_refit(_args) -> None:
@@ -187,7 +188,8 @@ def cmd_status(_args) -> None:
     print("last email       " + (f"{last_email['at']}  {last_email['subject']}"
                                  if last_email else "—"))
     # what you can end between runs, as it stands now — worked out only when
-    # the state has any of it: with no service to ask, that opens the ledger
+    # the state has any of it: with no service to ask, that reads the ledger
+    # and, for a batch auto-record waits on, the price cache
     now = {"holds": [], "pending_email": state.get("pending_email"),
            "last_error": state.get("last_error")}
     if ((state.get("needs_reconciliation") or {}).get("holds")

@@ -1946,14 +1946,16 @@ def test_daily_show_in_back_off_decides_a_waiting_batch_again(
 
 
 @pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
-@pytest.mark.parametrize("change", ["auto-record off", "fills recorded by hand"])
+@pytest.mark.parametrize("change", ["auto-record off", "fills recorded by hand",
+                                    "sync after the close"])
 def test_the_wait_for_auto_record_is_no_error_once_nothing_waits_for_it(
         outbox, monkeypatch, capsys, change, up):
     """P3: once the wait was reported (the next morning), switching
-    auto-record off — or recording the alert's fills — left `pfm status` and
-    the page saying "auto-record failed: the decision waits for auto-record
-    ... retrying automatically" until a run got that far, up to an hour,
-    though --show and that run no longer wait. Ticked on again, it waits."""
+    auto-record off — or recording the alert's fills, or syncing after their
+    close — left `pfm status` and the page saying "auto-record failed: the
+    decision waits for auto-record ... retrying automatically" until a run
+    got that far, up to an hour, though --show and that run no longer wait.
+    Ticked on again, it waits."""
     from asgi import ASGIClient
 
     from app import main
@@ -1969,8 +1971,11 @@ def test_the_wait_for_auto_record_is_no_error_once_nothing_waits_for_it(
             "decision waits for auto-record") in pfm("2026-11-12 07:05", "status")
     if change == "auto-record off":
         svc.ledger.set_setting("auto_record_fills", "0")               # unticked on the page
-    else:
+    elif change == "fills recorded by hand":
         _record_as_executed(svc, "2026-11-09", [("SPY", "buy", 1.7, 705.0, "2026-11-10")])
+    else:
+        svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-12", cash=500.0,
+                                  at=et("2026-11-12 07:08"))
     assert "LAST ERROR" not in pfm("2026-11-12 07:10", "status")
     assert ASGIClient(main.app).get("/api/alerts/status").json()["last_error"] is None
     if change == "auto-record off":
@@ -2071,3 +2076,159 @@ def test_a_failure_report_queued_then_sent_afresh_goes_out_once(outbox, monkeypa
         jobs.run_daily(svc, now=et(f"2026-11-07 {at}"))
     assert outbox[sent:] == ["[PFM] Problem: model refit failed"]
     assert "pending_email" not in load_state()
+
+
+# --------------- check of the live status view and the failure clock (ea08d96)
+
+
+def _waiting_and_reported(monkeypatch, capsys, up=True):
+    """The 2026-11-09 alert's batch waits for Tuesday's missing SPY close, and
+    the next morning's run reports it: "auto-record failed"."""
+    svc = _bull_then_bear_ledger()
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    pfm("2026-11-09 16:40", "daily")                                   # the alert
+    _without_tuesdays_spy_close(monkeypatch, svc)
+    svc.pos = 7
+    pfm("2026-11-11 16:40", "daily")
+    assert '"awaiting_fills"' in pfm("2026-11-12 07:00", "daily")      # the next morning
+    return svc, pfm
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
+@pytest.mark.parametrize("cache", ["deleted", "unreadable"])
+def test_the_status_view_answers_while_the_price_cache_cant_be_read(
+        outbox, monkeypatch, capsys, tmp_path, cache, up):
+    """P2: deciding a waiting batch again (ea08d96), the status view read the
+    price cache — and deleted, as the stuck-prices note tells you to, or
+    unreadable until the next refresh rebuilds it, the page's status call
+    failed (its whole Alerts section vanished), and `pfm status` and `pfm
+    daily --show` crashed. Without closes to decide on, they say what the
+    last run left."""
+    import types
+
+    from asgi import ASGIClient
+
+    import app.services as services_mod
+    from app import main
+    svc, pfm = _waiting_and_reported(monkeypatch, capsys, up)
+    path = tmp_path / "prices.parquet"
+    if cache == "unreadable":
+        path.write_bytes(b"PAR1 cut short")
+    monkeypatch.setattr(services_mod, "PRICES_PATH", path)             # the app's own read
+    monkeypatch.setattr(svc, "_cached", lambda key, compute: compute(), raising=False)
+    monkeypatch.setattr(svc, "close_prices",
+                        types.MethodType(services_mod.Services.close_prices, svc))
+    with pytest.raises((OSError, ValueError)):
+        svc.close_prices()
+    res = ASGIClient(main.app).get("/api/alerts/status")
+    assert res.status_code == 200, res.text
+    assert res.json()["held_back"]["alert_session"] == "2026-11-09"
+    assert ("LAST ERROR       2026-11-12T07:00:00-05:00 auto-record: RuntimeError: the "
+            "decision waits for auto-record") in pfm("2026-11-12 07:20", "status")
+    out = pfm("2026-11-12 07:20", "daily", "--show")                   # in back-off
+    assert '"backoff"' in out and "ORDERS" not in out
+    assert ("No orders yet: auto-record settles the 2026-11-09 alert's fills first "
+            "(no final 2026-11-10 close yet for SPY)") in out
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("job, reported", [
+    ("daily run asleep mid-job", [("Tue 07:00", "[PFM] Problem: daily update failed")]),
+    ("refit past midnight", [("Tue 06:00", "[PFM] Problem: model refit failed")]),
+    ("first refit past midnight", [("Tue 00:10", "[PFM] Problem: model refit failed")]),
+])
+def test_a_failure_found_after_midnight_is_that_days_report(outbox, monkeypatch, job, reported):
+    """P3: a failure was judged, and booked on the once-a-day clock, at its
+    job's start: one that started Monday evening and failed after midnight —
+    the Mac asleep mid-job, or a long refit — was reported on Tuesday but
+    booked on Monday, so the first attempt after 6 am reported it again. A
+    failure now counts when it is found: one report on Tuesday, at once if
+    it's the first ever, else from 6 am."""
+    wall, first, emails = {"t": 0.0}, [], []
+    monkeypatch.setattr(jobs, "_wall_seconds", lambda: wall["t"])
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)             # through Mon 11-09
+    known = {} if job.startswith("first") else {
+        "last_error_email_at": "2026-10-20T07:00:00-04:00"}            # an old problem's report
+
+    def run(job_fn, when, **kw):           # each email, with the time it went out
+        start, before = wall["t"], len(outbox)
+        job_fn(svc, now=when, **kw)
+        went = when + timedelta(seconds=wall["t"] - start)
+        emails.extend((went.strftime("%a %H:%M"), subject) for subject in outbox[before:])
+
+    def asleep(seconds):                   # only the first call takes this long
+        if not first:
+            first.append(True)
+            wall["t"] += seconds
+
+    if job == "daily run asleep mid-job":
+        state_mod.save_state({"last_processed_session": "2026-11-06",
+                              "last_refit_at": "2026-11-07T08:00:00-05:00",
+                              "model_settings": jobs.model_settings_key(svc.cfg), **known})
+
+        def refresh():                     # the lid closes mid-download; awake, it fails
+            asleep((et("2026-11-10 07:00") - et("2026-11-09 22:50")).total_seconds())
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(svc, "refresh_prices", refresh)
+        run(jobs.run_daily, et("2026-11-09 22:50"))
+        when = et("2026-11-10 07:20")
+    else:
+        svc.ready = False                  # a series that won't fit: each tick refits
+        state_mod.save_state({"last_processed_session": "2026-11-09", **known})
+
+        def refit(services, refit_all=False):
+            asleep(40 * 60)                # every vintage: 40 minutes
+            return ["XYZ"]
+        monkeypatch.setattr(jobs, "weekly_refit", refit)
+        if job == "refit past midnight":
+            run(jobs.run_weekly_refit, et("2026-11-09 23:40"), force=True)   # pfm refit
+        else:
+            run(jobs.run_weekly_refit, et("2026-11-09 23:30"))       # a new install's first
+        when = et("2026-11-10 00:40")
+    while when <= et("2026-11-10 09:00"):                              # the catch-up's ticks
+        run(jobs.run_weekly_refit, when)
+        run(jobs.run_daily, when)
+        when += timedelta(minutes=jobs.CATCH_UP_MINUTES)
+    assert emails == reported
+
+
+def _page_lines(status):
+    """The auto-record lines the Execution page shows: a batch still waiting
+    means nothing with auto-record off (Execution.jsx)."""
+    return [r for r in status["auto_record_log"]
+            if status["auto_record_fills"] or not r.get("waiting")]
+
+
+@pytest.mark.parametrize("change", ["record as executed", "sync after the close",
+                                    "auto-record off", "none"])
+def test_the_page_stops_saying_auto_record_waits_once_nothing_waits_for_it(
+        outbox, monkeypatch, capsys, change):
+    """P3: with the alert's fills recorded by hand, or synced after their
+    close, the page kept saying "Auto-record is waiting to book the
+    2026-11-09 alert's fills" — up to an hour, until a run got that far —
+    though the next run stands down for them and sends orders. The page's
+    log is the last pass's as it stands now (switched off, the page already
+    hid the line; ticked on again, it is back)."""
+    from asgi import ASGIClient
+
+    from app import main
+    svc, _ = _waiting_and_reported(monkeypatch, capsys)
+    waits = [("2026-11-09", "no final 2026-11-10 close yet for SPY")]
+
+    def waiting():
+        status = ASGIClient(main.app).get("/api/alerts/status").json()
+        return [(r["alert_session"], r["waiting"]) for r in _page_lines(status)
+                if r.get("waiting")]
+    assert waiting() == waits
+    if change == "record as executed":
+        _record_as_executed(svc, "2026-11-09", [("SPY", "buy", 1.7, 705.0, "2026-11-10")])
+    elif change == "sync after the close":
+        svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-12", cash=500.0,
+                                  at=et("2026-11-12 07:05"))
+    elif change == "auto-record off":
+        svc.ledger.set_setting("auto_record_fills", "0")               # unticked on the page
+    assert waiting() == (waits if change == "none" else [])
+    if change == "auto-record off":
+        svc.ledger.set_setting("auto_record_fills", "1")               # ticked on again
+        assert waiting() == waits
+    svc.ledger.close()

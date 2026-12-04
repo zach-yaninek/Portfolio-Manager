@@ -724,7 +724,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   stopped short of deciding (in back-off, say) decides a batch that run left waiting
   the same way, rather than repeat what it said: one you have recorded since, or
   synced after its close, holds nothing back (it prints the latest signal), and any
-  other fill since means the run will hold orders (it says so).
+  other fill since means the run will hold orders (it says so). If the price cache
+  can't be read (deleted, or unreadable until the next refresh rebuilds it), it says
+  what the last run left, as do the page and `pfm status`.
 - **Alert policy.** Email when trades are due (decision day or regime trigger, and the
   trade rule says the gain beats the cost) with the exact orders (sells first, dollars
   and shares, PDT notes, execution timing); one check-in per period when nothing is
@@ -747,8 +749,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   reminder (the failure tries again at its next retry); a report that goes out drops
   one still queued on the same once-a-day clock; and state is saved on every run, so a
   retry is never sent twice. "In time" is judged when the email actually goes out,
-  not when the job started (a Mac can sleep mid-job), and a trade alert whose orders
-  expired before it could be sent — new or queued — is never sent. Each email is
+  not when the job started (a Mac can sleep mid-job), and so is the day a failure
+  report or reminder counts for: a job started the evening before that fails after
+  midnight reports it as the new day's. A trade alert whose orders expired before it
+  could be sent — new or queued — is never sent. Each email is
   tied to the report it carried by an id: a later recompute of the same session never
   replaces the orders an email already carried, nor inherits its "sent".
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);

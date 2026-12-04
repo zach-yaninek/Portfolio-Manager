@@ -412,8 +412,8 @@ def alerts_status():
         "held_back": now["held_back"],
         "cash": services.cash(),        # shown beside the cash a hold is settled with
         # every batch the latest auto-record pass settled or kept waiting
-        "auto_record_log": state.get("last_auto_records")
-        or ([state["last_auto_record"]] if state.get("last_auto_record") else []),
+        # (not one waiting for fills recorded or synced since)
+        "auto_record_log": now["auto_record_log"],
         "last_report": {k: report.get(k) for k in
                         ("session", "kind", "action", "market", "generated_at")}
         if report else None,

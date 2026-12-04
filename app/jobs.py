@@ -259,9 +259,12 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
                     may_send: bool, holds: list[str] | None = None,
                     waits_for_you: bool = False) -> None:
     """Record what stops the job and email it at most once a day (by the
-    calendar, from 6 am; the first failure report at once). With
-    ``waits_for_you`` it is no failure but a stop only you can end (orders on
-    hold): no retry clears it, and it says so — on its own daily clock."""
+    calendar, from 6 am; the first failure report at once). ``now`` is when
+    it was found — the running job clock, not the job's start: a job that
+    ran past midnight (a Mac asleep mid-job, a long refit) reports it as the
+    new day's. With ``waits_for_you`` it is no failure but a stop only you
+    can end (orders on hold): no retry clears it, and it says so — on its
+    own daily clock."""
     if waits_for_you:
         error = str(exc)
         state["last_error"] = {"at": _iso(now), "what": what, "error": error,
@@ -284,10 +287,11 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
     # date. The first failure report goes at once ("loud failures")
     due = ((last is None and not waits_for_you)
            or (now.time() >= MORNING and (last is None or _day(last) < now.date())))
-    # a report about holds goes with them: settled, it is never sent
-    if may_send and due and _send_or_queue(state, subject, text, None, now, "error",
-                                           holds=holds, waits_for_you=waits_for_you):
-        state[clock] = _iso(now)
+    # a report about holds goes with them: settled, it is never sent. Its
+    # clock starts when it goes out (_deliver)
+    if may_send and due:
+        _send_or_queue(state, subject, text, None, now, "error", holds=holds,
+                       waits_for_you=waits_for_you)
 
 
 def _day(at: str) -> date:
@@ -523,8 +527,8 @@ def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
             h["notified"] = True
 
 
-def _waiting_for_you(state: dict, held: list[dict], expected: date, now: datetime,
-                     may_send: bool, clock) -> None:
+def _waiting_for_you(state: dict, held: list[dict], expected: date, may_send: bool,
+                     clock) -> None:
     """Orders on hold wait for you, not for a retry. Each hold's notice says
     so once; `pfm status` says so from the start (replacing an error from
     before the hold: a run that got this far has outlived it); and from the
@@ -537,6 +541,7 @@ def _waiting_for_you(state: dict, held: list[dict], expected: date, now: datetim
     pending = state.get("pending_email") or {}
     notice_queued = pending.get("kind") == "reconcile" and bool(
         set(pending.get("holds") or []) & set(ids))
+    now = clock()
     told_today = all(h.get("notified_at") and _day(h["notified_at"]) == now.date()
                      for h in held)
     _record_failure(state, "orders on hold",
@@ -835,23 +840,48 @@ def held_back(services: Services, state: dict, now: datetime | None = None) -> d
     waiting for auto-record, decided again (_no_orders_yet) — recorded since,
     or synced after its close, it stands down; any other fill since will
     hold orders; with auto-record off, the run drops it. Nothing else is
-    decided ahead of the run: on a missing close, the latest signal stands."""
+    decided ahead of the run: on a missing close, the latest signal stands.
+    A status view must answer: with no closes to decide on (the price cache
+    deleted, or unreadable until the next refresh rebuilds it), it says what
+    the last run left."""
     pending = (state.get("pending_fills") or {}).get("alert_session")
-    waited = any(o.get("waiting") and o["alert_session"] == pending
-                 for o in state.get("last_auto_records") or [])
+    waited = next((o for o in state.get("last_auto_records") or []
+                   if o.get("waiting") and o["alert_session"] == pending), None)
     if not (waited or (state.get("needs_reconciliation") or {}).get("holds")):
         return None
-    return _no_orders_yet(services, state, latest_completed_session(_now(now)).isoformat())
+    session = latest_completed_session(_now(now)).isoformat()
+    try:
+        return _no_orders_yet(services, state, session)
+    except Exception:  # never the run's own path: it fails loudly, and is retried
+        log.exception("can't decide what holds orders back now: showing what the last run left")
+        if waited and auto_record_enabled(services):
+            return {"status": "awaiting_fills", "session": session, "alert_session": pending,
+                    "waiting": waited["waiting"]}
+        return None
+
+
+def auto_record_log(services: Services, state: dict) -> list[dict]:
+    """What the latest auto-record pass did with each batch, as it stands now
+    (read only): a batch it left waiting whose fills were recorded, or synced
+    after their close, since waits no more — the next run stands down for it."""
+    done = state.get("last_auto_records") or (
+        [state["last_auto_record"]] if state.get("last_auto_record") else [])
+    pending = state.get("pending_fills")
+    if pending and _accounted_for(services, pending) is not None:
+        done = [o for o in done
+                if not (o.get("waiting") and o["alert_session"] == pending["alert_session"])]
+    return done
 
 
 def standing(services: Services, state: dict) -> dict:
     """What the page and `pfm status` show that you can change between runs,
     as it stands now (read only): the holds still open — one you settled is
     gone at once; the email being retried — not one going with a hold you
-    settled (pending_email); what holds orders back (held_back); and the last
+    settled (pending_email); what holds orders back (held_back); the last
     error — not one saying the decision waits for auto-record once nothing
     waits for it (switched off, or the alert's fills recorded or synced
-    since): the next run decides."""
+    since): the next run decides; and what auto-record did with each batch
+    (auto_record_log)."""
     holds = open_holds(services, state)
     held = held_back(services, state)
     error = state.get("last_error")
@@ -859,7 +889,8 @@ def standing(services: Services, state: dict) -> dict:
             and (held or {}).get("status") != "awaiting_fills"):
         error = None
     return {"holds": holds, "pending_email": pending_email(state, holds),
-            "held_back": held, "last_error": error}
+            "held_back": held, "last_error": error,
+            "auto_record_log": auto_record_log(services, state)}
 
 
 def _run_daily(services: Services, state: dict, force: bool, send: bool,
@@ -897,7 +928,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         if session < expected_iso and not recompute:
             # the expected close isn't final yet (or the market didn't open):
             # never decide on an older or partial bar — retry later
-            _closing_data_overdue(state, expected, now, may_send,
+            _closing_data_overdue(state, expected, clock(), may_send,
                                   f"no final {services.cfg.market_symbol} close for "
                                   f"{expected_iso}"
                                   + _refusal_detail(services, [services.cfg.market_symbol]))
@@ -906,7 +937,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             return {"status": "no_new_bar", "expected": expected_iso, "latest": session}
         missing = services.missing_closes(session_ts)
         if missing:
-            _closing_data_overdue(state, expected, now, may_send,
+            _closing_data_overdue(state, expected, clock(), may_send,
                                   f"no final close for {', '.join(missing)} on {session}"
                                   + _refusal_detail(services, missing))
             return {"status": "incomplete_closes", "session": session, "missing": missing}
@@ -917,7 +948,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             missing_models = [s for s in services.eligible_symbols()
                               if s not in set(services.model_symbols())]
             _closing_data_overdue(
-                state, expected, now, may_send,
+                state, expected, clock(), may_send,
                 "the decision is on hold until these regime models are fitted: "
                 + (", ".join(missing_models) or services.cfg.market_symbol), what="model refit")
             return {"status": "models_not_ready", "session": session,
@@ -933,7 +964,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 # them: the decision waits for auto-record to book them (or to
                 # give up and leave them to you)
                 _closing_data_overdue(
-                    state, expected, now, may_send,
+                    state, expected, clock(), may_send,
                     f"the decision waits for auto-record to book the "
                     f"{waiting['alert_session']} alert's fills ({waiting['waiting']})",
                     what="auto-record")
@@ -944,7 +975,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             if held:
                 # an alert's trades may or may not have been made: orders sized
                 # now could repeat them. Wait until you settle it
-                _waiting_for_you(state, held, expected, now, may_send, clock)
+                _waiting_for_you(state, held, expected, may_send, clock)
                 return {"status": "awaiting_reconciliation", "session": session,
                         "alerts": [h["alert_session"] for h in held]}
         # what "recorded since this alert" is measured from: read before the
@@ -980,7 +1011,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                                | {f"prices:{sym}" for sym in stuck})
     except Exception as exc:
         log.exception("daily job failed")
-        _record_failure(state, "daily update", exc, now, may_send)
+        _record_failure(state, "daily update", exc, clock(), may_send)
         return {"status": "error", "error": str(exc)}
 
     if preview:  # leaves no trace (run_daily also restores the retry timing)
@@ -1097,6 +1128,7 @@ def run_weekly_refit(services: Services, *, force: bool = False,
     """Refit when due: weekly, preferring weekends; overdue after 8 days; and
     immediately when vintages are missing or model settings changed."""
     now = _now(now)
+    clock = _job_clock(now)        # a refit can take an hour, or wait on the lock
     with job_lock():
         state = load_state()
         last = _last_refit(state)
@@ -1114,7 +1146,7 @@ def run_weekly_refit(services: Services, *, force: bool = False,
         except Exception as exc:
             log.exception("weekly refit failed")
             may_send = send and alert_prefs(services)["email_enabled"]
-            _record_failure(state, "model refit", exc, now, may_send)
+            _record_failure(state, "model refit", exc, clock(), may_send)
             save_state(state)
             return {"status": "error", "error": str(exc)}
         state["last_refit_at"] = _iso(now)
