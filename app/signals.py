@@ -219,9 +219,10 @@ def _next_session_label(session: str) -> str:
 
 
 def _early_close(session: str) -> str:
-    """Said beside the timing when the session the orders are for (as their
-    deadline: execution_deadline) closes early. The email is resent unchanged
-    until that close, so it names the close, not just the window."""
+    """Said beside the timing when the session the orders are for closes
+    early: an urgent alert's orders are placed, and its email resent
+    unchanged, until that close; a rebalance's window (_window) ends half an
+    hour before it, and so do its retries (jobs.alert_deadline)."""
     nxt = next_trading_day(date.fromisoformat(session))
     close = session_close(nxt)
     if close == REGULAR_CLOSE:

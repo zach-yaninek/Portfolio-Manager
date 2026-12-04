@@ -68,6 +68,7 @@ function Alerts({ onRecomputed, onCashSaved }) {
       load();
     } catch (err) {
       setMsg(err.message);
+      load();       // e.g. a hold settled elsewhere, or the ledger it showed changed
     } finally {
       setBusy(false);
     }
@@ -154,7 +155,10 @@ function Alerts({ onRecomputed, onCashSaved }) {
       </div>
       {(status.needs_reconciliation?.holds ?? []).map((h) => (
         <HoldLine key={h.id} hold={h} ledgerCash={status.cash} busy={busy}
-          onSettle={(cash) => act(() => post("/api/holdings/confirm", { hold_id: h.id, cash }),
+          // said of the ledger shown here: a fill or cash change since settles nothing
+          onSettle={(cash) => act(() => post("/api/holdings/confirm", {
+            hold_id: h.id, cash,
+            expected_version: status.ledger_version ?? null, expected_cash: status.cash }),
             // cash changed: the header shows it, the orders and preview are sized from it
             (res) => {
               onCashSaved?.(res.cash);
@@ -220,6 +224,10 @@ function FillTable({ trades, fills, setFill }) {
 
 function autoRecordLine(r) {
   if (r.skipped) return `Auto-record skipped for the ${r.alert_session} alert: ${r.skipped}.`;
+  if (r.will_hold) {
+    return `Auto-record can't book the ${r.alert_session} alert's trades: ${r.will_hold}. ` +
+      "As things stand, the next run holds new orders until you settle them.";
+  }
   if (r.waiting) {
     return `Auto-record is waiting to book the ${r.alert_session} alert's fills: ${r.waiting}.`;
   }
@@ -230,7 +238,11 @@ function autoRecordLine(r) {
 const EMAIL_NOTE = {
   sent: " — the signal your alert email carried.",
   queued: " — its alert email failed to send and is being retried.",
+  dropped: " — its email failed to send, and another took its place in the retry queue: " +
+    "it won't be sent.",
   expired: " — its alert email couldn't be sent before the orders expired.",
+  withdrawn: " — its alert email was withdrawn unsent: trades were recorded before it " +
+    "could go out, and the same orders could repeat them.",
   recomputed: " — recomputed after the alert: these orders were not emailed.",
   none: " — no alert email went out for it.",
 };
@@ -261,9 +273,11 @@ export default function Execution({ onCashChange, onCashSaved }) {
         const alert = report?.alert;
         const next = {};
         (alert?.trades ?? []).forEach((t) => {
-          // an alert whose email expired unsent was never yours to execute
-          // and orders auto-record will book are left to it
-          next[t.symbol] = { on: !alert.recorded && alert.email !== "expired" &&
+          // an alert whose email expired or was withdrawn unsent was never
+          // yours to execute, orders auto-record will book are left to it, and a
+          // brokerage sync after their session closed already shows what you hold
+          next[t.symbol] = { on: !alert.recorded && !alert.synced_after &&
+                                 !["expired", "withdrawn"].includes(alert.email) &&
                                  !alert.auto_record && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });
@@ -304,7 +318,9 @@ export default function Execution({ onCashChange, onCashSaved }) {
         expected_version: signal?.ledger_version ?? null,
         // whose orders these are: that alert's trades are then settled
         alert_session: signal?.alert?.session ?? null });
-      onCashChange?.(res.cash);   // remounts the page with the recorded state
+      // remounts the page with the recorded state; cash stops at $0, and
+      // what buys cost beyond it is owed until a sale recorded here pays it
+      onCashChange?.(res.cash, res.cash_owed);
     } catch (err) {
       // nothing was booked (all or nothing): keep the edits so the row can be fixed
       setRecorded(err.message.includes("recorded since")
@@ -368,6 +384,12 @@ export default function Execution({ onCashChange, onCashSaved }) {
           {alert.recorded && (
             <div className="sub" style={{ marginBottom: 8 }}>
               Fills after this alert are already in the ledger — nothing is pre-selected.
+            </div>
+          )}
+          {!alert.recorded && alert.synced_after && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Your brokerage sync after the {alert.execution_date} close already shows what
+              you hold — nothing is pre-selected.
             </div>
           )}
           {!alert.recorded && alert.auto_record && (

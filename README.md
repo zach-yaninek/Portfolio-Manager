@@ -41,24 +41,39 @@ After that:
   rule — you get an **email with the exact orders** (sells first, dollar amounts and
   share counts). The buys never spend more than your cash plus that email's sells. Quiet
   periods send one short check-in per decision period (toggle in the dashboard). If the
-  Mac was asleep at the close, the alert arrives within ~20 minutes of waking. An email
-  that fails to send is retried until its orders go stale (the next session's close).
+  Mac was asleep at the close, the alert arrives within ~20 minutes of waking — unless
+  its orders' window has passed by then: then it isn't sent, and the next close decides
+  again. An email that fails to send is retried until its orders go stale (the end of
+  the window it names: 3:30 pm, 12:30 on an early close; an urgent alert's, the close),
+  or until trades are recorded after them: it's then dropped (the Execution page still
+  shows them).
 - Trade the next session. Trade sizes in alerts come from the holdings the app has on
   record, so keep them current — pick whichever is least effort:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The
     app books each emailed alert's trades at the next session's close, only for alerts
     that actually reached you in time, and stands down if you recorded them yourself
-    (*Record as executed*) or synced with your brokerage, cash included, after that
-    close. If it can't tell what you traded — a close never came, you entered other
-    fills since the alert, or a sync before that close changed your share counts (you
-    could still trade after it) — no new orders go out until you settle that alert on
+    (*Record as executed*, with nothing else entered since the alert and no buy still
+    owed for) or synced with your brokerage, cash included, after that close. If it
+    can't tell what you traded or what cash that left — a close never came, you
+    entered other fills since the alert (on the Portfolio page, or imported: they move
+    no cash), a sync before that close changed your share counts (you could still trade
+    after it), or a buy you recorded cost more than the cash and the sale that pays
+    for it isn't recorded yet — no new orders go out until you settle that alert on
     the Execution page: you're emailed once, then reminded each morning, and settling
     asks for the cash your brokerage shows. A sync before that close that changes no
     share count (a check that evening) holds nothing: the app still books the trades,
     so if you then don't make them, sync again after that close.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
-    automatically). The optimizer's current output below it is just a preview.
+    automatically, in one go or leg by leg in any order: cash stops at $0, and what a
+    buy costs beyond it, past rounding in the alert's fill prices, is owed until its sale is
+    recorded; the header shows it meanwhile). Record the sale before the next run:
+    with *assume I trade each alert* on, a run that finds a buy still owed for holds
+    new orders until you settle that alert as above (recording the sale after it pays
+    what's owed, but doesn't release them); without it nothing waits, and the next
+    alert is sized from the ledger as it stands. Orders a sync after their session's
+    close already accounts for aren't pre-selected. The optimizer's current output
+    below it is just a preview.
   - **Exact, in bulk:** Robinhood → Account → Reports and statements → Reports →
     *Account activity* CSV → import it on the Portfolio page. Real fill prices; it becomes
     the record for its date range (replacing app-recorded or auto-booked trades there), so

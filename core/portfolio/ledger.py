@@ -27,6 +27,10 @@ import pandas as pd
 
 LONG_TERM_DAYS = 365
 _QTY_EPS = 1e-9
+# a shortfall beyond the cash under this, or under the rounding a record says its
+# prices may put the cash off by (an average price shown to the cent, on a buy that
+# spends all the cash), is rounding, not a debt: cash just stops at $0
+_ROUNDING = 1.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -365,7 +369,8 @@ class Ledger:
                       expected_version: int | None = None,
                       expected_cash: float | None = None,
                       settings: dict[str, str] | None = None,
-                      expected_settings: dict[str, str | None] | None = None) -> list[int]:
+                      expected_settings: dict[str, str | None] | None = None,
+                      rounding: float = 0.0) -> list[int]:
         """Record several trades, in the given order, as one transaction: all
         of them or — if any is rejected, e.g. an oversell — none.
 
@@ -373,8 +378,11 @@ class Ledger:
         IMMEDIATE: writers in other processes wait), so within it this can
         refuse if the trades changed since ``expected_version``
         (LedgerChanged) and move cash by ``cash_delta`` from its current
-        value (floored at 0): concurrent submissions can neither lose a cash
-        update nor book the same fills twice. ``expected_settings`` refuses
+        value (_move_cash: never below $0, what's beyond it owed — past
+        ``rounding``, how far the prices may put the cash off, e.g. half a cent
+        a share of an alert's fills, at average prices shown to the cent): concurrent
+        submissions can neither lose a cash update nor book the same fills
+        twice. ``expected_settings`` refuses
         likewise if any of these settings changed (None: unset) — e.g. a
         brokerage sync that moved no trade. ``expected_cash`` refuses
         (CashChanged) if cash moved since a plan was funded from it. Trades
@@ -386,19 +394,10 @@ class Ledger:
         if not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
         try:
-            if expected_version is not None and self.trades_version() != expected_version:
-                raise LedgerChanged(
-                    "trades were recorded since this was computed; reload and check "
-                    "before recording again")
-            for key, value in (expected_settings or {}).items():
-                if self.get_setting(key) != value:
-                    raise LedgerChanged(f"{key} changed since this was planned")
-            if expected_cash is not None and abs(self.cash - expected_cash) > 0.005:
-                raise CashChanged("cash changed since this was planned")
+            self._expect(expected_version, expected_cash, expected_settings)
             ids = self._insert_rows(rows, source)
             if cash_delta is not None:
-                cash = max(self.cash + float(cash_delta), 0.0)
-                self._write_setting("cash", repr(cash))
+                self._move_cash(float(cash_delta), float(rounding))
             for key, value in (settings or {}).items():
                 self._write_setting(key, value)
         except Exception:
@@ -406,6 +405,43 @@ class Ledger:
             raise
         self._conn.commit()
         return ids
+
+    def _move_cash(self, delta: float, rounding: float = 0.0) -> None:
+        """Inside the caller's write transaction: move cash by ``delta``.
+        Cash never goes below $0; what a buy costs beyond it is owed
+        (cash_owed), and the next cash recorded pays that first — so a buy
+        recorded before the sale that paid for it comes out right. A
+        shortfall under $1 (_ROUNDING), or under ``rounding`` (how far the
+        prices may put the cash off: the caller's to say, e.g. for all of an
+        alert's legs so far), is rounding, not owed: cash stops at $0. Past
+        it, all of it is owed."""
+        cash = self.cash - self.cash_owed + delta
+        owed = -cash if -cash >= max(_ROUNDING, rounding) else 0.0
+        self._write_setting("cash", repr(max(cash, 0.0)))
+        if owed or self.cash_owed:
+            self._write_setting("cash_owed", repr(owed))
+
+    def _write_cash(self, value: float) -> None:
+        """Inside the caller's write transaction: set the cash — your
+        brokerage's, which settles anything owed."""
+        self._write_setting("cash", repr(float(value)))
+        if self.cash_owed:
+            self._write_setting("cash_owed", repr(0.0))
+
+    def _expect(self, version: int | None, cash: float | None,
+                settings: dict[str, str | None] | None) -> None:
+        """Inside the caller's write transaction: refuse (LedgerChanged) if
+        the trades changed since ``version``, or any of ``settings`` (None:
+        unset); or (CashChanged) if cash moved since ``cash``."""
+        if version is not None and self.trades_version() != version:
+            raise LedgerChanged(
+                "trades were recorded since this was computed; reload and check "
+                "before recording again")
+        for key, value in (settings or {}).items():
+            if self.get_setting(key) != value:
+                raise LedgerChanged(f"{key} changed since this was planned")
+        if cash is not None and abs(self.cash - cash) > 0.005:
+            raise CashChanged("cash changed since this was planned")
 
     def _insert_rows(self, rows, source: str) -> list[int]:
         """Insert trades inside the caller's transaction, each validated and
@@ -677,7 +713,7 @@ class Ledger:
             self._insert_rows([(m["symbol"], m["side"], m["quantity"], m["price"], executed_at)
                                for m in made], "sync")
             if cash is not None:   # positions and cash: a complete snapshot
-                self._write_setting("cash", repr(float(cash)))
+                self._write_cash(cash)
                 self._count_confirmation()
                 self._write_setting("holdings_synced_at", (at or datetime.now(UTC))
                                     .astimezone(UTC).isoformat(timespec="seconds"))
@@ -893,6 +929,14 @@ class Ledger:
     def cash(self) -> float:
         return float(self.get_setting("cash", "0") or 0.0)
 
+    @property
+    @_serialized
+    def cash_owed(self) -> float:
+        """What buys recorded with their cash cost beyond the cash there was
+        (cash stops at $0): the next cash recorded pays it first, and setting
+        the cash settles it."""
+        return float(self.get_setting("cash_owed", "0") or 0.0)
+
     @_serialized
     def _count_confirmation(self) -> None:
         self._conn.execute(
@@ -916,14 +960,22 @@ class Ledger:
         return int(row["value"]) if row else 0
 
     @_serialized
-    def set_cash(self, value: float, settings: dict[str, str] | None = None) -> None:
+    def set_cash(self, value: float, settings: dict[str, str] | None = None, *,
+                 expected_version: int | None = None, expected_cash: float | None = None,
+                 expected_settings: dict[str, str | None] | None = None) -> None:
         """Set the cash balance, and ``settings`` in the same transaction:
         both or neither (e.g. a hold settled by hand with your brokerage
-        cash)."""
+        cash). It's your brokerage's cash, so it settles anything owed
+        (cash_owed). Like record_trades, it takes the write transaction before it
+        reads, and refuses, writing nothing, if the trades, cash or
+        ``expected_settings`` changed since the caller read them."""
         if value < 0:
             raise ValueError("cash cannot be negative")
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._write_setting("cash", repr(float(value)))
+            self._expect(expected_version, expected_cash, expected_settings)
+            self._write_cash(value)
             for key, setting in (settings or {}).items():
                 self._write_setting(key, setting)
         except Exception:

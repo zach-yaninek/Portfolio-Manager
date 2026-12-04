@@ -40,9 +40,29 @@ def test_record_executed_orders_sells_first_and_moves_cash(client):
                    {"symbol": "TLT", "side": "sell", "quantity": 10.0, "price": 91.0}],
     })
     assert res.status_code == 200, res.text
-    assert res.json() == {"recorded": 2, "cash": pytest.approx(100 + 910 - 700)}
+    assert res.json() == {"recorded": 2, "cash": pytest.approx(100 + 910 - 700),
+                          "cash_owed": 0.0}
     pos = main.services.ledger.positions().set_index("symbol")["quantity"].to_dict()
     assert pos == {"SPY": 1.0}
+
+
+def test_what_recorded_buys_cost_beyond_the_cash_is_owed_until_settled(client):
+    """Cash never goes below $0: what a buy recorded as executed costs
+    beyond it is owed — shown with the cash, paid first by the next cash a
+    record brings in, and settled by saving your cash (the same amount too)."""
+    main.services.ledger.record_trade("TLT", "buy", 10, 90.0, "2026-11-02")
+    client.put("/api/settings", json={"cash": 100.0})
+    res = client.post("/api/trades/executed", json={
+        "executed_at": "2026-11-10",
+        "trades": [{"symbol": "SPY", "side": "buy", "quantity": 1.0, "price": 700.0}]})
+    assert res.json() == {"recorded": 1, "cash": 0.0, "cash_owed": pytest.approx(600.0)}
+    assert client.get("/api/settings").json()["cash_owed"] == pytest.approx(600.0)
+    res = client.post("/api/trades/executed", json={
+        "executed_at": "2026-11-10",
+        "trades": [{"symbol": "TLT", "side": "sell", "quantity": 5.0, "price": 91.0}]})
+    assert res.json() == {"recorded": 1, "cash": 0.0, "cash_owed": pytest.approx(145.0)}
+    body = client.put("/api/settings", json={"cash": 0.0}).json()
+    assert body["cash"] == 0.0 and body["cash_owed"] == 0.0
 
 
 def test_record_executed_is_all_or_nothing(client):

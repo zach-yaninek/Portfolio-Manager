@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from core.portfolio import Ledger
+from core.portfolio.ledger import CashChanged, LedgerChanged
 
 
 @pytest.fixture
@@ -146,6 +147,38 @@ def test_cash_and_settings_are_set_together(ledger):
     with pytest.raises(ValueError):
         ledger.set_cash(-1, settings={"hold_resolved:c": "nothing more to record"})
     assert ledger.get_setting("hold_resolved:c") is None
+
+
+def test_set_cash_writes_nothing_once_what_it_was_checked_against_moved(ledger):
+    """Settling a hold is a conditional write (review 6183704961): checked
+    inside its transaction against the trades, cash and settings read
+    before — a confirmation, fill or cash edit landing meanwhile refuses it,
+    writing neither the cash nor the hold's answer."""
+    ledger.set_cash(500.0)
+    seen = {"version": ledger.trades_version(), "cash": 500.0,
+            "settings": {"holdings_confirmations": None, "hold_resolved:a": None}}
+
+    def settle():
+        ledger.set_cash(1000.0, settings={"hold_resolved:a": "nothing more to record"},
+                        expected_version=seen["version"], expected_cash=seen["cash"],
+                        expected_settings=seen["settings"])
+
+    ledger.set_setting("hold_resolved:a", "nothing more to record")     # settled meanwhile
+    with pytest.raises(LedgerChanged):
+        settle()
+    ledger._conn.execute("DELETE FROM settings WHERE key = 'hold_resolved:a'")
+    ledger._conn.commit()
+    ledger.record_trades([("SPY", "buy", 1, 100.0, "2026-11-10")], cash_delta=-100.0)
+    with pytest.raises(LedgerChanged):                                  # a fill meanwhile
+        settle()
+    seen["version"] = ledger.trades_version()
+    with pytest.raises(CashChanged):                                    # ...and its cash
+        settle()
+    assert ledger.cash == 400.0 and ledger.get_setting("hold_resolved:a") is None
+    assert not ledger._conn.in_transaction
+    seen["cash"] = 400.0
+    settle()
+    assert ledger.cash == 1000.0 and ledger.get_setting("hold_resolved:a")
 
 
 def test_sync_positions_matches_brokerage_snapshot():
@@ -306,6 +339,100 @@ def test_cash_moves_by_a_delta_applied_inside_the_transaction():
     led.record_trades([("SPY", "buy", 1, 250.0, "2026-11-10")], cash_delta=-250.0)
     led.record_trades([("QQQ", "buy", 1, 400.0, "2026-11-10")], cash_delta=-400.0)
     assert led.cash == pytest.approx(350.0)
+    led.close()
+
+
+def test_what_a_buy_costs_beyond_the_cash_is_owed_until_cash_comes_in():
+    """Check of review 6183704961's fix: cash stopped at $0, so a buy
+    recorded before the sale that paid for it lost the difference — $500,
+    a $1,190 buy, then the $1,200 sale left $1,200, not $510. What a buy
+    costs beyond the cash is now owed: cash still never goes below $0, the
+    next cash recorded pays what's owed first, and setting the cash (by
+    hand, settling a hold, or a sync with cash) settles it."""
+    led = Ledger(":memory:")
+    led.record_trade("TLT", "buy", 20, 85.0, "2026-10-01")
+    led.set_cash(500.0)
+    led.record_trades([("SPY", "buy", 1.7, 700.0, "2026-11-10")], cash_delta=-1190.0)
+    assert led.cash == 0.0 and led.cash_owed == pytest.approx(690.0)
+    led.record_trades([("TLT", "sell", 5, 80.0, "2026-11-10")], cash_delta=400.0)
+    assert led.cash == 0.0 and led.cash_owed == pytest.approx(290.0)      # paid in part
+    led.record_trades([("TLT", "sell", 10, 80.0, "2026-11-10")], cash_delta=800.0)
+    assert led.cash == pytest.approx(510.0) and led.cash_owed == 0.0
+    led.record_trades([("SPY", "buy", 1, 700.0, "2026-11-11")], cash_delta=-700.0)
+    assert led.cash == 0.0 and led.cash_owed == pytest.approx(190.0)
+    led.record_trades([("SPY", "buy", 0.1, 700.0, "2026-11-11")])         # moves no cash
+    assert led.cash_owed == pytest.approx(190.0)
+    led.set_cash(300.0)                                                   # your brokerage's
+    assert led.cash == 300.0 and led.cash_owed == 0.0
+    led.record_trades([("SPY", "buy", 1, 700.0, "2026-11-12")], cash_delta=-700.0)
+    assert led.cash_owed == pytest.approx(400.0)
+    held = {"TLT": 5, "SPY": 3.8}
+    led.sync_positions(held, {"TLT": 80.0, "SPY": 700.0}, "2026-11-12")   # positions only
+    assert led.cash_owed == pytest.approx(400.0)
+    led.sync_positions(held, {"TLT": 80.0, "SPY": 700.0}, "2026-11-12", cash=250.0)
+    assert led.cash == 250.0 and led.cash_owed == 0.0
+    with pytest.raises(ValueError):                                       # an oversell:
+        led.record_trades([("SPY", "buy", 1, 700.0, "2026-11-13"),        # nothing at all
+                           ("TLT", "sell", 50, 80.0, "2026-11-13")], cash_delta=3300.0)
+    assert led.cash == 250.0 and led.cash_owed == 0.0
+    led.close()
+
+
+def test_a_shortfall_under_a_dollar_is_rounding_not_a_debt():
+    """Check of the fix (P3): a buy that spends all the cash, at an average
+    price shown to the cent, comes out a cent over about half the time — and
+    that cent was carried as owed, holding new orders until you entered your
+    cash. Under $1 beyond the cash is fill-price rounding: cash stops at $0,
+    nothing owed. From $1 it is owed, as before."""
+    led = Ledger(":memory:")
+    led.record_trade("TLT", "buy", 20, 85.0, "2026-10-01")
+    led.set_cash(500.0)
+    led.record_trades([("SPY", "buy", 0.714300, 700.0, "2026-11-10")], cash_delta=-500.01)
+    assert led.cash == 0.0 and led.cash_owed == 0.0
+    led.set_cash(500.0)
+    led.record_trades([("SPY", "buy", 0.715, 700.0, "2026-11-10")], cash_delta=-500.99)
+    assert led.cash == 0.0 and led.cash_owed == 0.0
+    led.set_cash(500.0)
+    led.record_trades([("SPY", "buy", 0.716, 700.0, "2026-11-10")], cash_delta=-501.0)
+    assert led.cash == 0.0 and led.cash_owed == pytest.approx(1.0)
+    led.record_trades([("TLT", "sell", 0.0125, 80.0, "2026-11-10")], cash_delta=0.5)
+    assert led.cash == 0.0 and led.cash_owed == 0.0          # what's left of it: rounding
+    led.close()
+
+
+def test_a_shortfall_within_the_rounding_a_record_states_isnt_owed():
+    """Check of the fix (P3): $1 of rounding covers 200 shares at half a
+    cent a share (an average price shown to the cent), so a 216-share buy
+    spending all the cash left $1.08 owed. A record says how far its prices
+    may put the cash off (``rounding``; Record as executed says it for all
+    of the alert's fills so far): a shortfall under the larger of $1 and
+    that is rounding, and past it the whole shortfall is owed, as before.
+    Nothing is carried to the next record: what it says is what counts."""
+    led = Ledger(":memory:")
+    led.record_trade("TLT", "buy", 100, 85.0, "2026-10-01")
+    day = "2026-11-10"
+    # $150,000 and a 15-share sale ($1,200) bought 215.998457 SPY at $700.005,
+    # shown as $700.01: $151,201.08 recorded, $1.08 beyond the cash
+    sale, buy = ("TLT", "sell", 15, 80.0, day), ("SPY", "buy", 215.998457, 700.01, day)
+    cost = 215.998457 * 700.01
+    led.set_cash(150_000.0)
+    led.record_trades([sale, buy], cash_delta=1_200.0 - cost, rounding=0.005 * 230.998457)
+    assert led.cash == 0.0 and led.cash_owed == 0.0
+    led.set_cash(150_000.0)
+    led.record_trades([sale, buy], cash_delta=1_200.0 - cost, rounding=1.07)
+    assert led.cash == 0.0 and led.cash_owed == pytest.approx(cost - 151_200.0)   # all of it
+    led.set_cash(150_000.0)                         # the buy first, then its sale
+    led.record_trades([buy], cash_delta=-cost, rounding=0.005 * 215.998457)
+    assert led.cash_owed == pytest.approx(cost - 150_000.0)
+    led.record_trades([sale], cash_delta=1_200.0, rounding=0.005 * 230.998457)
+    assert led.cash == 0.0 and led.cash_owed == 0.0
+    led.set_cash(150_000.0)                         # ...the sale saying only its own
+    led.record_trades([buy], cash_delta=-cost, rounding=0.005 * 215.998457)
+    led.record_trades([sale], cash_delta=1_200.0, rounding=0.075)
+    assert led.cash == 0.0 and led.cash_owed == pytest.approx(cost - 151_200.0)
+    led.set_cash(150_000.0)                         # none said: $1
+    led.record_trades([buy], cash_delta=-150_001.08)
+    assert led.cash_owed == pytest.approx(1.08)
     led.close()
 
 

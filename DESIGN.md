@@ -309,7 +309,9 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
    before the close: 10:00–12:30 on a 1 pm early close (the day after Thanksgiving, July 3,
    Christmas Eve), and the alert names that close. Skip the open auction volatility and
    wide opening spreads; only urgent regime trades trade at the open. Outside the window,
-   or on a day the market doesn't open, the Execution page's tactic says to wait.
+   or on a day the market doesn't open, the Execution page's tactic says to wait — and
+   a rebalance alert that couldn't go out before its window ended is never sent
+   (section 13).
 4. **Volatility pause.** If realized 5-minute vol spikes (e.g., > 3× its trailing
    median), pause passive orders rather than get run over.
 5. **Learn from your own fills.** Log every fill's implementation shortfall vs arrival
@@ -647,7 +649,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
                                                  │    Sat 08:00      refit (fit missing model vintages)
                                                  │    every 20 min   catch-up: refit if due, then daily
                                                  ▼
-   run_daily: refresh ─► final closes + models ready? ─► SignalReport ─► email ─► data/state.json
+   run_daily: refresh ─► due fills booked, holds served ─► final closes + models ready?
+              ─► SignalReport ─► email ─► data/state.json
 ```
 
 - **One process, one URL.** The backend serves `frontend/dist` (built by
@@ -684,7 +687,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   gets no order and isn't counted in the sizing. The check covers the series the
   models actually read (an asset's proxy, e.g. BTC-USD for IBIT), and the risk-free
   hurdle comes from a final T-bill quote on or before the signal session. When to
-  re-fetch is decided in New York time, whatever the Mac's own time zone.
+  re-fetch is decided in New York time, whatever the Mac's own time zone. What the
+  alerts already sent are owed doesn't wait for a close only new orders need: a due
+  batch is booked from its own fill session's closes, and a hold gets its notice and
+  each morning's reminder (they need no prices, even when the refresh fails
+  outright), before the run checks what new orders need — and reports an outage as
+  ever, on its own clock: `pfm status` and the page keep showing it beside the hold
+  until a run outlives it.
 - **Live inference runs the backtest's models.** The regime paths the optimizer
   conditions on are the walk-forward *vintages* the backtest validated: per series,
   one jump model per year, fitted on data before that Jan 1 and labelling its year
@@ -712,8 +721,15 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   processed — the live twin of `rebalance_dates()`. Missed sessions (Mac asleep)
   don't skip a decision; the next processed session makes it. The market-regime
   trigger is checked over every session since the last processed one, so a flip on
-  a day the Mac slept through is still caught. Whether to trade is the configured
-  trade rule (smart rule ± band), exactly as `run_backtest` applies it.
+  a day the Mac slept through is still caught. A session processed too late for its
+  orders to be placed (its close came in, or the Mac woke, after their deadline,
+  below) counts as missed: it is shown, its orders are never sent, and — email or
+  not — it decides nothing; the next close decides in its place, the period still
+  due and the trigger looked for since the last close that decided. A late "hold"
+  still decides (it orders nothing), and so does an alert built in time whose email
+  then expired in the retry queue: its orders were on the page in time, and you may
+  have placed them. Whether to trade is the configured trade rule (smart rule ±
+  band), exactly as `run_backtest` applies it.
 - **Idempotent, sleep-proof jobs.** `run_daily` processes each session at most once
   (state file + inter-process `flock`), so the cron fire, the catch-up timer, app
   startup and a manual `pfm daily` can't double-alert. A laptop asleep at 16:35 gets
@@ -728,10 +744,14 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   nothing and places no hold). It decides each batch with the run's own checks, so a
   batch auto-record would stand down for stops nothing: the run books nothing for it
   either, and sends the orders the preview shows. `pfm daily --show` after a run that
-  stopped short of deciding (in back-off, say) decides a batch that run left waiting
-  the same way, rather than repeat what it said: one you have recorded since, or
-  synced after its close, holds nothing back (it prints the latest signal), and any
-  other fill since means the run will hold orders (it says so). If the price cache
+  stopped short of deciding (in back-off, say) says an open hold first, as the run
+  would (it needs no prices), and decides a batch that run left waiting
+  the same way, on the run's own session (the newest final close in the price cache:
+  a close not final yet spends none of auto-record's patience), rather than repeat
+  what it said: one whose own records vouch for its cash since (nothing else changed
+  the ledger, nothing owed: below), or synced after its close, holds nothing back (it
+  prints the latest signal), and any other fill since, or records that can't vouch
+  for the cash, means the run will hold orders (it says so). If the price cache
   can't be read or holds no closes (deleted, unreadable until the next refresh
   rebuilds it, or rebuilt while no provider answered), it says what the last run
   left, as do the page and `pfm status`.
@@ -750,11 +770,16 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   engine's rule. Failures (Yahoo, refit) email at most once a day while
   retrying: the first at once, then by the calendar, from the first run after 6 am
   (a hold's daily reminder, below, keeps its own clock). An email that
-  fails to send is retried only while alerts are on, until its deadline: for
-  orders, the next session's close (1 pm on early-close days), after
-  which they're stale; two days for anything else. The retry slot never lets a problem
+  fails to send is retried only while alerts are on, until its deadline: for a
+  rebalance's orders, the end of the window its email names (15:30, or 12:30 before
+  a 1 pm early close: Execution tactics, section 6) — an email arriving later would
+  say to trade in a window that has passed; for an urgent alert's marketable orders
+  ("near the open", no window), the close — after which they're stale; two days for
+  anything else. The retry slot never lets a problem
   report or note displace a waiting trade alert, nor a failure report a hold's notice or
-  reminder (the failure tries again at its next retry); a report that goes out drops
+  reminder (the failure tries again at its next retry); one that is displaced (a
+  check-in by a failure report, say) is never sent, and the page says so of its
+  signal rather than that it is being retried; a report that goes out drops
   one still queued on the same once-a-day clock; and state is saved on every run, so a
   retry is never sent twice. "In time" is judged when the email actually goes out,
   not when the job started (a Mac can sleep mid-job; the time it took is counted on
@@ -762,7 +787,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   report or reminder counts for: a job started the evening before that fails after
   midnight reports it as the new day's. A report built on waking says it was computed
   then. A trade alert whose orders expired before it
-  could be sent — new or queued — is never sent. Each email is
+  could be sent — new or queued — is never sent. Nor is one waiting in the retry
+  queue once you acted on its orders: Record as executed for its alert, or any trade
+  recorded since they were computed (its ledger version says: a fill entered or
+  imported, a sync that adjusted shares), withdraws it — unsent and never armed,
+  paused or not, its decision standing — and the page and `pfm status` stop saying
+  it's being retried at once. A cash edit withdraws nothing: it records no trade the
+  orders could repeat. Each email is
   tied to the report it carried by an id: a later recompute of the same session never
   replaces the orders an email already carried, nor inherits its "sent".
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
@@ -773,8 +804,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   be cheap. Four paths, from zero effort to exact:
   *auto-record* (opt-in; `auto_record_fills`) books an alert's trades at the next
   session's close as source `auto`, but only for an alert that actually went out
-  before its deadline (not a send-free recompute, paused or unconfigured email, or a
-  failed send). It doesn't book over any change made after the alert was computed,
+  before its deadline (for a rebalance, the end of its window: it assumes only
+  orders that reached you while the advice was to place them; not a send-free
+  recompute, paused or unconfigured email, or a failed send). It doesn't book over
+  any change made after the alert was computed,
   whatever date that change carries (`Ledger.trades_version`; the version decides,
   not the date — a sync dated today is a day after an alert it released): it stands
   down, and unless the change settles the alert (below), new orders wait for you.
@@ -797,7 +830,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   transaction), once the ledger shows what you did — the fills you made entered
   (Record as executed for its orders, ticking only those not in the ledger yet,
   or by hand), or none if you didn't trade; a stale page can't settle another
-  hold — or a brokerage sync with your cash, a complete snapshot. Entering fills
+  hold — or a brokerage sync with your cash, a complete snapshot. Settling by hand
+  is one conditional transaction: that the hold is still open, and the trades and
+  cash the page showed, are checked again inside the write, so a confirmation that
+  lands late (a second tab, a double submit, a page loaded before a fill was
+  recorded elsewhere) settles nothing (409) if meanwhile the hold was settled or
+  trades or cash moved — it never overwrites the cash of what came after it.
+  Entering fills
   settles nothing by itself: one leg says nothing of the others, and a fill
   entered on the Portfolio page or imported moves no cash, so Record as executed
   for the rest would leave cash off by its amount. The page never pre-fills that cash
@@ -810,14 +849,45 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   is that day's reminder, and none is tried while a notice waits in that queue — and
   one still queued when the hold is settled is dropped (the page and `pfm status` stop
   saying it's being retried at once). `pfm status` says it's
-  waiting for you from the start (an error from before the hold, which the run has
-  outlived, gives way to it) until you settle it, and `pfm daily --show` says what
+  waiting for you from the start (an error from before the hold gives way to it once
+  a run outlives it; an outage still going on stays in view beside it) until you
+  settle it, and `pfm daily --show` says what
   settles it even when the run backed off. Auto-record
-  stands down without a hold for the alert's own Record as executed, or for a
-  sync with cash made after its fill session closed (even one that adjusted
-  nothing: it says the trades weren't made); a sync made earlier — that evening,
-  or the next morning — can't show trades made later. Both are checked again
-  inside the booking's transaction, so one landing while it plans counts too.
+  stands down without a hold for a sync with cash made after its fill session
+  closed (even one that adjusted nothing: it says the trades weren't made; a sync
+  made earlier — that evening, or the next morning — can't show trades made later),
+  or for the alert's own Record as executed — if that is all that changed the
+  ledger since the alert, in one go or several, in any order (each moves cash; the
+  alert's marker says which ledger versions its records cover). Both are checked
+  again inside the booking's transaction, so one landing while it plans counts too.
+  Cash never goes below $0: what a buy costs beyond it is owed, and the next cash
+  recorded pays that first, so a buy recorded before the sale that paid for it
+  comes out right. A shortfall under $1, or under half a cent a share of the
+  alert's fills recorded as executed so far (its legs, in any order; its marker
+  counts them, and nothing carries to the next alert), is rounding in the fill
+  prices, not owed: an average price is shown to the cent, and a buy spends all the
+  cash. Rounding earlier alerts left in the cash isn't: a later buy that spends all
+  your brokerage cash owes it, as it would cash the ledger never booked (a dividend).
+  The header says what's owed meanwhile, and setting the cash (by hand, the same
+  amount typed again included; settling a hold; or a sync with cash) settles it.
+  With a fill entered on the Portfolio page or imported before, between or after the
+  records, part of the alert recorded by the version before this one (its records say
+  neither what else changed the ledger nor what cash a buy recorded beyond it lost; an
+  alert it recorded in full is taken at its word, as that version took it), a record
+  without moving cash, or buys still owed for when the run checks, its legs may all be
+  in but not their cash, so orders wait for your cash as for any hold;
+  the hold says which, the first of those that applies (what was owed, as it stood
+  then). Only auto-record holds: with it off, nothing waits for what's owed, and the
+  next alert is sized from the ledger as it stands. For a batch a run left waiting
+  for a close, the Execution page then says, until the next run, that auto-record
+  can't book them and that run will hold, as `pfm daily --show` does — not that it
+  is still waiting, nor (beside its orders) that auto-record will book them. Before
+  a run gets to the batch nothing says so ahead of it: the header says what's owed,
+  and recording the sale in time pays it. Nor does the page say auto-record will
+  book orders a brokerage sync after their session's close already accounts for
+  (the run stands down for them): it says the sync shows what you hold, and
+  pre-selects none of them, auto-record on or off — a sync that adjusted nothing
+  says you didn't trade them.
   A newer alert's fills (one already sent) queue behind a waiting
   batch and are booked after it, in the order they were traded. A booking commits
   which alert it booked together with the fills, so a restart after a crash
@@ -847,10 +917,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   them. A replay orders fills by day and, where it is known,
   by time; a fill without a time is placed at its day's start if a buy and at its
   end if a sale. Every write that plans against the ledger (fills, imports, a
-  sync) takes the write lock before it reads.
+  sync, settling a hold) takes the write lock before it reads.
   Those orders stay on the page after quieter closes until they're recorded or a
   newer alert replaces them; the page says whether their email went out (the outcome
-  is stored with the signal: sent, queued, expired, or recomputed and not emailed).
+  is stored with the signal: sent, queued, expired, withdrawn, or recomputed and not
+  emailed; a queued trade alert reads withdrawn as soon as you act on its orders, a
+  queued check-in never does).
   The optimizer's current output appears below only as a labelled preview. The **Robinhood
   account-activity CSV import** (`core/portfolio/robinhood.py`) books real fills and
   is the record for its date range. `Ledger.replace_trades` deletes every trade dated

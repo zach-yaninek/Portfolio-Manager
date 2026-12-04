@@ -29,12 +29,16 @@ from app import notify
 from app.jobs import (
     alert_prefs,
     catch_up,
+    email_now,
+    execution_deadline,
+    held_back,
     make_scheduler,
     open_holds,
-    recorded_key,
+    record_as_executed,
     resolved_key,
     run_daily,
     run_weekly_refit,
+    settling_keys,
     standing,
 )
 from app.services import Services
@@ -151,7 +155,8 @@ class ExecutedIn(BaseModel):
     # click or a retried request then can't book the same fills twice
     expected_version: int | None = None
     # the alert whose orders these are: its trades are then settled (the
-    # legs recorded were made, the rest weren't)
+    # legs recorded were made, the rest weren't) — if nothing else changed
+    # the ledger since the alert, moving no cash (jobs._recorded)
     alert_session: str | None = None
 
 
@@ -160,6 +165,10 @@ class ConfirmIn(BaseModel):
     # the cash your brokerage shows: fills entered on the Portfolio page or
     # imported moved none, so the ledger's may be out of date
     cash: float = Field(ge=0)
+    # the ledger the page showed (/api/alerts/status): "nothing more to
+    # record" is said of it, so a fill or cash change since settles nothing
+    expected_version: int | None = None
+    expected_cash: float | None = None
 
 
 class SyncIn(BaseModel):
@@ -311,18 +320,20 @@ def record_executed(body: ExecutedIn):
     ordered = sorted(body.trades, key=lambda t: t.side != "sell")
     delta = (sum(t.quantity * t.price * (1 if t.side == "sell" else -1) for t in ordered)
              if body.adjust_cash else None)
-    try:  # all or nothing, cash moved inside the same transaction
-        ids = services.ledger.record_trades(
-            [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
-            source="suggestion", cash_delta=delta, expected_version=body.expected_version,
-            settings={recorded_key(body.alert_session): when} if body.alert_session else None)
-    except LedgerChanged as exc:
+    try:  # all or nothing, cash moved (and the alert marked) in the same transaction
+        ids = record_as_executed(
+            services.ledger, [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
+            alert=body.alert_session, cash_delta=delta, expected_version=body.expected_version)
+    except LedgerChanged as exc:      # cash too (CashChanged): it moved as this ran
         raise HTTPException(409, f"nothing was recorded: {exc}") from exc
     except ValueError as exc:
         raise HTTPException(422, f"nothing was recorded: {exc}") from exc
     finally:
         services.invalidate()
-    return {"recorded": len(ids), "cash": services.cash()}
+    # cash never goes below $0: what buys cost beyond it is owed until a sale
+    # recorded with its cash pays it, or you set your cash (the page says so)
+    return {"recorded": len(ids), "cash": services.cash(),
+            "cash_owed": services.ledger.cash_owed}
 
 
 @app.post("/api/holdings/sync")
@@ -352,7 +363,7 @@ def sync_holdings(body: SyncIn):
 
 def _settings() -> dict:
     prefs = alert_prefs(services)
-    return {"cash": services.cash(), **prefs,
+    return {"cash": services.cash(), "cash_owed": services.ledger.cash_owed, **prefs,
             # an explicit 0 is a value; only a never-set cash invites the
             # browser's one-time migration of its old local value
             "cash_set": services.ledger.get_setting("cash") is not None,
@@ -367,7 +378,7 @@ def get_settings():
 @app.put("/api/settings")
 def put_settings(body: SettingsIn):
     if body.cash is not None:
-        services.ledger.set_cash(body.cash)
+        services.ledger.set_cash(body.cash)        # an edit: last writer wins
     for key in ("email_enabled", "email_checkin", "email_regime_changes", "auto_record_fills"):
         value = getattr(body, key)
         if value is not None:
@@ -387,6 +398,9 @@ def _next_runs() -> dict:
 
 @app.get("/api/alerts/status")
 def alerts_status():
+    # the version first: a fill recorded after this read makes the version
+    # this response hands "Nothing more to record" stale (409)
+    version = services.ledger.trades_version()
     state = load_state()
     report = state.get("last_report") or {}
     # as it stands now, not as the last run left it: a hold settled since is
@@ -411,6 +425,7 @@ def alerts_status():
         # what the next run will find holds new orders back (pfm daily --show)
         "held_back": now["held_back"],
         "cash": services.cash(),        # shown beside the cash a hold is settled with
+        "ledger_version": version,      # ...and, with it, what settling it is said of
         # every batch the latest auto-record pass settled or kept waiting
         # (not one waiting for fills recorded or synced since)
         "auto_record_log": now["auto_record_log"],
@@ -420,18 +435,39 @@ def alerts_status():
     }
 
 
+_SETTLED_ALREADY = ("that alert's trades are already settled, or it isn't the one on hold: "
+                    "reload the page")
+
+
 @app.post("/api/holdings/confirm")
 def confirm_holdings(body: ConfirmIn):
     """Nothing more to record for the alert this hold is for: the ledger
     already shows what you did (you didn't make its trades, or you entered
     the ones you made), and your cash is what your brokerage shows — set in
-    the same transaction — so orders may be sized from both again."""
+    the same transaction — so orders may be sized from both again.
+
+    One conditional transaction: that the hold is still open, and the trades
+    and cash it is settled against, are checked again inside the write
+    (Ledger.set_cash) — the ones the page showed, else the ones read here
+    before the hold was checked. A confirmation, sync, fill or cash edit
+    landing meanwhile settles nothing (409) rather than being overwritten."""
+    version, cash = services.ledger.trades_version(), services.cash()
+    watched = {key: services.ledger.get_setting(key) for key in settling_keys(body.hold_id)}
     if body.hold_id not in {h["id"] for h in open_holds(services, load_state())}:
-        raise HTTPException(409, "that alert's trades are already settled, or it isn't the "
-                                 "one on hold: reload the page")
+        raise HTTPException(409, _SETTLED_ALREADY)
     try:
         services.ledger.set_cash(
-            body.cash, settings={resolved_key(body.hold_id): "nothing more to record"})
+            body.cash, settings={resolved_key(body.hold_id): "nothing more to record"},
+            expected_version=version if body.expected_version is None else body.expected_version,
+            expected_cash=cash if body.expected_cash is None else body.expected_cash,
+            expected_settings=watched)
+    except LedgerChanged as exc:      # cash too (CashChanged)
+        if body.hold_id not in {h["id"] for h in open_holds(services, load_state())}:
+            raise HTTPException(409, _SETTLED_ALREADY) from exc
+        raise HTTPException(409, "nothing was settled: trades or cash changed since the page "
+                                 "showed them (another tab, a sync or the scheduled job): "
+                                 "reload the page, check that the ledger shows what you did, "
+                                 "and settle it again") from exc
     finally:
         services.invalidate()
     return {"confirmed": body.hold_id, "cash": services.cash()}
@@ -453,7 +489,10 @@ def alerts_test():
 def latest_signal():
     """The saved signal — what the alert said — plus whether fills have been
     recorded since (any trade entered after the signal was computed, or dated
-    after its session) and whether its email went out (or is queued)."""
+    after its session) or a brokerage sync after the session its orders were
+    for closed shows what was traded, and whether its email went out (or is
+    queued; a trade alert queued whose orders you acted on since is
+    withdrawn: the next run drops it, jobs.email_now)."""
     # the version first: a fill recorded after this read makes the version this
     # response hands the form stale (409), whatever the status below says
     current = services.ledger.trades_version()
@@ -463,7 +502,7 @@ def latest_signal():
         return report
     meta = state.get("last_report_meta") or {
         "ledger_version": state.get("last_report_ledger_version")}  # older state files
-    report = {**report, "email": meta.get("email"),
+    report = {**report, "email": email_now(services, state, "last_report_meta"),
               "recorded": _recorded_since(report["session"], meta.get("ledger_version"),
                                           current)}
     alert = state.get("last_alert")
@@ -472,14 +511,26 @@ def latest_signal():
     auto_on = services.ledger.get_setting("auto_record_fills", "0") == "1"
     if alert:  # the last emailed orders, until recorded or replaced by a newer alert
         session = alert["report"]["session"]
-        report["alert"] = {**alert["report"], "email": alert.get("email"),
+        # ...not auto-record's to book once the next run will hold instead
+        # (held_back: the Execution page says so beside them)
+        held = held_back(services, state) if auto_on and session in armed else None
+        if (held or {}).get("status") == "would_hold" and held["alert_session"] == session:
+            armed.discard(session)
+        # a complete brokerage snapshot synced after the session its orders were
+        # for closed shows what was traded: the run stands down for them, and
+        # they aren't offered to record (nothing looks recorded if it adjusted
+        # nothing: you didn't trade)
+        synced = services.ledger.holdings_synced_at()
+        synced_after = synced is not None and synced >= execution_deadline(session)
+        report["alert"] = {**alert["report"], "email": email_now(services, state, "last_alert"),
                            "recorded": _recorded_since(session, alert.get("ledger_version"),
                                                        current),
                            # the session its orders were for: the fills' date
                            "execution_date": next_trading_day(
                                date.fromisoformat(session)).isoformat(),
                            # auto-record will book these at that session's closes
-                           "auto_record": auto_on and session in armed}
+                           "auto_record": auto_on and session in armed and not synced_after,
+                           "synced_after": synced_after}
     # what a fill form is filled against (Record as executed sends it back)
     report["ledger_version"] = current
     return report

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { get, post, put, fmtDateTime } from "./api.js";
+import { get, post, put, fmtDateTime, fmtUsd } from "./api.js";
 import Portfolio from "./pages/Portfolio.jsx";
 import Analytics from "./pages/Analytics.jsx";
 import Execution from "./pages/Execution.jsx";
@@ -11,7 +11,11 @@ export default function App() {
   // cash lives server-side so the background alert job sizes trades with it
   const [cash, setCash] = useState(0);
   const savedCash = useRef(null);       // what the server holds, to skip no-op saves
+  const cashEdited = useRef(false);     // typed in since the box was last set
+  const cashSets = useRef(0);           // how often the box was set from the server
   const [cashError, setCashError] = useState("");
+  // what buys recorded with their cash cost beyond it: cash stops at $0
+  const [cashOwed, setCashOwed] = useState(0);
   const [regimes, setRegimes] = useState(null);
   const [status, setStatus] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -20,13 +24,21 @@ export default function App() {
 
   const loadRegimes = () => get("/api/regimes").then(setRegimes).catch(() => setRegimes(null));
 
+  // the box shows what the server holds: anything typed and not saved is gone
+  const showSavedCash = (c) => {
+    setCash(c);
+    savedCash.current = c;
+    cashEdited.current = false;
+    cashSets.current += 1;
+  };
+
   useEffect(() => {
     loadRegimes();
     get("/api/prices/status").then(setStatus).catch(() => setStatus(null));
     get("/api/settings")
       .then((s) => {
-        setCash(s.cash);
-        savedCash.current = s.cash;
+        showSavedCash(s.cash);
+        setCashOwed(s.cash_owed || 0);
         // one-time migration of the old browser-only cash value, only if the
         // server never had one (an explicit 0 counts); forgotten only once
         // the server holds it, so a failed save can't lose it
@@ -37,8 +49,7 @@ export default function App() {
         }
         put("/api/settings", { cash: legacy })
           .then((r) => {
-            setCash(r.cash);
-            savedCash.current = r.cash;
+            showSavedCash(r.cash);
             localStorage.removeItem("pfm.cash");
           })
           .catch((err) => setCashError(
@@ -62,19 +73,29 @@ export default function App() {
     }
   };
 
-  const updateCash = (value) => setCash(value);
   const saveCash = () => {
+    // a blur with nothing typed since the box was set saves nothing
+    if (!cashEdited.current) return;
+    cashEdited.current = false;
     const value = Math.max(Number(cash) || 0, 0);
-    if (value === savedCash.current) return;   // a blur without an edit saves nothing
+    // the same amount typed again is saved only to settle what's owed (it's
+    // your brokerage's cash)
+    if (value === savedCash.current && !(cashOwed > 0)) return;
+    const sets = cashSets.current;
     put("/api/settings", { cash: value })
       .then((r) => {
-        setCash(r.cash);
-        savedCash.current = r.cash;
+        showSavedCash(r.cash);
         localStorage.removeItem("pfm.cash");
         setCashError("");
+        setCashOwed(r.cash_owed || 0);
         setDataVersion((v) => v + 1);
       })
-      .catch((err) => setCashError("Cash not saved: " + err.message));
+      .catch((err) => {
+        // not saved: the next blur tries again — unless the box was set
+        // since, which replaced what you typed
+        if (cashSets.current === sets) cashEdited.current = true;
+        setCashError("Cash not saved: " + err.message);
+      });
   };
 
   const market = regimes?.market;
@@ -115,7 +136,10 @@ export default function App() {
             value={cash}
             min="0"
             step="0.01"
-            onChange={(e) => updateCash(e.target.value)}
+            onChange={(e) => setCash(e.target.value)}
+            // every keystroke, even one that leaves the amount as it was
+            // (the same $0 typed again settles what's owed)
+            onInput={() => { cashEdited.current = true; }}
             onBlur={saveCash}
             onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
           />
@@ -124,6 +148,13 @@ export default function App() {
 
       {refreshError && <div className="error">Refresh failed: {refreshError}</div>}
       {cashError && <div className="error">{cashError}</div>}
+      {cashOwed > 0.005 && (
+        <div className="notice">
+          Buys you recorded cost {fmtUsd(cashOwed)} more than the cash the ledger had, so
+          cash shows $0 and the next sale you record as executed pays that first. If no sale
+          paid for them, enter the cash your brokerage shows.
+        </div>
+      )}
 
       {market && (
         <div className={`banner ${market.regime}`}>
@@ -138,15 +169,16 @@ export default function App() {
       )}
 
       <Page key={dataVersion} cash={Number(cash) || 0} regimes={regimes}
-        onCashChange={(c) => {
-          setCash(c);
-          savedCash.current = c;
+        onCashChange={(c, owed) => {
+          showSavedCash(c);
+          setCashOwed(owed || 0);
           setDataVersion((v) => v + 1);
         }}
         // cash set by the page itself, which reloads what depends on it
+        // (your brokerage's: it settles anything owed)
         onCashSaved={(c) => {
-          setCash(c);
-          savedCash.current = c;
+          showSavedCash(c);
+          setCashOwed(0);
         }} />
     </div>
   );

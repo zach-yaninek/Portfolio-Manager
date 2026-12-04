@@ -188,12 +188,15 @@ def cmd_status(_args) -> None:
     print("last email       " + (f"{last_email['at']}  {last_email['subject']}"
                                  if last_email else "—"))
     # what you can end between runs, as it stands now — worked out only when
-    # the state has any of it: with no service to ask, that reads the ledger
-    # and, for a batch auto-record waits on, the price cache
+    # the state has any of it (holds, a wait for auto-record, orders waiting
+    # to be emailed: recorded since, they're withdrawn): with no service to
+    # ask, that reads the ledger and, for a batch auto-record waits on, the
+    # price cache
     now = {"holds": [], "pending_email": state.get("pending_email"),
            "last_error": state.get("last_error")}
     if ((state.get("needs_reconciliation") or {}).get("holds")
-            or (state.get("last_error") or {}).get("what") == "auto-record"):
+            or (state.get("last_error") or {}).get("what") == "auto-record"
+            or (state.get("pending_email") or {}).get("fills")):
         now = _standing(state, None if up else _services())
     if now["pending_email"]:
         print(f"pending email    {now['pending_email']['subject']} (retrying)")
