@@ -353,7 +353,9 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   automatically: every report notes it, whatever the symbol, and it is emailed
   once, saying to delete the price cache to download it afresh: the next catch-up tick
   does (the refit's due-check, which reads the cache, downloads one that's missing,
-  unreadable or without market data first). A symbol still holding rows cached before fetch stamps existed is
+  unreadable or without market data first; with no provider answering, the refit and
+  the daily run report that the cache has no market data after the refresh). A symbol
+  still holding rows cached before fetch stamps existed is
   re-downloaded in full, retried until that succeeds. Refreshes run one at a time
   (a lock across threads and processes), the file is replaced atomically, and an
   unreadable cache is moved aside and rebuilt.

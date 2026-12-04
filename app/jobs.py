@@ -1107,7 +1107,7 @@ def weekly_refit(services: Services, refit_all: bool = False) -> list[str]:
     left alone and the caller reports them.
     """
     log.info("refit job: fitting missing walk-forward vintages")
-    services.refresh_prices()
+    _refresh_prices(services)
     done = services.ensure_vintages(refit_all=refit_all)
     for _, asset in services.universe().iterrows():
         sym, status = asset["symbol"], asset["status"]
@@ -1134,6 +1134,15 @@ def model_settings_key(cfg) -> str:
     return settings_key(cfg)
 
 
+def _refresh_prices(services: Services) -> None:
+    """The refit's refresh. With no market data after it (no provider
+    answering over a deleted cache, say) it fails saying so, as the daily
+    run does — not on a missing column further on ("KeyError: '^GSPC'")."""
+    services.refresh_prices()
+    if services.latest_session() is None:
+        raise RuntimeError("price cache has no market data after refresh")
+
+
 def _models_ready(services: Services) -> bool:
     """The refit's due-check, on a price cache it can read. One that's
     deleted (a refused history's note says to, to download every series
@@ -1148,9 +1157,7 @@ def _models_ready(services: Services) -> bool:
     except (OSError, ValueError):   # unreadable until a refresh rebuilds it
         readable = False
     if not readable:
-        services.refresh_prices()
-        if services.latest_session() is None:
-            raise RuntimeError("price cache has no market data after refresh")
+        _refresh_prices(services)
     return services.models_ready()
 
 

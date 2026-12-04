@@ -2447,3 +2447,32 @@ def test_a_deleted_price_cache_that_cant_be_downloaded_says_so(outbox, monkeypat
     assert len(provider["asked"]) == 2 and not svc.close_prices().empty
     assert outbox == ["[PFM] Problem: model refit failed"]
     svc.ledger.close()
+
+
+# ------------------------- check of the early-close window and cache (ca33471)
+
+
+@pytest.mark.parametrize("path", ["first refit", "changed model settings", "pfm refit"])
+def test_a_refit_offline_without_a_price_cache_says_so(outbox, monkeypatch, tmp_path, path):
+    """P3: a refit that skips the due-check — the first one, one after the
+    model settings changed, or `pfm refit` — over a price cache deleted while
+    no provider answers failed on "KeyError: '^GSPC'" (the problem email,
+    LAST ERROR, what `pfm refit` printed), where the due-check and the daily
+    run say what's wrong."""
+    svc, provider, at = _restarted_service(monkeypatch, tmp_path, "deleted")
+    provider["online"] = False
+    state = load_state()
+    if path == "first refit":
+        state.pop("last_refit_at")
+    elif path == "changed model settings":
+        state["model_settings"] = "an older model's settings"
+    state_mod.save_state(state)
+    at("2026-11-10 21:00")
+    error = "price cache has no market data after refresh"
+    assert jobs.run_weekly_refit(svc, force=path == "pfm refit") == {
+        "status": "error", "error": error}
+    assert load_state()["last_error"] == {
+        "at": "2026-11-10T21:00:00-05:00", "what": "model refit",
+        "error": f"RuntimeError: {error}"}
+    assert outbox == ["[PFM] Problem: model refit failed"]
+    svc.ledger.close()
