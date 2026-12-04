@@ -24,7 +24,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from core.calendar import latest_completed_session, next_trading_day
+from core.calendar import (
+    ET,
+    is_trading_day,
+    latest_completed_session,
+    next_trading_day,
+    session_close,
+)
 from core.config import (
     LEDGER_PATH,
     MODELS_DIR,
@@ -155,6 +161,11 @@ class Services:
         proxies = self.universe()["proxy_symbol"].dropna().tolist()
         update_price_cache(sorted(set(symbols + proxies)), PRICES_PATH)
         self.invalidate()
+
+    def price_cache_exists(self) -> bool:
+        """The price cache is on disk (deleted, as a refused history's note
+        says to, the next refresh downloads every series afresh)."""
+        return PRICES_PATH.exists()
 
     def prices_status(self) -> dict:
         """Cache freshness: latest bar date, last refresh wall-clock, symbol count.
@@ -817,6 +828,11 @@ class Services:
         result["trades"] = [{**o, "actionable": rebalance} for o in orders]
         return result
 
-    def tactic(self, spread_bps: float, urgent: bool, vol_spike: bool = False) -> dict:
-        now_et = pd.Timestamp.now(tz="America/New_York").time()
-        return recommend_tactic(spread_bps, urgent, now_et, vol_spike)
+    def tactic(self, spread_bps: float, urgent: bool, vol_spike: bool = False,
+               now: datetime | None = None) -> dict:
+        """The tactic for an order placed now: in today's window, which ends
+        before today's close (1 pm on early-close days), if the market opens."""
+        now = (now or datetime.now(ET)).astimezone(ET)
+        today = now.date()
+        close = session_close(today) if is_trading_day(today) else None
+        return recommend_tactic(spread_bps, urgent, now.time(), vol_spike, session_close=close)

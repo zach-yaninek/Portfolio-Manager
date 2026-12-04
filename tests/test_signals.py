@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import pytest
 from fakes import FakeServices, regime_path
 
 from app.signals import build_report, period_key, render_email, should_email
@@ -121,3 +122,42 @@ def test_trimmed_buys_are_reported_in_dollars():
                "buys_funded": 1200.0, "scale": 0.967742}
     report = _funding_report("rebalance", True, funding, TRADES)
     assert any("Buys trimmed by $40.00" in n for n in report.notes)
+
+
+# ----------------------------- check of the job clock and empty cache (6c2cec8)
+
+
+@pytest.mark.parametrize("start, upto, day", [
+    ("2026-11-16", 7, "Fri Nov 27"),      # Wednesday's alert, for the day after Thanksgiving
+    ("2029-06-25", 5, "Tue Jul 3"),       # July's first session (monthly), for July 3
+    ("2030-12-16", 5, "Tue Dec 24"),      # Monday's (weekly), for Christmas Eve
+])
+def test_an_alert_for_an_early_close_ends_its_window_before_the_close(start, upto, day):
+    """P2: the alert said to trade "between 10:00 and 15:30 ET" whatever the
+    session its orders are for: on a 1 pm early close the job's own deadline
+    for them is 13:00, and anyone who followed the email met a closed market.
+    The window ends half an hour before the close, and the close is said —
+    the email is resent unchanged until 13:00, so a late one still says how
+    long is left. In the text and the HTML, and for urgent orders too."""
+    svc = FakeServices(regime_path(BULL, start=start), upto=upto)
+    report = build_report(svc, last_processed=None, last_period=None)
+    assert report.kind == "rebalance"
+    close = f"({day} is an early close: the market closes at 13:00 ET)"
+    subject, text, html = render_email(report)
+    assert subject.startswith(f"[PFM] Rebalance: 2 trades for {day}")
+    timing = next(ln for ln in text.splitlines() if ln.startswith("Timing:"))
+    assert timing.startswith(f"Timing: between 10:00 and 12:30 ET {close}. Tight-spread")
+    assert f"Trade between 10:00 and 12:30 ET {close}. Tight-spread" in html
+    assert "15:30" not in text and "15:30" not in html
+    _, text, html = render_email(replace(report, kind="urgent"))
+    assert f"Timing: regime-triggered — use marketable limit orders near the open {close}." \
+        in text
+    assert f"Regime-triggered: marketable limit orders near the open {close}." in html
+
+
+def test_an_alert_for_a_regular_close_keeps_the_usual_window():
+    svc = FakeServices(regime_path(BULL, start="2026-11-16"), upto=6)    # Tue 11-24
+    _, text, html = render_email(build_report(svc, last_processed=None, last_period=None))
+    assert "Timing: between 10:00 and 15:30 ET. Tight-spread" in text      # Wed 11-25
+    assert "Trade between 10:00 and 15:30 ET. Tight-spread" in html
+    assert "early close" not in text + html

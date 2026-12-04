@@ -87,6 +87,9 @@ class FakeServices:
     def latest_session(self):
         return self.mp.index[self.pos]
 
+    def price_cache_exists(self):
+        return True
+
     def close_prices(self):
         idx = self.mp.index[: self.pos + 1]
         return pd.DataFrame({"TLT": 80.0, "SPY": 700.0}, index=idx)

@@ -26,7 +26,8 @@ from datetime import date, datetime
 import pandas as pd
 
 from core.backtest import make_regime_trigger_fn
-from core.calendar import next_trading_day, week_key
+from core.calendar import REGULAR_CLOSE, next_trading_day, session_close, week_key
+from core.execution.tactics import WINDOW_OPEN, window_close
 
 DASHBOARD_URL = "http://localhost:8000"
 GREEN, RED, INK, MUTED = "#00C805", "#FF5000", "#1b1b1d", "#6f7377"
@@ -217,6 +218,25 @@ def _next_session_label(session: str) -> str:
     return nxt.strftime("%a %b %-d")
 
 
+def _early_close(session: str) -> str:
+    """Said beside the timing when the session the orders are for (as their
+    deadline: execution_deadline) closes early. The email is resent unchanged
+    until that close, so it names the close, not just the window."""
+    nxt = next_trading_day(date.fromisoformat(session))
+    close = session_close(nxt)
+    if close == REGULAR_CLOSE:
+        return ""
+    return f" ({nxt:%a %b %-d} is an early close: the market closes at {close:%H:%M} ET)"
+
+
+def _window(session: str) -> str:
+    """When to place a patient rebalance's orders: 10:00 to 15:30 ET, or to
+    half an hour before an early close (12:30), which is said."""
+    nxt = next_trading_day(date.fromisoformat(session))
+    return (f"between {WINDOW_OPEN:%H:%M} and {window_close(session_close(nxt)):%H:%M} ET"
+            + _early_close(session))
+
+
 def subject_for(report: SignalReport) -> str:
     m = report.market or {}
     regime = (m.get("regime") or "?").upper()
@@ -261,9 +281,10 @@ def render_text(report: SignalReport) -> str:
                          + ("" if t["pdt"]["allowed"] else f"  BLOCKED: {t['pdt']['reason']}"))
         lines.append("")
         if report.kind == "urgent":
-            lines.append("Timing: regime-triggered — use marketable limit orders near the open.")
+            lines.append("Timing: regime-triggered — use marketable limit orders near the "
+                         f"open{_early_close(report.session)}.")
         else:
-            lines.append("Timing: between 10:00 and 15:30 ET. Tight-spread ETFs: marketable "
+            lines.append(f"Timing: {_window(report.session)}. Tight-spread ETFs: marketable "
                          "limit. Wider spreads: limit at the mid, reprice after a few minutes.")
         lines.append(_why(report))
         lines.append(f"After trading, record the fills: {DASHBOARD_URL} -> Execution "
@@ -326,9 +347,10 @@ def render_html(report: SignalReport) -> str:
                 f'<td style="{cell};text-align:right;color:{MUTED}">'
                 f'{_pct(t["current_weight"])} → {_pct(t["target_weight"])}</td></tr>')
         parts.append("</table>")
-        timing = ("Regime-triggered: marketable limit orders near the open."
+        timing = (f"Regime-triggered: marketable limit orders near the open"
+                  f"{_early_close(report.session)}."
                   if report.kind == "urgent" else
-                  "Trade between 10:00 and 15:30 ET. Tight-spread ETFs: marketable limit; "
+                  f"Trade {_window(report.session)}. Tight-spread ETFs: marketable limit; "
                   "wider spreads: limit at the mid, reprice after a few minutes.")
         parts.append(f'<p style="color:{MUTED};font-size:13px">{esc(timing)}<br>'
                      f'{esc(_why(report))}</p>')

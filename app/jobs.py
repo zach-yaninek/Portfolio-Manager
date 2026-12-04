@@ -997,8 +997,10 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         else:
             prior = {"last_processed": last,
                      "last_period": state.get("last_decision_period")}
+        # computed when it's built: a Mac asleep mid-download builds it on
+        # waking (the run still counts for the session it started for)
         report = build_report(services, last_processed=prior["last_processed"],
-                              last_period=prior["last_period"], now=now)
+                              last_period=prior["last_period"], now=clock())
         if not preview:   # every batch settled since the last report, once each
             outcomes = state.get("auto_record_unreported", [])
             if not recompute:   # a recompute is never emailed: the next report carries them
@@ -1132,6 +1134,26 @@ def model_settings_key(cfg) -> str:
     return settings_key(cfg)
 
 
+def _models_ready(services: Services) -> bool:
+    """The refit's due-check, on a price cache it can read. One that's
+    deleted (a refused history's note says to, to download every series
+    afresh), unreadable or without market data is downloaded first — the
+    refit's own first step, which a due-check failing on it never reached:
+    "model refit failed" every tick, and nothing rebuilt it until the next
+    session's run. Deleted while the service holds its closes in memory, it
+    is downloaded too, on the next tick. A refit isn't forced by it: the
+    weekly schedule stands."""
+    try:
+        readable = services.price_cache_exists() and services.latest_session() is not None
+    except (OSError, ValueError):   # unreadable until a refresh rebuilds it
+        readable = False
+    if not readable:
+        services.refresh_prices()
+        if services.latest_session() is None:
+            raise RuntimeError("price cache has no market data after refresh")
+    return services.models_ready()
+
+
 def run_weekly_refit(services: Services, *, force: bool = False,
                      now: datetime | None = None, send: bool = True) -> dict:
     """Refit when due: weekly, preferring weekends; overdue after 8 days; and
@@ -1143,7 +1165,7 @@ def run_weekly_refit(services: Services, *, force: bool = False,
         last = _last_refit(state)
         stale_settings = state.get("model_settings") != model_settings_key(services.cfg)
         try:
-            if not force and last is not None and not stale_settings and services.models_ready():
+            if not force and last is not None and not stale_settings and _models_ready(services):
                 age = now - last
                 if age < timedelta(days=6, hours=12):
                     return {"status": "up_to_date", "last_refit_at": _iso(last)}

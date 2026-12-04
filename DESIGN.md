@@ -305,8 +305,11 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
 2. **Spread-aware routing.** Quote the live spread first: if < ~5 bps (SPY, QQQ, AAPL…),
    just take it — queue-jumping games save nothing. Wide spread (PSQ, DBC on a slow
    day): passive at mid is worth real bps.
-3. **Time-of-day rule.** Default execution window 10:00–15:30 ET: skip the open auction
-   volatility and wide opening spreads; only urgent regime trades trade at the open.
+3. **Time-of-day rule.** Default execution window 10:00–15:30 ET, ending half an hour
+   before the close: 10:00–12:30 on a 1 pm early close (the day after Thanksgiving, July 3,
+   Christmas Eve), and the alert names that close. Skip the open auction volatility and
+   wide opening spreads; only urgent regime trades trade at the open. Outside the window,
+   or on a day the market doesn't open, the Execution page's tactic says to wait.
 4. **Volatility pause.** If realized 5-minute vol spikes (e.g., > 3× its trailing
    median), pause passive orders rather than get run over.
 5. **Learn from your own fills.** Log every fill's implementation shortfall vs arrival
@@ -348,7 +351,9 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
   sessions and no more than 20. A bad response served unchanged (a weekend), a
   rolling "latest rows" truncation, or a bigger change is never taken
   automatically: every report notes it, whatever the symbol, and it is emailed
-  once, saying to delete the price cache to download it afresh. A symbol still holding rows cached before fetch stamps existed is
+  once, saying to delete the price cache to download it afresh: the next catch-up tick
+  does (the refit's due-check, which reads the cache, downloads one that's missing,
+  unreadable or without market data first). A symbol still holding rows cached before fetch stamps existed is
   re-downloaded in full, retried until that succeeds. Refreshes run one at a time
   (a lock across threads and processes), the file is replaced atomically, and an
   unreadable cache is moved aside and rebuilt.
@@ -753,7 +758,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   not when the job started (a Mac can sleep mid-job; the time it took is counted on
   the true clock, across a DST change too), and so is the day a failure
   report or reminder counts for: a job started the evening before that fails after
-  midnight reports it as the new day's. A trade alert whose orders expired before it
+  midnight reports it as the new day's. A report built on waking says it was computed
+  then. A trade alert whose orders expired before it
   could be sent — new or queued — is never sent. Each email is
   tied to the report it carried by an id: a later recompute of the same session never
   replaces the orders an email already carried, nor inherits its "sent".

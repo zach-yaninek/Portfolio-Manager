@@ -2295,3 +2295,155 @@ def test_a_job_asleep_across_a_dst_change_keeps_the_true_time(outbox, monkeypatc
     wall["t"] = et(tick).timestamp()
     jobs.run_weekly_refit(svc, now=et(tick))
     assert sent == [(et(tick).isoformat(), "[PFM] Problem: model refit failed")]
+
+
+# ------------------------ check of the job clock and the empty cache (6c2cec8)
+
+
+def test_an_alert_for_an_early_close_says_when_the_market_closes(outbox, monkeypatch):
+    """P2: Wednesday 11-25's alert is for Friday 11-27, a 1 pm close — the job
+    sends it until 13:00, its orders' deadline — but it said to trade
+    "between 10:00 and 15:30 ET": followed, the orders met a closed market
+    (and, with auto-record on, were booked at that day's closes all the
+    same). Its window ends at 12:30 and it says the market closes at 13:00,
+    in a retry that goes out at 12:45 on the day too."""
+    monkeypatch.setattr(jobs, "_wall_seconds", lambda: 0.0)
+    calls, mails = [], []
+
+    def send(subject, text, html=None, **kw):
+        calls.append(subject)
+        if len(calls) == 1:                                            # Wednesday: SMTP down
+            raise OSError("smtp down")
+        mails.append((subject, text, html))
+    monkeypatch.setattr(notify, "send_email", send)
+    svc = FakeServices(regime_path(["bull"] * 10, start="2026-11-16"), upto=7)   # Wed 11-25
+    assert jobs.run_daily(svc, now=et("2026-11-25 16:40"))["kind"] == "rebalance"
+    assert load_state()["pending_email"]["deadline"] == "2026-11-27T13:00:00-05:00"
+    jobs.run_daily(svc, now=et("2026-11-27 12:45"))                    # in time: it goes
+    (subject, text, html), = mails
+    assert subject.startswith("[PFM] Rebalance: 2 trades for Fri Nov 27")
+    assert load_state()["last_email"]["at"] == "2026-11-27T12:45:00-05:00"
+    close = "(Fri Nov 27 is an early close: the market closes at 13:00 ET)"
+    assert f"Timing: between 10:00 and 12:30 ET {close}." in text
+    assert f"Trade between 10:00 and 12:30 ET {close}." in html
+    assert "15:30" not in text + html
+
+
+def test_a_report_built_on_waking_says_it_was_computed_then(outbox, monkeypatch):
+    """P3: a report's "computed" time (generated_at, the Execution page's
+    "computed …") was its job's start: with the Mac asleep mid-download from
+    Monday's 16:35 run to Tuesday 7:00, the report was built — and emailed —
+    on Tuesday, but the page said it was computed on Monday, beside the
+    alert's Tuesday send time. It is when the report is built; the run still
+    counts for the session it started for."""
+    wall = {"t": et("2026-11-09 16:35").timestamp()}
+    monkeypatch.setattr(jobs, "_wall_seconds", lambda: wall["t"])
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)             # through Mon 11-09
+    refresh = svc.refresh_prices
+
+    def asleep():                       # the lid closes mid-download; it ends on wake
+        wall["t"] = et("2026-11-10 07:00").timestamp()
+        refresh()
+    monkeypatch.setattr(svc, "refresh_prices", asleep)
+    res = jobs.run_daily(svc, now=et("2026-11-09 16:35"))
+    assert res["status"] == "processed" and res["session"] == "2026-11-09"
+    st, woke = load_state(), "2026-11-10T07:00:00-05:00"
+    assert st["last_report"]["generated_at"] == woke == st["last_email"]["at"]
+    assert st["last_alert"]["report"]["generated_at"] == woke
+
+
+def _restarted_service(monkeypatch, tmp_path, cache):
+    """The app's own Services, freshly started (a login, a reboot, `pfm
+    service restart` — or a page action that clears its memo), over a price
+    cache that's deleted (as a refused history's note says, to download
+    every series afresh), unreadable, or empty (rebuilt while no provider
+    answered). The provider serves closes through Tue 2026-11-10 while
+    ``online``. The models are fitted (vintages are the refit's business):
+    reading them reads the cache. Returns the service, the provider, and a
+    setter for the jobs' clock."""
+    import app.services as services_mod
+    from core.data import prices
+    path = tmp_path / "prices.parquet"
+    for name, value in (("PRICES_PATH", path), ("LEDGER_PATH", tmp_path / "ledger.sqlite"),
+                        ("MODELS_DIR", tmp_path / "models")):
+        monkeypatch.setattr(services_mod, name, value)
+    monkeypatch.setattr(services_mod, "load_universe_seed",
+                        lambda: [{"symbol": "AAA", "category": "broad_equity"}])
+    monkeypatch.setattr(services_mod.Services, "_stitched",
+                        lambda self, name, series, fit_missing=False: series.to_frame("bear"))
+    days = pd.bdate_range("2026-09-01", "2026-11-10")
+    provider = {"online": True, "asked": []}
+
+    def fetch_history(symbols, start=None):
+        provider["asked"].append(sorted(symbols))
+        rows = [{"date": d, "symbol": s, "open": 1.0, "high": 1.0, "low": 1.0,
+                 "close": 100.0 + i, "volume": 1e6}
+                for s in symbols for i, d in enumerate(days)] if provider["online"] else []
+        return pd.DataFrame(rows, columns=["date", "symbol", *prices.FIELDS])
+    monkeypatch.setattr(prices, "fetch_history", fetch_history)
+    if cache == "unreadable":
+        path.write_bytes(b"PAR1 cut short")
+    elif cache == "empty":
+        provider["online"] = False
+        prices.update_price_cache(["SPY"], path)
+        provider.update(online=True, asked=[])
+    clock, real_now = {}, jobs._now
+    monkeypatch.setattr(jobs, "_now", lambda now=None: real_now(now or clock["t"]))
+    svc = services_mod.Services()
+    if cache == "deleted, service running":      # its closes are in memory
+        svc.refresh_prices()
+        assert svc.models_ready()
+        path.unlink()
+        provider["asked"] = []
+    state_mod.save_state({"last_processed_session": "2026-11-10",     # Tuesday's report went out
+                          "last_refit_at": "2026-11-07T08:00:00-05:00",   # Saturday's refit
+                          "model_settings": jobs.model_settings_key(svc.cfg)})
+    return svc, provider, lambda when: clock.update(t=et(when))
+
+
+@pytest.mark.parametrize("cache", ["deleted", "deleted, service running", "unreadable",
+                                   "empty"])
+def test_a_price_cache_deleted_as_told_is_downloaded_by_the_next_tick(
+        outbox, monkeypatch, tmp_path, cache):
+    """P3: a refused history's note says to delete data/prices.parquet to
+    download every series afresh. After a restart (or a page action that
+    clears the service's memo) each catch-up tick ran the refit's due-check
+    first, which read the missing cache: "model refit failed" — a report at
+    once (then every morning), LAST ERROR on the page and in `pfm status`,
+    and a traceback each tick. The daily run, up to date, never refreshed:
+    nothing rebuilt the cache until the next session's run. The due-check
+    downloads a cache it can't read first (the refit's own first step), and
+    keeps the weekly schedule — deleted while the service holds the closes
+    in memory too: nothing failed, but nothing downloaded it until then."""
+    svc, provider, at = _restarted_service(monkeypatch, tmp_path, cache)
+    at("2026-11-10 21:00")
+    jobs.catch_up(svc)
+    assert len(provider["asked"]) == 1                                 # every series, afresh
+    assert not svc.close_prices().empty
+    st = load_state()
+    assert outbox == [] and "last_error" not in st
+    assert st["last_refit_at"] == "2026-11-07T08:00:00-05:00"          # no weekday refit
+    at("2026-11-10 21:20")
+    jobs.catch_up(svc)
+    assert len(provider["asked"]) == 1                                 # nothing more to fetch
+    svc.ledger.close()
+
+
+def test_a_deleted_price_cache_that_cant_be_downloaded_says_so(outbox, monkeypatch, tmp_path):
+    """Offline, that download rebuilds nothing: the refit fails saying so
+    (reported like any failure: the first at once), and the next tick tries
+    again."""
+    svc, provider, at = _restarted_service(monkeypatch, tmp_path, "deleted")
+    provider["online"] = False
+    at("2026-11-10 21:00")
+    jobs.catch_up(svc)
+    assert load_state()["last_error"] == {
+        "at": "2026-11-10T21:00:00-05:00", "what": "model refit",
+        "error": "RuntimeError: price cache has no market data after refresh"}
+    assert outbox == ["[PFM] Problem: model refit failed"]
+    provider["online"] = True
+    at("2026-11-10 21:20")
+    jobs.catch_up(svc)
+    assert len(provider["asked"]) == 2 and not svc.close_prices().empty
+    assert outbox == ["[PFM] Problem: model refit failed"]
+    svc.ledger.close()
