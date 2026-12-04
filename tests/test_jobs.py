@@ -2095,7 +2095,7 @@ def _waiting_and_reported(monkeypatch, capsys, up=True):
 
 
 @pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
-@pytest.mark.parametrize("cache", ["deleted", "unreadable"])
+@pytest.mark.parametrize("cache", ["deleted", "unreadable", "empty"])
 def test_the_status_view_answers_while_the_price_cache_cant_be_read(
         outbox, monkeypatch, capsys, tmp_path, cache, up):
     """P2: deciding a waiting batch again (ea08d96), the status view read the
@@ -2103,28 +2103,48 @@ def test_the_status_view_answers_while_the_price_cache_cant_be_read(
     unreadable until the next refresh rebuilds it, the page's status call
     failed (its whole Alerts section vanished), and `pfm status` and `pfm
     daily --show` crashed. Without closes to decide on, they say what the
-    last run left."""
+    last run left. P3s (854f0ad): a cache rebuilt while no provider answered
+    holds no closes, and was decided on — every leg "missing" (past
+    auto-record's patience, --show predicted a hold the run doesn't place);
+    and `pfm status` printed the fallback's traceback."""
+    import logging
     import types
 
     from asgi import ASGIClient
 
     import app.services as services_mod
-    from app import main
+    from app import cli, main
+    from core.data import prices
     svc, pfm = _waiting_and_reported(monkeypatch, capsys, up)
     path = tmp_path / "prices.parquet"
     if cache == "unreadable":
         path.write_bytes(b"PAR1 cut short")
+    elif cache == "empty":                     # deleted, then rebuilt while offline
+        monkeypatch.setattr(prices.yf, "download", lambda *a, **k: pd.DataFrame())
+        prices.update_price_cache(["SPY", "TLT"], path)
     monkeypatch.setattr(services_mod, "PRICES_PATH", path)             # the app's own read
     monkeypatch.setattr(svc, "_cached", lambda key, compute: compute(), raising=False)
     monkeypatch.setattr(svc, "close_prices",
                         types.MethodType(services_mod.Services.close_prices, svc))
-    with pytest.raises((OSError, ValueError)):
-        svc.close_prices()
+    if cache == "empty":
+        assert svc.close_prices().empty
+    else:
+        with pytest.raises((OSError, ValueError)):
+            svc.close_prices()
     res = ASGIClient(main.app).get("/api/alerts/status")
     assert res.status_code == 200, res.text
     assert res.json()["held_back"]["alert_session"] == "2026-11-09"
+    assert res.json()["held_back"]["waiting"] == "no final 2026-11-10 close yet for SPY"
     assert ("LAST ERROR       2026-11-12T07:00:00-05:00 auto-record: RuntimeError: the "
             "decision waits for auto-record") in pfm("2026-11-12 07:20", "status")
+    root = logging.getLogger()      # a fresh `pfm` sets no handler: Python's last resort
+    handlers = root.handlers[:]
+    root.handlers.clear()
+    try:
+        cli.main(["status"])
+    finally:
+        root.handlers[:] = handlers
+    assert "Traceback" not in capsys.readouterr().err
     out = pfm("2026-11-12 07:20", "daily", "--show")                   # in back-off
     assert '"backoff"' in out and "ORDERS" not in out
     assert ("No orders yet: auto-record settles the 2026-11-09 alert's fills first "
@@ -2232,3 +2252,46 @@ def test_the_page_stops_saying_auto_record_waits_once_nothing_waits_for_it(
         svc.ledger.set_setting("auto_record_fills", "1")               # ticked on again
         assert waiting() == waits
     svc.ledger.close()
+
+
+# ---------------- check of the status view and the failure clock (854f0ad)
+
+
+@pytest.mark.parametrize("change", ["fall back", "spring forward"])
+def test_a_job_asleep_across_a_dst_change_keeps_the_true_time(outbox, monkeypatch, change):
+    """P3: the job clock added the time a job took to New York's wall clock,
+    so asleep across a DST change it was an hour off — and since 854f0ad
+    failures are judged on it: after the fall-back a refit failure found at
+    5:45 counted as 6:45 (a report before 6 am, its time an hour late);
+    after spring-forward one found at 0:45 Monday counted as Sunday 23:45,
+    and 6 am brought a second report. Time is counted on the instant."""
+    wall, sent = {"t": 0.0}, []            # epoch seconds: what time.time() would say
+    monkeypatch.setattr(jobs, "_wall_seconds", lambda: wall["t"])
+    monkeypatch.setattr(notify, "send_email", lambda subject, text, html=None, **kw: sent.append(
+        (datetime.fromtimestamp(wall["t"], ET).isoformat(), subject)))
+    repeated = datetime(2026, 11, 1, 1, 30, tzinfo=ET, fold=1)        # 1:30 EST, the second
+    wall["t"] = repeated.timestamp()
+    assert jobs._job_clock(repeated)().isoformat() == "2026-11-01T01:30:00-05:00"  # not EDT
+    start, wake, tick = {
+        "fall back": ("2026-10-31 23:20", "2026-11-01 05:45", "2026-11-01 06:05"),
+        "spring forward": ("2027-03-13 23:20", "2027-03-15 00:45", "2027-03-15 06:05"),
+    }[change]
+    state_mod.save_state({"last_error_email_at":                       # reported that morning
+                          (et(start) - timedelta(hours=16, minutes=10)).isoformat()})
+    svc = FakeServices(regime_path(["bull"] * 10), upto=5)
+    svc.ready = False                      # a series that won't fit: each tick refits
+    asleep = []
+
+    def refit(services, refit_all=False):
+        if not asleep:                     # the lid closes mid-refit
+            asleep.append(True)
+            wall["t"] = et(wake).timestamp()
+        return ["XYZ"]
+    monkeypatch.setattr(jobs, "weekly_refit", refit)
+    wall["t"] = et(start).timestamp()
+    jobs.run_weekly_refit(svc, now=et(start))
+    assert sent == []                                                 # found before 6 am
+    assert load_state()["last_error"]["at"] == et(wake).isoformat()
+    wall["t"] = et(tick).timestamp()
+    jobs.run_weekly_refit(svc, now=et(tick))
+    assert sent == [(et(tick).isoformat(), "[PFM] Problem: model refit failed")]

@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from time import time as _wall_seconds
 
 import pandas as pd
@@ -66,9 +66,11 @@ def _iso(dt: datetime) -> str:
 def _job_clock(now: datetime):
     """``now``, advanced by the real time elapsed since. A job's "now" must
     not freeze at its start: it can wait on the job lock (a refit), and a Mac
-    can sleep mid-job — an alert that goes out late must count as late."""
-    start = _wall_seconds()
-    return lambda: now + timedelta(seconds=max(_wall_seconds() - start, 0.0))
+    can sleep mid-job — an alert that goes out late must count as late.
+    Counted on the instant: New York's wall clock gains or loses an hour at
+    a DST change (and repeats one)."""
+    start, at = _wall_seconds(), now.astimezone(UTC)
+    return lambda: (at + timedelta(seconds=max(_wall_seconds() - start, 0.0))).astimezone(ET)
 
 
 def alert_prefs(services: Services) -> dict:
@@ -613,6 +615,9 @@ def _fate(services: Services, batch: dict, session: str) -> tuple[str, object]:
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(batch["alert_session"])))
     day = fill_day.date().isoformat()
     closes = services.close_prices()
+    if closes.empty:   # rebuilt while no provider answered (a run stops before
+        # this: no market data); the status view says what the last run left
+        raise ValueError("the price cache holds no closes")
     px = closes.loc[fill_day] if fill_day in closes.index else pd.Series(dtype=float)
     held = services.ledger.positions().set_index("symbol")["quantity"]
     sells = [t for t in batch["trades"] if t["side"] == "sell"
@@ -842,8 +847,8 @@ def held_back(services: Services, state: dict, now: datetime | None = None) -> d
     hold orders; with auto-record off, the run drops it. Nothing else is
     decided ahead of the run: on a missing close, the latest signal stands.
     A status view must answer: with no closes to decide on (the price cache
-    deleted, or unreadable until the next refresh rebuilds it), it says what
-    the last run left."""
+    deleted, unreadable until the next refresh rebuilds it, or rebuilt while
+    no provider answered), it says what the last run left."""
     pending = (state.get("pending_fills") or {}).get("alert_session")
     waited = next((o for o in state.get("last_auto_records") or []
                    if o.get("waiting") and o["alert_session"] == pending), None)
@@ -852,8 +857,12 @@ def held_back(services: Services, state: dict, now: datetime | None = None) -> d
     session = latest_completed_session(_now(now)).isoformat()
     try:
         return _no_orders_yet(services, state, session)
-    except Exception:  # never the run's own path: it fails loudly, and is retried
-        log.exception("can't decide what holds orders back now: showing what the last run left")
+    except Exception as exc:  # never the run's own path: it fails loudly, and is retried
+        # a price cache that's missing, unreadable or empty is expected here:
+        # one line (`pfm status` prints it); anything else keeps its traceback
+        log.warning("can't decide what holds orders back now (%s: %s): showing what the "
+                    "last run left", type(exc).__name__, exc,
+                    exc_info=not isinstance(exc, (OSError, ValueError)))
         if waited and auto_record_enabled(services):
             return {"status": "awaiting_fills", "session": session, "alert_session": pending,
                     "waiting": waited["waiting"]}
