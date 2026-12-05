@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from app import notify
 from app.jobs import (
+    alert_late,
     alert_prefs,
     catch_up,
     email_now,
@@ -538,7 +539,7 @@ def latest_signal():
                            # never on the page in their window (built, or put
                            # there by a recompute, after it): too late to place,
                            # email or not
-                           "late": bool(alert.get("late"))}
+                           "late": alert_late(alert)}
     # what a fill form is filled against (Record as executed sends it back)
     report["ledger_version"] = current
     return report

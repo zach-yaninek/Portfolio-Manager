@@ -724,7 +724,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   a day the Mac slept through is still caught. A session processed too late for its
   orders to be placed (its close came in, or the Mac woke, after their deadline,
   below) counts as missed: it is shown (the Execution page says its orders came too
-  late, and pre-selects none of them), its orders are never sent, and — email or
+  late, and pre-selects none of them; it judges an alert older code saved, which
+  doesn't say, by when it was computed), its orders are never sent, and — email or
   not — it decides nothing; the next close decides in its place, the period still
   due and the trigger looked for since the last close that decided. A late "hold"
   still decides (it orders nothing), and so does an alert built in time whose email
@@ -736,14 +737,16 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   startup and a manual `pfm daily` can't double-alert. A laptop asleep at 16:35 gets
   the alert within 20 minutes of waking — typically before the next open. The
   dashboard's *Recompute signal now* recomputes a processed session without emailing
-  it again (orders it puts on the page after their window read too late to place
-  unless the page offered those very orders in it: none are pre-selected, however
-  many recomputes follow, and a recompute back to orders it did offer then reads
-  as they did — the run it repeats still decided); if it finds a session nothing
-  has processed yet, it processes it normally, alert included. A send-free run (`pfm daily --no-email`) over such a
-  session is only a preview: nothing is marked processed, so the scheduled job still
-  sends that session's alert. It shows no orders where the run would send none:
-  while an alert's trades are on hold, where the run would put them on hold (it says
+  it again (orders it computes after their window read too late to place unless the
+  page offered those very orders in it: the signal says so, without saying the next
+  close decides, and none are pre-selected, however many recomputes follow. Orders
+  it did offer then, put back by a recompute, don't read late, though they read as
+  recomputed and not emailed. The run it repeats still decided);
+  if it finds a session nothing has processed yet, it processes it normally, alert
+  included. A send-free run (`pfm daily --no-email`) over such a session is only a
+  preview: nothing is marked processed, so the scheduled job still sends that
+  session's alert. It shows no orders where the run would send none: while an
+  alert's trades are on hold, where the run would put them on hold (it says
   so), or before auto-record books a batch the run would book first (a preview books
   nothing and places no hold). It decides each batch with the run's own checks, so a
   batch auto-record would stand down for stops nothing: the run books nothing for it

@@ -195,14 +195,16 @@ def cmd_status(_args) -> None:
                                  if last_email else "—"))
     # what you can end between runs, as it stands now — worked out only when
     # the state has any of it (holds, a wait for auto-record, orders waiting
-    # to be emailed: recorded since, they're withdrawn): with no service to
-    # ask, that reads the ledger and, for a batch auto-record waits on, the
-    # price cache
+    # to be emailed: recorded since, they're withdrawn; past their deadline,
+    # expired — a trade alert, whether or not older code gave it its fills,
+    # as jobs._priority tells): with no service to ask, that reads the ledger
+    # and, for a batch auto-record waits on, the price cache
     now = {"holds": [], "pending_email": state.get("pending_email"),
            "last_error": state.get("last_error")}
+    waiting = state.get("pending_email") or {}
     if ((state.get("needs_reconciliation") or {}).get("holds")
             or (state.get("last_error") or {}).get("what") == "auto-record"
-            or (state.get("pending_email") or {}).get("fills")):
+            or waiting.get("fills") or waiting.get("kind") in ("rebalance", "urgent")):
         now = _standing(state, None if up else _services())
     queued = state.get("pending_email")
     if now["pending_email"]:

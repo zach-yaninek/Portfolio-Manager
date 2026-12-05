@@ -117,18 +117,33 @@ def _as_kept(trades) -> list[list]:
     return [list(o) for o in _orders(trades)]
 
 
+def alert_late(alert: dict) -> bool:
+    """Whether the orders an alert put on the Execution page came too late to
+    place (_run_daily judges it, and keeps it with them). Older code kept it
+    only if so, or not at all: an alert it saved reads late if it was
+    computed after its deadline (one a recompute then put back on the page,
+    offered in time before, included: nothing is pre-selected, but you can
+    still tick them)."""
+    if "late" in alert:
+        return bool(alert["late"])
+    report = alert.get("report") or {}
+    built = report.get("generated_at")      # (every saved alert has it)
+    return bool(built) and datetime.fromisoformat(built) > alert_deadline(
+        report["session"], report.get("kind"))
+
+
 def _shown_in_time(state: dict, session: str) -> list[list]:
     """The orders the Execution page offered for ``session`` before their
     deadline (_as_kept): a recompute after it that puts one of them back
-    puts back orders you could place. The version before this one kept no
-    such list: the orders on the page are taken as offered then, unless
-    that session's run came too late itself (undecided)."""
+    puts back orders you could place. Older code kept no such list: the
+    orders on the page are taken as offered then, unless they came too late
+    (alert_late) or that session's run did (undecided)."""
     shown = state.get("shown_in_time") or {}
     if shown.get("session") == session:
         return shown["orders"]
     alert = state.get("last_alert") or {}
     if (alert.get("report") or {}).get("session") == session and not (
-            alert.get("late") or state.get("undecided")):
+            alert_late(alert) or state.get("undecided")):
         return [_as_kept(alert["report"]["trades"])]
     return []
 
@@ -1406,10 +1421,19 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     expired = report.actionable and issued_at > alert_deadline(report.session, report.kind)
     unissued = expired and not recompute
     late = expired and bool(unissued or state.get("undecided"))  # (or a recompute of that run)
-    if late:
+    # the orders the page offered for this session in their window: a new
+    # session's run starts with none, each recompute adds what it puts there
+    shown = _shown_in_time(state, report.session) if recompute else []
+    orders = _as_kept(report.trades)
+    too_late = expired and (late or orders not in shown)
+    if too_late:
+        # too late to place — said with the orders (`pfm daily --show`), and
+        # if they decided nothing, that the next close decides (a recompute's
+        # after their window, the page never having offered them: the run
+        # it repeats decided)
         nxt = next_trading_day(date.fromisoformat(report.session))
         report.notes.append(f"These orders were for {nxt:%a %b %-d}, and came too late to "
-                            "place: the next close decides again.")
+                            "place" + (": the next close decides again." if late else "."))
     if preview:  # leaves no trace (run_daily also restores the retry timing)
         return {"status": "preview", "session": report.session, "kind": report.kind,
                 "emailed": None, "report": report.to_dict()}
@@ -1443,24 +1467,21 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     issued = state.get("last_alert") or {}
     keep_issued = (recompute and (issued.get("report") or {}).get("session") == report.session
                    and issued.get("email") in ("sent", "queued"))
-    # the orders the page offered for this session in their window: a new
-    # session's run starts with none, each recompute adds what it puts there
-    shown = _shown_in_time(state, report.session) if recompute else []
     if report.actionable and not keep_issued:
         # the orders stay on the Execution page until recorded or replaced by
         # a newer alert — a quiet report the next evening doesn't erase them,
         # and a recompute never replaces the orders an email already carried
         state["last_alert"] = {"report": saved, "ledger_version": version, "email": email,
-                               "id": report_id}
-        orders = _as_kept(saved["trades"])
-        if not expired:
-            shown = shown if orders in shown else [*shown, orders]
-        elif late or orders not in shown:
-            # too late to place: not offered to record, email or not (paused)
-            # — the page never offered them in their window, however many
-            # recomputes since (the run one repeats still decided: the next
-            # close doesn't); a recompute back to orders it did offer isn't
-            state["last_alert"]["late"] = True
+                               "id": report_id,
+                               # too late to place: not offered to record,
+                               # email or not (paused) — the page never offered
+                               # them in their window, however many recomputes
+                               # since (the run one repeats still decided: the
+                               # next close doesn't); a recompute back to
+                               # orders it did offer isn't
+                               "late": too_late}
+        if not expired and orders not in shown:
+            shown = [*shown, orders]
     state["shown_in_time"] = {"session": report.session, "orders": shown}
     told = [k for k in state.get("emailed_attention", []) if k in attention]
     news = [k for k in attention if k not in told]
