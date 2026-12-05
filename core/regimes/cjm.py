@@ -49,8 +49,13 @@ class AssetRegimeModel:
             return [BULL, BEAR]
         return [f"state_{i}" for i in range(self.n_regimes)]
 
-    def fit(self, returns: pd.Series) -> "AssetRegimeModel":
+    def fit(self, returns: pd.Series, train_start: str | None = None) -> "AssetRegimeModel":
+        """Fit on ``returns`` (from ``train_start`` when given). Features are
+        computed on the full series first so the window's first EWM values
+        are warmed up, then the fitting rows are cut to the window."""
         X = compute_features(returns, self.halflives)
+        if train_start is not None:
+            X = X.loc[train_start:]
         Xp = self._scaler.fit_transform(self._clipper.fit_transform(X))
         self._model.fit(Xp, ret_ser=returns.reindex(X.index), sort_by="cumret")
         self.fitted_range = (str(X.index[0].date()), str(X.index[-1].date()))

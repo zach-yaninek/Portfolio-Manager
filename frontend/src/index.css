@@ -99,8 +99,10 @@ form.inline input, form.inline select {
 button.primary {
   background: var(--green); color: #fff; border: 0; padding: 9px 20px;
   border-radius: 20px; font-weight: 600; font-size: 14px; cursor: pointer;
+  white-space: nowrap; flex-shrink: 0;
 }
 button.primary:hover { filter: brightness(0.95); }
+button.primary:disabled { opacity: 0.5; cursor: default; }
 button.ghost {
   background: none; border: 1px solid var(--line); padding: 8px 16px;
   border-radius: 20px; font-weight: 500; font-size: 13px; cursor: pointer; color: var(--ink);
@@ -110,3 +112,13 @@ button.ghost {
 .notice { color: var(--muted); font-size: 13px; padding: 24px 0; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 36px; }
 @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+
+/* inline editable cells (fill quantity / price) */
+input.cell {
+  width: 96px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px;
+  font-size: 13px; text-align: right; font-variant-numeric: tabular-nums;
+}
+label.toggle {
+  display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted);
+  cursor: pointer;
+}

@@ -211,16 +211,17 @@ Separate **inference** (cheap, daily) from **refitting** (weekly) from **re-tuni
 | Task | Cadence | Where |
 |---|---|---|
 | Update regime probabilities & forecasts with latest prices | Daily, after close | App scheduled job |
-| Reoptimize weights | **Weekly (weekend run → live Monday)** | App scheduled job |
+| Reoptimize weights | **Weekly (weekend run → live Monday)** — monthly since 2026-12 (`rebalance_frequency`, section 12.7) | App scheduled job |
 | Event-driven reoptimization | When the market or a held asset's forecast regime flips with smoothed probability > 0.7 for 2 consecutive closes | App scheduled job |
+| Fit missing JM vintages (frozen hyperparameters): one new yearly fit per series each January, all of them when model settings change (section 13) | Checked weekly (Sat) and by catch-up before each daily run | App scheduled job |
+| Refit GBT forecasters (display only since section 12.4) | With the notebooks | Notebooks (manual) |
+| Re-tune λ, GBT hyperparameters via time-series CV | Monthly/quarterly, or after model-health alerts | **Notebooks (manual)** |
 
 The trigger's threshold (0.7) and smoothing window (2 closes) are config parameters
 (`config/strategy.yaml`), and the backtester sweeps them — the defaults are priors to
 be validated, not constants. Because the trigger evaluates on *closing* data, event
 trades execute the next morning, which also keeps them from becoming same-day round
 trips (see PDT guard, Section 10).
-| Refit JMs + GBT forecasters (frozen hyperparameters) | Weekly (weekend) | App scheduled job |
-| Re-tune λ, GBT hyperparameters via time-series CV | Monthly/quarterly, or after model-health alerts | **Notebooks (manual)** |
 
 Your weekly-plus-regime-trigger instinct is right; the only additions are (a) daily
 *inference* so the dashboard and trigger are always current, and (b) the 2-day smoothing
@@ -258,9 +259,15 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   with per-asset status badges.
 
 ### 6.3 Execution — Prescriptive
+- **What to do** comes from the saved signal, the report the daily job made for the
+  latest processed close, which is what the alert email carried (and the page says
+  whether it went out). Its orders prefill the fill form unless fills were already
+  recorded since. The optimizer's current output is shown below only as a
+  labelled preview: orders are due on decision days or a regime trigger, not
+  whenever today's estimates drift (section 13).
 - Suggested trades: ranked by marginal contribution to portfolio Sharpe
-  (∂Sharpe/∂w_i per dollar), filtered by no-trade bands; regime-trigger trades flagged
-  urgent.
+  (∂Sharpe/∂w_i per dollar), filtered by no-trade bands, buys funded by cash plus the
+  executing sells; regime-trigger trades flagged urgent.
 - Trade queue with per-trade execution tactic recommendation (below).
 - **PDT guard widget:** day trades used in the rolling 5-business-day window (X/3),
   with the date each one ages out; queued trades that *would* create a 4th day trade
@@ -298,8 +305,13 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
 2. **Spread-aware routing.** Quote the live spread first: if < ~5 bps (SPY, QQQ, AAPL…),
    just take it — queue-jumping games save nothing. Wide spread (PSQ, DBC on a slow
    day): passive at mid is worth real bps.
-3. **Time-of-day rule.** Default execution window 10:00–15:30 ET: skip the open auction
-   volatility and wide opening spreads; only urgent regime trades trade at the open.
+3. **Time-of-day rule.** Default execution window 10:00–15:30 ET, ending half an hour
+   before the close: 10:00–12:30 on a 1 pm early close (the day after Thanksgiving, July 3,
+   Christmas Eve), and the alert names that close. Skip the open auction volatility and
+   wide opening spreads; only urgent regime trades trade at the open. Outside the window,
+   or on a day the market doesn't open, the Execution page's tactic says to wait — and
+   a rebalance alert that couldn't go out before its window ended is never sent
+   (section 13).
 4. **Volatility pause.** If realized 5-minute vol spikes (e.g., > 3× its trailing
    median), pause passive orders rather than get run over.
 5. **Learn from your own fills.** Log every fill's implementation shortfall vs arrival
@@ -313,12 +325,51 @@ classic slicing (TWAP/VWAP/POV) is unnecessary — the real retail execution lev
 
 - **Prices:** yfinance daily OHLCV (auto-adjusted), cached to `data/prices.parquet`;
   incremental daily pulls; `^GSPC`, `^VIX`, `^IRX` (13-week T-bill → risk-free rate)
-  alongside the universe.
+  alongside the universe. Each downloaded row carries `fetched_at` (UTC), which is
+  what tells a final close from an intraday quote (section 13). yfinance
+  back-adjusts history for every dividend and split, and occasionally corrects a
+  close, so each refresh re-fetches a short window from before each symbol's newest
+  *final* close (a missing close is always retried) and, where a final close in it
+  changed, downloads that symbol's full history afresh: appending across the
+  change lost every dividend and turned splits into crashes, and inferring a
+  rescale from the overlap can't tell a corporate action from a correction. Full
+  histories are requested from 1900 (yfinance's "max" is a rolling 99-year window,
+  which would shave the oldest `^GSPC` days off one at a time). A replacement must
+  cover the cached history — start within ten days of it, reach its newest final
+  close, and hold every cached final date in between (a few isolated bars the
+  provider dropped aside, never a run of sessions) — or the old coherent series is
+  kept and the download retried: a short or gappy provider response can't erase
+  years. Re-fetched rows are appended only when they overlap a cached final close
+  (nothing else can show they are on the cached basis): a response with only newer
+  bars is never appended, and never counts as the provider agreeing again.
+  Meanwhile — a refusal, or a full download that came back short or empty — the
+  symbol gets no new closes, so a decision that needs it waits as long as the
+  provider keeps printing it (one short or failed download
+  doesn't release it; a symbol the provider stopped printing for the halted rule's
+  whole window falls back to that rule), and the problem email says why. A provider whose history
+  really changed keeps serving the identical history (same start, same runs of
+  missing sessions), extended by each new session: once it has for a day and added
+  a session since, it is accepted (logged), if that drops at most 2% of the cached
+  sessions and no more than 20. A bad response served unchanged (a weekend), a
+  rolling "latest rows" truncation, or a bigger change is never taken
+  automatically: every report notes it, whatever the symbol, and it is emailed
+  once, saying to delete the price cache to download it afresh: the next catch-up tick
+  does (the refit's due-check, which reads the cache, downloads one that's missing,
+  unreadable or without market data first; with no provider answering, the refit and
+  the daily run report that the cache has no market data after the refresh). A symbol
+  still holding rows cached before fetch stamps existed is
+  re-downloaded in full, retried until that succeeds. Refreshes run one at a time
+  (a lock across threads and processes), the file is replaced atomically, and an
+  unreadable cache is moved aside and rebuilt.
 - **Ledger:** SQLite — `trades` (immutable rows), `lots` (FIFO state), `fills`
   (execution log), `snapshots` (daily portfolio value for the equity curve),
-  `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1).
-- **Model artifacts:** `data/models/{ticker}_cjm.joblib`, `{ticker}_gbt.joblib` +
-  `fit_metadata.json` (fit date, λ, CV scores, data range).
+  `universe` (membership, status, proxy ticker, fit metadata — see Section 3.1),
+  `settings` (cash, alert preferences, the `trades_version` change counter).
+- **Model artifacts:** jump-model vintages in `data/models/vintages/<ticker>/`: a
+  `settings.txt` marker (λ, halflives, training start, K), one
+  `<Jan 1>.<fingerprint>.joblib` per yearly fit (the fingerprint of the returns it
+  was trained on), and cached online probabilities for completed years (section 13).
+  Notebook-fitted `{ticker}_gbt.joblib` forecasters sit in `data/models/`.
 - **Robinhood sync:** the app stays broker-agnostic (no stable public Robinhood API).
   Primary input is CSV/manual entry; the Robinhood MCP (via Claude) can be used to
   spot-check that the local ledger matches actual positions.
@@ -404,3 +455,524 @@ subtle full-width banner tint rather than alarm-red UI.
 | Backtest-validated params | cap 0.30 (sweep peaked at 0.50; held back for single-name estimation risk), band 0.02, trigger 0.7 with n=1 (n=2 smoothing tested worse; trigger ≈ no-trigger in-sample, kept as tail insurance). ETF-universe sweep 2014–2026, persistence forecasts, 5 bps: Sharpe 0.76 / maxDD −9.4% vs SPY 0.82 / −33.7%, 60/40 0.90 / −21%. Turnover ~16×/yr → costs load-bearing (10 bps → Sharpe 0.51) | 2026-06-12 |
 | Operating point | **25% SPY core + 75% tangency satellite** (`market_blend: 0.25`), chosen over pure target-vol frontier points (which it dominated: target-vol ≥9% bought estimation error, not return) and over 50/50 (Zach preferred moderate drawdown). Pipeline-validated: 6.9% ret / 7.1% vol / Sharpe 0.97 / −14.1% maxDD / turnover 12.2×yr | 2026-06-12 |
 | Trade rule | **Smart trading rule** (Li–Mulvey–Fabozzi 2026) as default execution decision layer (`trade_rule: smart`, τ=5 bps, horizon 5d): 8.6% ret / Sharpe 1.00 / turnover 4.8×/yr vs band's 6.9% / 0.97 / 12.2×; survives 10 bps realized costs (8.3% / 0.97). Static band kept available; horizon-1 literal rule and τ=10 assumption both tested worse | 2026-06-12 |
+| Live/backtest parity | Live estimates on online (not smoothed) regime paths, persistence forecasts (GBT lost walk-forward: 0.71 vs 0.80), configured trade rule, completed sessions only, models fit from `train_start: 2008-01-01` like the backtests (section 12.1) | 2026-12-01 |
+| Universe | Single stocks excluded from optimization (`exclude_categories: [stock]`): 2013's top-15 added no edge ex-ante (0.80 → 0.80); the hindsight list's 1.00 was selection bias. ETF additions tested worse (section 12.2) | 2026-12-01 |
+| Operating point v2 | **Monthly decisions, smart-rule horizon 21d, smart_band 1%, cap 0.40** — beats the 2026-06 configuration in all four training windows (excess Sharpe 0.56→0.74, 0.60→0.69, 0.76→0.81, 0.58→0.65) and over 2007–2026 (0.50→0.62, maxDD −23%→−20% vs 60/40 0.62 / −31%); ~6 trade days/yr (section 12.7) | 2026-12-01 |
+| Expectations | Value = drawdown control, not beating 60/40 on return; single-backtest Sharpe gaps <0.1 are noise (section 12.6) | 2026-12-01 |
+| Operations | Unattended: login service, after-close email alerts, sleep catch-up, Robinhood CSV import / auto-record for the ledger (section 13) | 2026-12-01 |
+
+## 12. Strategy review (2026-12-01)
+
+Walk-forward backtests through the production pipeline, reproducible with
+`python scripts/strategy_review.py`, which runs every group including the GBT
+comparison in 12.4 (to within ~0.03 Sharpe: the script aligns every series to the
+exchange calendar, the exploratory runs used each panel's own dates). Every figure is
+computed from the equity path, i.e. net of trading costs. (`BacktestResult.metrics`
+used to compute excess Sharpe from pre-cost returns — fixed; that affected
+`scripts/backtest_sweeps.py`, not these tables.) Two conventions changed from section 11 and
+apply to every number here: **fills land one session after the signal close**
+(what an after-close email acted on the next day achieves — lag 0 was an
+idealization), and **Sharpe is in excess of T-bills** (section 11's "Sharpe" was
+return ÷ vol). 12.2–12.5 deduct BIL's realized return; 12.6 deducts the 13-week
+T-bill yield (^IRX), which runs a little higher — the same 2014–2026 run reads 0.80
+against BIL and 0.76 against ^IRX, so compare within a table, not across. On those
+terms the 2026-06 operating point reads 8.4% / Sharpe 0.80 / maxDD −16.3% over
+2014–2026 (SPY 0.72, 60/40 0.73).
+
+### 12.1 The live app was not running the strategy that was backtested — fixed
+
+| | Backtest (validated) | Live app before | Now |
+|---|---|---|---|
+| Regime path for μ/σ estimation | online (causal) | **smoothed** (hindsight): bull−bear mean spread +48%/yr vs +6%/yr | online |
+| Regime-model vintages | one fit per year, on data before its Jan 1 | **the newest weekly refit relabelled all history** (parameters that had seen the later data) | the backtest's yearly vintages, fitted once and cached (section 13) |
+| Regime forecast | persistence | GBT, never walk-forward validated | persistence (GBT shown, not traded — 12.4) |
+| Universe | 21 ETFs | 35 incl. 14 single stocks | stocks excluded (12.2) |
+| Whether to trade | trade rule; smart = all deltas | smart verdict advisory, 2% band always | trade rule as configured |
+| Model fitting window | from 2008 | each series' full history (S&P from 1927) | `train_start` shared (12.6) |
+| Bars | daily closes | intraday partial bar during market hours | final closes only (fetch-time stamps, section 13) |
+
+Also fixed: with a weekend-trading symbol cached (BTC-USD, the documented IBIT
+proxy) every Monday return was NaN under pandas 3 (`daily_returns` now works per
+series); yfinance's threaded downloader silently dropped symbols on transient
+errors (now retried); holdings outside the model universe inflated trade sizing
+(now an explicit "outside the strategy" sleeve).
+
+### 12.2 Asset universe — keep the 21 ETFs, stop optimizing single stocks
+
+2014–2026, next-day fills:
+
+| Universe | CAGR | Sharpe | maxDD |
+|---|---|---|---|
+| **21 ETFs (current)** | 8.4% | **0.80** | −16.3% |
+| − inverse (SH, PSQ) | 8.7% | 0.77 | −17.8% |
+| + 6 sector ETFs | 8.0% | 0.73 | −16.0% |
+| − inverse + sectors + factor ETFs | 9.5% | 0.80 | −18.2% |
+| − inverse + sectors + bond ETFs | 8.3% | 0.73 | −16.5% |
+| + 2013's 15 largest US stocks (ex-ante) | 8.6% | 0.80 | −15.5% |
+| + today's 14 holdings/watchlist (hindsight) | 11.4% | 1.00 | −18.5% |
+
+More ETFs only add estimation noise. Single stocks picked *without* hindsight
+add nothing (0.80 → 0.80 at a 25% average stock weight); the hindsight list's
+1.00 is selection bias — equal-weighting today's 14 names returned 23.2%/yr over
+2014–2026 vs 14.5% for 2013's actual top 15. Decision: `exclude_categories:
+[stock]`; held stock positions stay as an outside sleeve that is never auto-sold
+(tax lots are yours to time).
+
+### 12.3 Estimation & mid/long-term allocation
+
+The regime-conditional mean depends heavily on how a day's return is credited:
+
+| Conditioning | Used by | Bull − bear spread (avg ETF) |
+|---|---|---|
+| same-day online probability | backtest | +6.4%/yr |
+| previous-day probability (predictive) | — | −22.4%/yr |
+| smoothed (hindsight) probability | old live app | +48.0%/yr |
+
+Predictively, bear labels are followed by *rebounds* — regimes carry their
+information mostly through risk (vol, correlation) and the crash-day crediting of
+the same-day estimator, which acts as causal de-risking. Every robustification
+tested worse in-sample (2014–2026): shrinkage 0.5/0.75/1.0 → 0.72/0.58/0.64,
+lagged conditioning → 0.74, mean halflife 3–10y → 0.67–0.68. Kept as is.
+
+The SPY blend is a risk dial, not an edge (Sharpe 0.80–0.81 for blends of
+25–50%); kept at 25%. The per-asset cap is the one allocation parameter that
+improved everywhere it was tested — see 12.7.
+
+### 12.4 Regime modeling
+
+- **GBT forecasts lose to persistence, walk-forward.** Retrained each year on data
+  available at the time with the `forecasters.ipynb` recipe (online labels at t+5,
+  market covariates), they score 7.7% / Sharpe 0.71 / −17.6% vs persistence's
+  8.4% / 0.80 / −16.3% (2014–2026). They differ from persistence by >0.25 in P(bear)
+  on 15% of days, and the disagreement costs. Their 0.93–0.99 holdout AUCs mostly
+  measure regime *persistence* (feature importance is dominated by today's bull/bear
+  probability). Decision: `forecast_source: persistence`; GBT stays visible in
+  Analytics. The paper-faithful upgrade — labels from in-sample (hindsight) jump-model
+  fits at t+1, so the classifier learns to anticipate switches the online filter
+  only confirms late — is the right next experiment, not the current recipe.
+- **Smoothing P(bear)** with an EWM (halflife 5) cut turnover 35% at equal Sharpe
+  (0.81), but halflife 10 fell to 0.68 — too parameter-sensitive to adopt.
+- **Jump penalty λ:** the notebook's 35 holds up in the full pipeline (2014–2026:
+  λ=20 → 0.76, **35 → 0.80**, 50 → 0.72, 75 → 0.76 — non-monotonic, i.e. noise
+  around a flat optimum); unchanged. Adding a 126-day feature halflife to
+  5/21/63 tested worse (0.67).
+- **Training window:** the largest sensitivity found — see 12.6.
+
+### 12.5 Execution
+
+- **Fill timing barely matters:** fill at the signal close 0.81 / next session 0.80 /
+  2 sessions late 0.80 / 3 late 0.76 (2014–2026). An after-close email is fine.
+- **Decision cadence:** monthly matches weekly on Sharpe (0.80 vs 0.80) with less
+  drawdown (−14.4% vs −16.3%) and less than half the trading days (4.7 vs 8.6/yr);
+  over 2007–2026 0.52 vs 0.50.
+- **Band:** with weekly decisions a 1% band was noise-level in 2014–2026 (0.83) but
+  worse over 2007–2026 (0.45 vs 0.50); with monthly decisions it is neutral (0.52 vs
+  0.52) and cuts orders per rebalance from 10.7 to 8.3.
+- **Regime trigger:** neutral on Sharpe in every test (no trigger 0.82 vs 0.80);
+  kept as tail insurance between monthly decisions.
+- **Costs:** robust — 10 bps realized 0.77, 20 bps 0.72.
+- Orders are listed sells-first with dollars and shares; dust below
+  `min_trade_dollars` is dropped.
+
+### 12.6 Robustness and honest expectations
+
+**Training window — the largest hidden degree of freedom.** Same strategy, same
+2014–2026 test; only the jump models' fitting start differs:
+
+| Models trained from | Current config | Final package (12.7) |
+|---|---|---|
+| 2003 | 0.56 (6.5% / −16.2%) | **0.74** (7.9% / −13.9%) |
+| 2005 | 0.60 (7.0% / −18.9%) | **0.69** (7.6% / −13.5%) |
+| 2008 | 0.76 (8.4% / −16.3%) | **0.81** (8.7% / −15.2%) |
+| 2010 | 0.58 (6.8% / −16.8%) | **0.65** (7.2% / −14.2%) |
+
+(Sharpe in excess of T-bills; CAGR / maxDD.) All earlier research trained from
+2008 — the best of these windows — while the live refit used full history, closest
+to the weaker early starts. `train_start: 2008-01-01` now pins live to the validated
+window (principled reason: the first year nearly every universe ETF exists, with a
+full bear market inside), but the spread is a warning: about 0.2 of the 2014–2026
+Sharpe is a property of that choice. The final package improves on the current
+configuration in **every** window, which is what makes it worth adopting.
+
+**2007–2026, including the GFC** (models trained from 2003; SHY as cash before
+BIL existed):
+
+| | 2007–2013 | 2014–2026 | 2007–2026 |
+|---|---|---|---|
+| Current config | 4.3% / 0.44 / −23% | 6.3% / 0.54 / −15% | 5.5% / 0.50 / −23% |
+| Final package | 5.3% / 0.54 / −20% | 7.5% / 0.66 / −20% | **6.7% / 0.62 / −20%** |
+| 60/40 SPY/IEF | 7.0% / 0.52 / −31% | 8.9% / 0.70 / −21% | 8.2% / 0.62 / −31% |
+| SPY | 6.1% / 0.33 / −55% | 13.2% / 0.70 / −34% | 10.6% / 0.53 / −55% |
+
+**What to expect.** The robust value of this strategy is **drawdown control**: about
+a third less than 60/40 and well under half of SPY's, at a risk-adjusted return
+roughly level with 60/40 over the long window — not a higher raw return. Path
+dependence is large: the same strategy filled one day earlier or later moved
+2007–2013 CAGR by ±1%/yr ("rebalance timing luck"), so Sharpe differences under
+~0.1 in any single backtest are noise; only changes that win across windows (as in
+12.7) deserve adoption.
+
+### 12.7 Decisions
+
+Adopted in `config/strategy.yaml` (tested as a package across all four training
+windows and 2007–2026):
+
+| Setting | Before | Now | Why |
+|---|---|---|---|
+| `exclude_categories` | — (35 incl. stocks) | `[stock]` | no ex-ante edge; selection bias (12.2) |
+| `rebalance_frequency` | weekly | **monthly** | equal/better Sharpe, smaller drawdowns, ~half the trade days (12.5) |
+| `forecast_horizon_days` | 5 | **21** | smart-rule horizon = holding period; best in every window |
+| `max_weight` | 0.30 | **0.40** | better in every window; single-name concern gone |
+| `trade_rule` / `no_trade_band` | smart / 0.02 | **smart_band / 0.01** | drops dust orders; neutral at monthly cadence |
+| `train_start` | live: full history | **2008-01-01** | live = validated window (12.6) |
+| `forecast_source` | GBT if artifacts exist | **persistence** | GBT lost walk-forward (12.4) |
+| `regime_trigger_enabled` | (always on) | on | Sharpe-neutral; insurance between monthly decisions |
+
+Unchanged on evidence: λ=35, feature halflives, estimation knobs (12.3), the 25%
+SPY blend (a risk dial; Zach's moderate-drawdown preference stands), τ=5 bps.
+
+Not pursued: more ETFs (12.2); probability smoothing (parameter-sensitive);
+intraday/pre-close alerts (next-session fills cost ~0.1%/yr, 12.5). Worth trying
+next: paper-faithful GBT labels (12.4); a rolling rather than anchored training
+window, to see whether the 2008 advantage is about *recency* rather than luck.
+
+## 13. Unattended operation & email alerts
+
+*Added 2026-12-01.* The app was only useful while someone remembered to start two
+processes (uvicorn + Vite) and opened a browser. It now runs itself:
+
+```
+ login ──► launchd LaunchAgent (KeepAlive) ──► pfm serve ── one process, port 8000
+                                                 │  FastAPI API + built React app
+                                                 │  APScheduler (America/New_York)
+                                                 │    16:35 Mon–Fri  daily job
+                                                 │    Sat 08:00      refit (fit missing model vintages)
+                                                 │    every 20 min   catch-up: refit if due, then daily
+                                                 ▼
+   run_daily: refresh ─► due fills booked, holds served ─► final closes + models ready?
+              ─► SignalReport ─► email ─► data/state.json
+```
+
+- **One process, one URL.** The backend serves `frontend/dist` (built by
+  `pfm build`), so the dashboard is http://localhost:8000 whenever the Mac is on.
+  Vite stays for frontend development only.
+- **Login service.** `pfm service install` writes a LaunchAgent
+  (`~/Library/LaunchAgents/com.portfolio-manager.server.plist`): starts at login,
+  restarts on crash. `scripts/install.sh` → `pfm install` does venv, deps, model
+  bootstrap, dashboard build, email setup, service install and the app below in
+  one step.
+- **Clickable app.** `pfm app install` generates `~/Applications/Portfolio
+  Manager.app` (`app/macapp.py`): its launcher checks `/api/health`, kickstarts the
+  login service — or starts `pfm serve` detached if the service isn't installed —
+  waits for health, then opens the dashboard (an alert if it can't). The bundle is
+  generated rather than committed because it bakes in this checkout's absolute
+  paths. Icon: a stock price — TeX's Computer Modern $S_t$ above a geometric Brownian
+  motion sample path (`scripts/make_icon.py`: matplotlib mathtext outlines, so no font dependency →
+  SVG and 16–1024 px PNGs → `AppIcon.icns` via `build_icns`); the dashboard ships it
+  as favicon, apple-touch-icon and web-app manifest, so Safari's *Add to Dock* matches.
+- **Final closes only.** Every downloaded price row is stamped with its fetch time,
+  and a bar counts as a session's close only if it was fetched at or after 16:15 ET
+  on its own date (`core.data.final_mask`). An intraday quote cached at 3 pm never
+  becomes "the close" because the clock passed 16:35 or the next refresh failed.
+  Rows cached before stamps existed are trusted only where a later row proves they
+  were re-downloaded. `Services.close_prices()` reads final rows only, cut at the
+  latest *completed* NYSE session (`core/calendar.py`: holidays incl. Good Friday and
+  observance rules, 1 pm early closes, 16:35 ET cutoff), so regimes and targets
+  can't flicker on intraday noise. A session is processed only when the market and
+  every symbol the orders are priced from have a final close for it (a position the
+  strategy doesn't manage can't hold an alert back); until then it stays pending and
+  is retried hourly, and a close still missing the next morning becomes a problem
+  email. Nothing is forward-filled into a decision: orders are priced from the
+  session's own closes, so a strategy asset that stopped printing (halted, delisted)
+  gets no order and isn't counted in the sizing. The check covers the series the
+  models actually read (an asset's proxy, e.g. BTC-USD for IBIT), and the risk-free
+  hurdle comes from a final T-bill quote on or before the signal session. When to
+  re-fetch is decided in New York time, whatever the Mac's own time zone. What the
+  alerts already sent are owed doesn't wait for a close only new orders need: a due
+  batch is booked from its own fill session's closes, and a hold gets its notice and
+  each morning's reminder (they need no prices, even when the refresh fails
+  outright), before the run checks what new orders need — and reports an outage as
+  ever, on its own clock: `pfm status` and the page keep showing it beside the hold
+  until a run outlives it.
+- **Live inference runs the backtest's models.** The regime paths the optimizer
+  conditions on are the walk-forward *vintages* the backtest validated: per series,
+  one jump model per year, fitted on data before that Jan 1 and labelling its year
+  online, with the yearly segments stitched (`core/regimes/vintages.py`, shared by
+  `core.backtest.pipeline` and `Services`; `tests/test_vintage_parity.py` pins the
+  live and backtest paths equal date for date). Before, live relabelled all history
+  with the newest weekly fit, whose parameters had seen the later data. Vintages live
+  in `data/models/vintages/<SYMBOL>/`, written atomically, each tied to a fingerprint
+  of the returns it was trained on — part of its file name, so a model and its
+  fingerprint publish as one (a revised price history refits it, as a backtest on
+  that history would); inference only reads them.
+  The refit job fits whatever is missing: a new vintage per series each January, all
+  of them when model settings or the model code change (`MODEL_FORMAT`), and
+  `pfm refit` refits everything from scratch. "Ready" means the market and *every*
+  eligible asset have their vintages, so a refit cut short (a crash, a restart in
+  January) can't let a decision run on a subset of the universe. An asset that can't
+  be fitted (too little history, no prices) leaves the optimizer instead of blocking
+  it, a series whose fit fails is reported without stopping the others, and an
+  unreadable vintage file is discarded and refitted. The daily job won't process a
+  session until the models are ready, so a model-less "hold" can't use up a decision
+  period. Catch-up refits first, then decides on the same tick, and a decision still
+  waiting on models the next morning becomes a problem email.
+- **Decision schedule = backtest schedule.** A report is a *decision* the first time
+  a session in a new period (`rebalance_frequency`: ISO week or month) is
+  processed — the live twin of `rebalance_dates()`. Missed sessions (Mac asleep)
+  don't skip a decision; the next processed session makes it. The market-regime
+  trigger is checked over every session since the last processed one, so a flip on
+  a day the Mac slept through is still caught. A session processed too late for its
+  orders to be placed (its close came in, or the Mac woke, after their deadline,
+  below) counts as missed: it is shown (the Execution page says its orders came too
+  late, and pre-selects none of them; older code didn't always mark an alert so: one
+  it saved reads late if its note says so, or it was computed after their deadline),
+  its orders are never sent, and — email or not — it decides nothing; the next close
+  decides in its place, the period still due and the trigger looked for since the
+  last close that decided. A late "hold" still decides (it orders nothing), and so
+  does an alert built in time whose email then expired in the retry queue: its orders
+  were on the page in time, and you may have placed them. Whether to trade is the
+  configured trade rule (smart rule ± band), exactly as `run_backtest` applies it.
+- **Idempotent, sleep-proof jobs.** `run_daily` processes each session at most once
+  (state file + inter-process `flock`), so the cron fire, the catch-up timer, app
+  startup and a manual `pfm daily` can't double-alert. A laptop asleep at 16:35 gets
+  the alert within 20 minutes of waking — typically before the next open. The
+  dashboard's *Recompute signal now* recomputes a processed session without emailing
+  it again (orders it computes after their window read too late to place unless the
+  page offered those very orders in it: the signal says so, and none are
+  pre-selected, however many recomputes follow. Orders it did offer then, put back by
+  a recompute, don't read late, and read as not emailed unless an email carried them
+  (see Alert policy below). A recompute decides nothing new: the signal says the
+  next close decides again only if the run it repeats came too late itself);
+  if it finds a session nothing has processed yet, it processes it normally, alert
+  included. A send-free run (`pfm daily --no-email`) over such a session is only a
+  preview: nothing is marked processed, so the scheduled job still sends that
+  session's alert. It shows no orders where the run would send none: while an
+  alert's trades are on hold, where the run would put them on hold (it says
+  so), or before auto-record books a batch the run would book first (a preview books
+  nothing and places no hold). It decides each batch with the run's own checks, so a
+  batch auto-record would stand down for stops nothing: the run books nothing for it
+  either, and sends the orders the preview shows. `pfm daily --show` after a run that
+  stopped short of deciding (in back-off, say) says an open hold first, as the run
+  would (it needs no prices), and decides a batch that run left waiting
+  the same way, on the run's own session (the newest final close in the price cache:
+  a close not final yet spends none of auto-record's patience), rather than repeat
+  what it said: one whose own records vouch for its cash since (nothing else changed
+  the ledger, nothing owed: below), or synced after its close, holds nothing back (it
+  prints the latest signal), and any other fill since, or records that can't vouch
+  for the cash, means the run will hold orders (it says so). If the price cache
+  can't be read or holds no closes (deleted, unreadable until the next refresh
+  rebuilds it, or rebuilt while no provider answered), it says what the last run
+  left, as do the page and `pfm status`.
+- **Alert policy.** Email when trades are due (decision day or regime trigger, and the
+  trade rule says the gain beats the cost) with the exact orders (sells first, dollars
+  and shares, PDT notes, execution timing); one check-in per period when nothing is
+  due (toggle); a note on market regime changes (toggle). **Orders are always
+  fundable:** buys never spend more than cash plus the proceeds of the alert's sells
+  that will execute (`core/execution/funding.py`). The band can drop the small sells
+  meant to fund a buy, and a PDT-blocked sell funds nothing, so buys are scaled to fit
+  and the email says so. The backtest engine instead funds such a buy by
+  renormalising, which trims every position pro rata — sub-band trades live would
+  have to place by hand. Replaying the adopted package (2014–2026, excess over BIL as
+  in 12.2–12.5) with live's rule, leftover proceeds earning nothing: Sharpe 0.81 vs
+  0.83, CAGR 8.6% vs 8.75%, same drawdown and turnover. That is noise-level (12.6), so section 12's tables keep the
+  engine's rule. Failures (Yahoo, refit) email at most once a day while
+  retrying: the first at once, then by the calendar, from the first run after 6 am
+  (a hold's daily reminder, below, keeps its own clock). An email that
+  fails to send is retried only while alerts are on, until its deadline: for a
+  rebalance's orders, the end of the window its email names (15:30, or 12:30 before
+  a 1 pm early close: Execution tactics, section 6) — an email arriving later would
+  say to trade in a window that has passed; for an urgent alert's marketable orders
+  ("near the open", no window), the close — after which they're stale; two days for
+  anything else. Past its deadline a queued trade alert reads expired on the page and
+  in `pfm status` at once — its orders no longer pre-selected — though only the next
+  run drops it (a trade recorded before then withdraws it instead, below). The retry
+  slot never lets a problem
+  report or note displace a waiting trade alert, nor a failure report a hold's notice or
+  reminder (the failure tries again at its next retry); one that is displaced (a
+  check-in by a failure report, say) is never sent, and the page says so of its
+  signal rather than that it is being retried; a report that goes out drops
+  one still queued on the same once-a-day clock; and state is saved on every run, so a
+  retry is never sent twice. "In time" is judged when the email actually goes out,
+  not when the job started (a Mac can sleep mid-job; the time it took is counted on
+  the true clock, across a DST change too), and so is the day a failure
+  report or reminder counts for: a job started the evening before that fails after
+  midnight reports it as the new day's. A report built on waking says it was computed
+  then. A trade alert whose orders expired before it
+  could be sent — new or queued — is never sent. Nor is one waiting in the retry
+  queue once you acted on its orders: Record as executed for its alert, or any trade
+  recorded since they were computed (its ledger version says: a fill entered or
+  imported, a sync that adjusted shares; one the first email versions queued, which
+  carries none, a trade dated after its session), withdraws it — unsent and never
+  armed, paused or not, its decision standing — and the page and `pfm status` say
+  it's withdrawn at once. The run can't tell when that trade was recorded, so one
+  recorded past the orders' deadline, before the next run dropped the email as
+  expired, withdraws it too, and the page turns from expired to withdrawn: both
+  unsent, neither booked nor checked, nothing waiting for either. A cash edit
+  withdraws nothing: it records no trade the orders could repeat. Each email is
+  tied to the report it carried by an id: a later recompute of the same session never
+  replaces the orders an email already carried, and reads as that email only with the
+  very orders it carried (orders equal to the previous report's, or to the alert's on
+  the page, are the same delivery: a retry that lands later updates both).
+- **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
+  the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
+  offer STARTTLS before the login or any order is sent (465 is TLS from the start).
+  Nothing personal is in the repo — it's public.
+- **Closing the loop.** Trade sizes come from the ledger, so keeping it right must
+  be cheap. Four paths, from zero effort to exact:
+  *auto-record* (opt-in; `auto_record_fills`) books an alert's trades at the next
+  session's close as source `auto`, but only for an alert that actually went out
+  before its deadline (for a rebalance, the end of its window: it assumes only
+  orders that reached you while the advice was to place them; not a send-free
+  recompute, paused or unconfigured email, or a failed send: one the retry queue
+  dropped, withdrawn or expired, is neither booked nor checked). It doesn't book over
+  any change made after the alert was computed,
+  whatever date that change carries (`Ledger.trades_version`; the version decides,
+  not the date — a sync dated today is a day after an alert it released): it stands
+  down, and unless the change settles the alert (below), new orders wait for you.
+  It books only sells the alert allowed, then buys budgeted against cash plus those
+  proceeds at fill prices — booked in one transaction that first re-checks the
+  ledger, so a fill entered by hand meanwhile makes it stand down instead of
+  booking twice, and cash edited meanwhile makes it re-plan the buys it can afford. It books all of an
+  alert's legs or none: if a fill-day close is missing it waits for it (up to five
+  days) rather than book half a rebalance, and says so on the Execution page and in
+  the next email. The next decision waits with it — orders sized on a ledger
+  missing fills you made would repeat them — until the batch is booked (still waiting
+  the next morning, it is reported as a problem; once nothing waits for it — auto-record
+  switched off, or the alert's fills recorded or synced since — the page and `pfm
+  status` stop saying so, and the next run decides). If it isn't
+  booked (its close never came, it couldn't be booked, or the ledger changed in a
+  way that doesn't say which of its trades were made — an unrelated fill, an
+  import, a pre-close sync that adjusted shares), its trades are unknown, so no new
+  orders go out until you settle that alert, positions and cash: "Nothing more to
+  record" for that hold, with the cash your brokerage shows (set in the same
+  transaction), once the ledger shows what you did — the fills you made entered
+  (Record as executed for its orders, ticking only those not in the ledger yet,
+  or by hand), or none if you didn't trade; a stale page can't settle another
+  hold — or a brokerage sync with your cash, a complete snapshot. Settling by hand
+  is one conditional transaction: that the hold is still open, and the trades and
+  cash the page showed, are checked again inside the write, so a confirmation that
+  lands late (a second tab, a double submit, a page loaded before a fill was
+  recorded elsewhere) settles nothing (409) if meanwhile the hold was settled or
+  trades or cash moved — it never overwrites the cash of what came after it.
+  Entering fills
+  settles nothing by itself: one leg says nothing of the others, and a fill
+  entered on the Portfolio page or imported moves no cash, so Record as executed
+  for the rest would leave cash off by its amount. The page never pre-fills that cash
+  (nor the sync dialog's): you type what your brokerage shows, the ledger's
+  beside it. You are emailed once per hold, again if that email expires
+  undelivered, never once it is settled; a daily reminder ("Waiting for you", not a
+  failure report: nothing clears a hold by retrying) says so each morning it lasts,
+  weekends too (the first run from 6 am), on its own clock — a failure report that
+  day doesn't replace it, a notice that went out that day (from the retry queue too)
+  is that day's reminder, and none is tried while a notice waits in that queue — and
+  one still queued when the hold is settled is dropped (the page and `pfm status` stop
+  saying it's being retried at once). `pfm status` says it's
+  waiting for you from the start (an error from before the hold gives way to it once
+  a run outlives it; an outage still going on stays in view beside it) until you
+  settle it, and `pfm daily --show` says what
+  settles it even when the run backed off. Auto-record
+  stands down without a hold for a sync with cash made after its fill session
+  closed (even one that adjusted nothing: it says the trades weren't made; a sync
+  made earlier — that evening, or the next morning — can't show trades made later),
+  or for the alert's own Record as executed — if that is all that changed the
+  ledger since the alert, in one go or several, in any order (each moves cash; the
+  alert's marker says which ledger versions its records cover). Both are checked
+  again inside the booking's transaction, so one landing while it plans counts too.
+  Cash never goes below $0: what a buy costs beyond it is owed, and the next cash
+  recorded pays that first, so a buy recorded before the sale that paid for it
+  comes out right. A shortfall under $1, or under half a cent a share of the
+  alert's fills recorded as executed so far (its legs, in any order; its marker
+  counts them, and nothing carries to the next alert), is rounding in the fill
+  prices, not owed: an average price is shown to the cent, and a buy spends all the
+  cash. Rounding earlier alerts left in the cash isn't: a later buy that spends all
+  your brokerage cash owes it, as it would cash the ledger never booked (a dividend).
+  The header says what's owed meanwhile, and setting the cash (by hand, the same
+  amount typed again included; settling a hold; or a sync with cash) settles it.
+  With a fill entered on the Portfolio page or imported before, between or after the
+  records, part of the alert recorded by the version before this one and the rest by
+  this one (its records say neither what else changed the ledger nor what cash a buy
+  recorded beyond it lost), a record without moving cash, or buys still owed for when
+  the run checks, its legs may all be in but not their cash, so orders wait for your
+  cash as for any hold;
+  the hold says which, the first of those that applies (what was owed, as it stood
+  then; in a chain the version before this one started, what changed before this
+  one's first record can't show, so it says the older version's). An alert only that
+  version recorded is taken at its word, as that version took it — in full or in
+  part, whatever was entered since (a buy still owed for aside): its marker, the
+  fills' date alone, says neither
+  which legs it put in nor what else changed the ledger, and any reading of the
+  ledger misjudges some record (one of none, legs dated two days, another alert's
+  fills that day), holding for nothing or booking legs it said weren't made. Its
+  cash stays as that version left it (it stopped at $0 what a buy cost beyond it; a
+  sync with your brokerage's cash puts it right). Only auto-record holds, and only
+  for an alert it books (emailed in time): with it off, or for an alert whose email
+  never went out in time (alerts paused or email not set up when it was built, or one
+  the retry queue dropped unsent, withdrawn or expired), nothing waits for what's
+  owed, and the next alert is sized from the ledger as it stands; the header shows
+  what's owed. For a batch a run left waiting
+  for a close, the Execution page then says, until the next run, that auto-record
+  can't book them and that run will hold, as `pfm daily --show` does — not that it
+  is still waiting, nor (beside its orders) that auto-record will book them. Before
+  a run gets to the batch nothing says so ahead of it: the header says what's owed,
+  and recording the sale in time pays it. Nor does the page say auto-record will
+  book orders a brokerage sync after their session's close already accounts for
+  (the run stands down for them): it pre-selects none of them, auto-record on or
+  off, saying that fills after the alert are in the ledger if the sync adjusted
+  shares, else that the sync shows what you hold — one that adjusted nothing says
+  you didn't trade them.
+  A newer alert's fills (one already sent) queue behind a waiting
+  batch and are booked after it, in the order they were traded. A booking commits
+  which alert it booked together with the fills, so a restart after a crash
+  recognizes it instead of taking it for a fill entered by hand. Every batch it
+  books, skips or stands down for is noted in the next report and listed on the
+  Execution page (which doesn't pre-select orders auto-record is set to book), and
+  one it leaves to you is emailed, even on a quiet day — kept pending until an email
+  carrying it is
+  sent (a queued email that is displaced or expires leaves it pending). *Record as
+  executed* books the fills the Execution page shows — the last alert's orders, the
+  same ones the email carried, editable — all or nothing, dated the session they were
+  for (editable), with cash moved inside the same transaction, and refused if the
+  ledger changed since the page loaded (a double submit or a stale tab; the page's
+  version is read before its "already recorded" status). A fill dated before
+  trades already recorded is placed by replaying FIFO over the whole history, so
+  lots and realized P&L come out as if it had been entered on time (one dated the
+  same day as the latest trade simply appends, unless that day's trades carry later
+  times). Trade dates are stored in ISO form, whatever a file or form used: ISO,
+  YYYYMMDD, a US date (a spreadsheet's 2/20/2026 or 2-20-26 is Feb 20) or one with
+  a month name and a year; a day-first, dotted or year-less date (even one with a
+  time) is refused rather than guessed. So every date comparison and replay puts them in the right order.
+  Dates older versions stored as given are rewritten in ISO once, when the ledger
+  opens, and lots and realized P&L are rebuilt in true date order in the same
+  transaction (older code paired lots in the raw text's order, 1/5/2026 before
+  12/15/2025); a history that can't replay keeps them, and every fill replays until
+  it can. So a Robinhood import's replaced range and every date comparison see
+  them. A replay orders fills by day and, where it is known,
+  by time; a fill without a time is placed at its day's start if a buy and at its
+  end if a sale. Every write that plans against the ledger (fills, imports, a
+  sync, settling a hold) takes the write lock before it reads.
+  Those orders stay on the page after quieter closes until they're recorded or a
+  newer alert replaces them; the page says whether their email went out (the outcome
+  is stored with the signal: sent, queued, dropped (displaced from the retry
+  queue), expired, withdrawn, or recomputed and not emailed; a queued trade alert
+  reads withdrawn as soon as you act on its orders, expired once they're past their
+  deadline, a queued check-in never does).
+  The optimizer's current output appears below only as a labelled preview. The **Robinhood
+  account-activity CSV import** (`core/portfolio/robinhood.py`) books real fills and
+  is the record for its date range. `Ledger.replace_trades` deletes every trade dated
+  in the range (manual, suggested, auto, sync, earlier imports), inserts the file's
+  trades and rebuilds lots and realized P&L by FIFO replay, atomically, so
+  provisional rows are superseded and overlapping re-imports never double count. It
+  refuses rather than guesses: a file with any unreadable trade row, a dated row
+  without a transaction code, or a line of the wrong width is
+  rejected before anything is written, and so is one whose history no longer fits
+  trades recorded after its range (the error says which date to export through).
+  *Sync with brokerage* reconciles positions to typed-in share counts (adjustments
+  tagged `sync`). Cash moved server-side (`settings` table) so the background job
+  sizes trades with it. The ledger's one SQLite connection is shared by request
+  threads and jobs, so every public `Ledger` method runs under one re-entrant lock as
+  a complete transaction: a failure rolls back what it started, and no one else's
+  commit can land inside an import's delete-and-replay.
+
+Not done, deliberately: a cloud runner (GitHub Actions) would also cover a Mac
+that's off for days, but this repo is public — Actions logs and any holdings
+needed to size trades would have to live outside it. Revisit with a private repo.

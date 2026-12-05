@@ -1,29 +1,476 @@
-import { useEffect, useState } from "react";
-import { fmtNum, fmtPct, fmtUsd, get } from "../api.js";
+import { useCallback, useEffect, useState } from "react";
+import { fmtDateTime, fmtNum, fmtPct, fmtUsd, get, post, put } from "../api.js";
 
-export default function Execution({ cash }) {
-  const [data, setData] = useState(null);
+const RECOMPUTE_MSG = {
+  processed: (r) => `Recomputed the ${r.session} signal: ${r.kind}.`,
+  no_new_bar: (r) => `The ${r.expected} close isn't final yet, so there is nothing new to ` +
+    "compute; it is retried automatically.",
+  incomplete_closes: (r) => `Waiting for final closes: ${(r.missing ?? []).join(", ")}.`,
+  awaiting_fills: (r) => `Waiting for auto-record to book the ${r.alert_session} alert's ` +
+    `fills (${r.waiting}); the signal follows once they're in.`,
+  awaiting_reconciliation: (r) => `No new orders until the ${(r.alerts ?? []).join(" and ")} ` +
+    "alert's trades are settled (see Alerts).",
+  models_not_ready: (r) => "Regime models are still being fitted" +
+    (r.missing?.length ? ` (${r.missing.join(", ")})` : "") + "; try again in a few minutes.",
+  error: (r) => `Failed: ${r.error}`,
+};
+
+function recomputeMessage(r) {
+  const base = (RECOMPUTE_MSG[r.status] ?? (() => `Done (${r.status}).`))(r);
+  return base + (r.email_sent ? ` Emailed: ${r.email_sent}.` : "");
+}
+
+function signed(x) {
+  return `${x >= 0 ? "+" : ""}${x}`;
+}
+
+// One alert auto-record couldn't book: no new orders until you say the ledger
+// shows what you did, with the cash your brokerage shows (fills entered on the
+// Portfolio page or imported moved none), or sync with your brokerage.
+function HoldLine({ hold, ledgerCash, busy, onSettle }) {
+  const [cash, setCash] = useState("");
+  const value = cash.trim() === "" ? NaN : Number(cash);
+  const valid = Number.isFinite(value) && value >= 0;
+  return (
+    <div className="sub" style={{ marginTop: 8 }}>
+      No new orders until the {hold.alert_session} alert's trades are settled — auto-record
+      didn't book them ({hold.reason}). First record the ones you made that aren't in the
+      ledger yet (Record as executed for that alert's orders, ticking only those). Then
+      enter the cash your brokerage shows and press Nothing more to record — also if you
+      didn't trade. A brokerage sync with your cash does both.{" "}
+      <input className="cell" type="number" step="0.01" min="0" value={cash}
+        placeholder="brokerage cash" aria-label="Cash your brokerage shows"
+        style={{ width: 130 }} onChange={(e) => setCash(e.target.value)} />{" "}
+      <button className="ghost" disabled={busy || !valid} onClick={() => onSettle(value)}>
+        Nothing more to record
+      </button>
+      {ledgerCash != null && <> (the ledger has {fmtUsd(ledgerCash)})</>}
+    </div>
+  );
+}
+
+function Alerts({ onRecomputed, onCashSaved }) {
+  const [status, setStatus] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    get("/api/alerts/status").then(setStatus).catch(() => setStatus(null));
+  }, []);
+  useEffect(load, [load]);
+
+  const act = async (fn, ok) => {
+    setBusy(true);
+    setMsg("");
+    try {
+      const res = await fn();
+      setMsg(ok(res));
+      load();
+    } catch (err) {
+      setMsg(err.message);
+      load();       // e.g. a hold settled elsewhere, or the ledger it showed changed
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = (key) =>
+    act(() => put("/api/settings", { [key]: !status.prefs[key] }), () => "Saved.");
+
+  if (!status) return null;
+  const email = status.email;
+  const report = status.last_report;
+
+  return (
+    <section>
+      <h2>Alerts</h2>
+      <div className="stat-row">
+        <div className="stat">
+          <div className="v" style={{ fontSize: 18 }}>
+            {email.configured ? "Email on" : "Not set up"}
+          </div>
+          <div className="k">
+            {email.configured ? email.recipients.join(", ") : "run `pfm email setup` once"}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="v" style={{ fontSize: 18 }}>{status.last_processed_session ?? "—"}</div>
+          <div className="k">last close processed</div>
+        </div>
+        <div className="stat">
+          <div className="v" style={{ fontSize: 18 }}>
+            {status.last_email ? fmtDateTime(status.last_email.at) : "—"}
+          </div>
+          <div className="k">{status.last_email ? status.last_email.subject : "last email"}</div>
+        </div>
+      </div>
+      {report?.kind && (
+        <div className="sub" style={{ marginTop: 10 }}>
+          latest signal: <strong>{report.kind}</strong> for {report.session}
+          {status.next_runs?.daily_inference &&
+            ` · next scheduled check ${fmtDateTime(status.next_runs.daily_inference)}`}
+        </div>
+      )}
+      {!status.scheduler_running && (
+        <div className="sub" style={{ marginTop: 6 }}>
+          Scheduler is off in this process (PFM_SCHEDULER=0) — no automatic alerts.
+        </div>
+      )}
+      {/* a stop only you can end (orders on hold) is the hold line below */}
+      {status.last_error && !status.last_error.waits_for_you && (
+        <div className="error">
+          {status.last_error.what} failed {fmtDateTime(status.last_error.at)}:{" "}
+          {status.last_error.error} — retrying automatically.
+        </div>
+      )}
+      {status.pending_email && (
+        <div className="sub">An alert email failed to send and will be retried.</div>
+      )}
+      <div style={{ display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap" }}>
+        <button className="ghost" disabled={busy || !email.configured}
+          onClick={() => act(() => post("/api/alerts/test", {}), () => "Test email sent.")}>
+          Send test email
+        </button>
+        <button className="ghost" disabled={busy}
+          onClick={() => act(() => post("/api/jobs/daily?force=true", {}),
+            (r) => { onRecomputed?.(); return recomputeMessage(r); })}>
+          Recompute signal now
+        </button>
+        {[["email_checkin", "check-in email when nothing to do"],
+          ["email_regime_changes", "email on market regime changes"]].map(([key, label]) => (
+          <label key={key} className="toggle">
+            <input type="checkbox" checked={status.prefs[key]} disabled={busy}
+              onChange={() => toggle(key)} />
+            {label}
+          </label>
+        ))}
+        <label className="toggle">
+          <input type="checkbox" checked={status.auto_record_fills} disabled={busy}
+            onChange={() => act(() => put("/api/settings",
+              { auto_record_fills: !status.auto_record_fills }),
+              // the orders' pre-selection depends on it: reload them too
+              () => { onRecomputed?.(); return "Saved."; })} />
+          assume I trade each alert (auto-record fills at the next close)
+        </label>
+      </div>
+      {(status.needs_reconciliation?.holds ?? []).map((h) => (
+        <HoldLine key={h.id} hold={h} ledgerCash={status.cash} busy={busy}
+          // said of the ledger shown here: a fill or cash change since settles nothing
+          onSettle={(cash) => act(() => post("/api/holdings/confirm", {
+            hold_id: h.id, cash,
+            expected_version: status.ledger_version ?? null, expected_cash: status.cash }),
+            // cash changed: the header shows it, the orders and preview are sized from it
+            (res) => {
+              onCashSaved?.(res.cash);
+              onRecomputed?.();
+              return "Noted: orders resume with the next run.";
+            })} />
+      ))}
+      {(status.auto_record_log ?? [])
+        // a batch still waiting means nothing once auto-record is switched off
+        .filter((r) => status.auto_record_fills || !r.waiting)
+        .map((r, i) => (
+          <div key={i} className="sub" style={{ marginTop: i ? 2 : 8 }}>
+            {autoRecordLine(r)}
+          </div>
+        ))}
+      {msg && <div className="sub" style={{ marginTop: 8 }}>{msg}</div>}
+    </section>
+  );
+}
+
+function FillTable({ trades, fills, setFill }) {
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th></th><th>Side</th><th>Symbol</th><th className="num">Amount</th>
+          <th className="num">Shares filled</th><th className="num">Fill price</th>
+          <th className="num">Now → target</th><th>PDT</th>
+        </tr>
+      </thead>
+      <tbody>
+        {trades.map((t) => (
+          <tr key={t.symbol} style={{ opacity: t.pdt?.allowed === false ? 0.5 : 1 }}>
+            <td>
+              <input type="checkbox" checked={!!fills[t.symbol]?.on}
+                onChange={(e) => setFill(t.symbol, { on: e.target.checked })} />
+            </td>
+            <td><span className={`pill ${t.side}`}>{t.side}</span></td>
+            <td><strong>{t.symbol}</strong></td>
+            <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
+            <td className="num">
+              <input className="cell" type="number" step="any" min="0"
+                value={fills[t.symbol]?.quantity ?? ""}
+                onChange={(e) => setFill(t.symbol, { quantity: e.target.value })} />
+            </td>
+            <td className="num">
+              <input className="cell" type="number" step="any" min="0"
+                value={fills[t.symbol]?.price ?? ""}
+                onChange={(e) => setFill(t.symbol, { price: e.target.value })} />
+            </td>
+            <td className="num muted">
+              {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
+            </td>
+            <td className="muted" style={{ maxWidth: 200 }}>
+              {t.pdt?.is_day_trade ? t.pdt.reason : "—"}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function autoRecordLine(r) {
+  if (r.skipped) return `Auto-record skipped for the ${r.alert_session} alert: ${r.skipped}.`;
+  if (r.will_hold) {
+    return `Auto-record can't book the ${r.alert_session} alert's trades: ${r.will_hold}. ` +
+      "As things stand, the next run holds new orders until you settle them.";
+  }
+  if (r.waiting) {
+    return `Auto-record is waiting to book the ${r.alert_session} alert's fills: ${r.waiting}.`;
+  }
+  return `Auto-recorded ${r.count} fills from the ${r.alert_session} alert at ` +
+    `${r.fill_session} closes.`;
+}
+
+const EMAIL_NOTE = {
+  sent: " — the signal your alert email carried.",
+  queued: " — its alert email failed to send and is being retried.",
+  dropped: " — its email failed to send, and another took its place in the retry queue: " +
+    "it won't be sent.",
+  expired: " — its alert email couldn't be sent before the orders expired.",
+  withdrawn: " — its alert email was withdrawn unsent: trades were recorded since it was " +
+    "computed, and the same orders could repeat them.",
+  recomputed: " — recomputed after the alert: these orders were not emailed.",
+  none: " — no alert email went out for it.",
+};
+
+const KIND_LABEL = {
+  rebalance: "REBALANCE", urgent: "URGENT REBALANCE", hold: "HOLD", quiet: "NO DECISION DUE",
+};
+
+export default function Execution({ onCashChange, onCashSaved }) {
+  const [signal, setSignal] = useState(undefined);   // saved report: what the alert said
+  const [preview, setPreview] = useState(null);      // current optimizer output
   const [error, setError] = useState("");
   const [spread, setSpread] = useState(4);
   const [urgent, setUrgent] = useState(false);
   const [tactic, setTactic] = useState(null);
+  const [fills, setFills] = useState({});
+  const [execDate, setExecDate] = useState("");
+  const [recording, setRecording] = useState(false);
+  const [recorded, setRecorded] = useState("");
 
-  useEffect(() => {
-    get(`/api/suggestions?cash=${cash || 0}`).then(setData).catch((e) => setError(e.message));
-  }, [cash]);
+  const load = useCallback(() => {
+    get("/api/signals/latest")
+      .then((report) => {
+        setSignal(report);
+        // fill defaults come from the last alert's own orders (they stay here
+        // after a quieter close, until recorded or replaced by a newer alert);
+        // pre-select only if nothing was recorded since that alert
+        const alert = report?.alert;
+        const next = {};
+        (alert?.trades ?? []).forEach((t) => {
+          // an alert whose email expired or was withdrawn unsent, or too late to
+          // place (never on the page in its window; alerts paused: no email),
+          // was never yours to execute,
+          // orders auto-record will book are left to it, and a brokerage sync
+          // after their session closed already shows what you hold
+          next[t.symbol] = { on: !alert.recorded && !alert.synced_after && !alert.late &&
+                                 !["expired", "withdrawn"].includes(alert.email) &&
+                                 !alert.auto_record && t.pdt?.allowed !== false,
+                             quantity: t.quantity, price: t.price };
+        });
+        setFills(next);
+        // fills are dated the session the orders were for (editable): an
+        // import of that day's real fills then replaces them, never doubles
+        setExecDate(alert?.execution_date ?? "");
+      })
+      .catch((e) => setError(e.message));
+    get("/api/suggestions").then(setPreview).catch(() => setPreview(null));
+  }, []);
+  useEffect(load, [load]);
 
   useEffect(() => {
     get(`/api/tactic?spread_bps=${spread}&urgent=${urgent}`).then(setTactic).catch(() => {});
   }, [spread, urgent]);
 
-  if (error) return <div className="error">{error}</div>;
-  if (!data) return <div className="notice">Loading suggestions…</div>;
+  const setFill = (sym, patch) => setFills((f) => ({ ...f, [sym]: { ...f[sym], ...patch } }));
 
-  const pdt = data.pdt;
+  const recordFills = async () => {
+    const trades = (signal?.alert?.trades ?? [])
+      .filter((t) => fills[t.symbol]?.on)
+      .map((t) => ({ symbol: t.symbol, side: t.side,
+                     quantity: Number(fills[t.symbol].quantity),
+                     price: Number(fills[t.symbol].price) }));
+    if (!trades.length) return;
+    if (trades.some((t) => !(t.quantity > 0) || !(t.price > 0))) {
+      setRecorded("Every selected fill needs shares and a price above zero.");
+      return;
+    }
+    setRecording(true);
+    setRecorded("");
+    try {
+      const res = await post("/api/trades/executed", {
+        trades, adjust_cash: true, executed_at: execDate || null,
+        // the ledger this form was filled against: a double submit or a stale
+        // tab books nothing (409) instead of the same fills twice
+        expected_version: signal?.ledger_version ?? null,
+        // whose orders these are: that alert's trades are then settled
+        alert_session: signal?.alert?.session ?? null });
+      // remounts the page with the recorded state; cash stops at $0, and
+      // what buys cost beyond it is owed until a sale recorded here pays it
+      onCashChange?.(res.cash, res.cash_owed);
+    } catch (err) {
+      // nothing was booked (all or nothing): keep the edits so the row can be fixed
+      setRecorded(err.message.includes("recorded since")
+        ? "Fills were recorded since this page loaded — nothing was booked. " +
+          "Check the ledger (reloaded below) before recording again."
+        : err.message);
+      if (err.message.includes("recorded since")) load();
+    } finally {
+      setRecording(false);
+    }
+  };
+
+  if (error) return <div className="error">{error}</div>;
+  if (signal === undefined) return <div className="notice">Loading the latest signal…</div>;
+
+  const pdt = preview?.pdt;
+  const actionable = ["rebalance", "urgent"].includes(signal?.kind) &&
+    (signal?.trades ?? []).length > 0;
+  const alert = signal?.alert;
+  const orders = alert?.trades ?? [];
+  // the last alert's orders: until fills are recorded (then only while it's
+  // still the newest signal, to show what was booked)
+  const showOrders = orders.length > 0 && (!alert.recorded || alert.session === signal.session);
+  const selected = orders.filter((t) => fills[t.symbol]?.on).length;
 
   return (
     <>
       <section>
+        <h2>What to do</h2>
+        {!signal ? (
+          <div className="notice">
+            No signal yet — the first one is computed after the next close.
+          </div>
+        ) : (
+          <>
+            <span className={`pill ${actionable ? "buy" : "retired"}`} style={{ fontSize: 14 }}>
+              {KIND_LABEL[signal.kind] ?? signal.kind.toUpperCase()}
+            </span>
+            <div className="sub" style={{ marginTop: 8 }}>
+              From the {signal.session} close
+              {signal.generated_at && ` (computed ${fmtDateTime(signal.generated_at)})`}
+              {EMAIL_NOTE[signal.email] ?? (actionable ? EMAIL_NOTE.none : ".")}
+              {signal.smart_rule && ` Smart rule: ${signed(signal.smart_rule.expected_gain_bps)} bps ` +
+                `expected over ${signal.smart_rule.horizon_days} days vs ` +
+                `${signal.smart_rule.cost_bps} bps cost.`}
+            </div>
+            {(signal.notes ?? []).map((n, i) => <div key={i} className="sub">{n}</div>)}
+          </>
+        )}
+      </section>
+
+      {showOrders && (
+        <section>
+          <h2>Orders from the {alert.session} alert</h2>
+          {/* what became of their email, unless the signal above says it: an
+              older session's, one a recompute changed (it keeps these), or
+              one a recompute found nothing to do for (its line says no email) */}
+          {(alert.session !== signal.session || alert.email !== signal.email ||
+            !actionable) && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              From the {alert.session} close{EMAIL_NOTE[alert.email] ?? EMAIL_NOTE.none} They
+              were for the next session: record what you actually executed.
+            </div>
+          )}
+          {alert.recorded && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Fills after this alert are already in the ledger — nothing is pre-selected.
+            </div>
+          )}
+          {!alert.recorded && alert.late && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              These orders came too late to place — nothing is pre-selected.
+            </div>
+          )}
+          {!alert.recorded && alert.synced_after && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Your brokerage sync after the {alert.execution_date} close already shows what
+              you hold — nothing is pre-selected.
+            </div>
+          )}
+          {!alert.recorded && alert.auto_record && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Auto-record will book these at the {alert.execution_date} closes, so nothing
+              is pre-selected. Record them here only to use your own fill prices (auto-record
+              then leaves them to you).
+            </div>
+          )}
+          <FillTable trades={orders} fills={fills} setFill={setFill} />
+          <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14 }}>
+            <label className="sub">
+              filled on{" "}
+              <input type="date" value={execDate} onChange={(e) => setExecDate(e.target.value)} />
+            </label>
+            <button className="primary" disabled={!selected || recording} onClick={recordFills}>
+              {recording ? "Recording…" : `Record ${selected} as executed`}
+            </button>
+            <span className="sub">
+              Sells are listed first — their proceeds fund the buys. Adjust shares and price
+              to your actual fills; cash updates automatically.
+            </span>
+          </div>
+          {recorded && <div className="sub" style={{ marginTop: 8 }}>{recorded}</div>}
+        </section>
+      )}
+
+      {preview && (
+        <section>
+          <h2>Preview: current optimizer output</h2>
+          <div className="sub" style={{ marginBottom: 8 }}>
+            Not a scheduled trade. Orders are due only on decision days or a regime trigger,
+            when an alert is sent; this shows where today's estimates would point
+            ({preview.action}). Strategy capital {fmtUsd(preview.capital)} (cash{" "}
+            {fmtUsd(preview.cash)}).
+          </div>
+          {preview.unmanaged.length > 0 && (
+            <div className="sub">
+              Outside the strategy: {preview.unmanaged.map((u) => u.symbol).join(", ")} — not
+              part of the optimized universe, so excluded from sizing and never auto-traded.
+            </div>
+          )}
+          {preview.trades.length === 0 ? (
+            <div className="notice">The portfolio is within tolerance of target.</div>
+          ) : (
+            <table>
+              <thead>
+                <tr><th>Side</th><th>Symbol</th><th className="num">Amount</th>
+                  <th className="num">Now → target</th></tr>
+              </thead>
+              <tbody>
+                {preview.trades.map((t) => (
+                  <tr key={t.symbol}>
+                    <td><span className={`pill ${t.side}`}>{t.side}</span></td>
+                    <td><strong>{t.symbol}</strong></td>
+                    <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
+                    <td className="num muted">
+                      {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      )}
+
+      <Alerts onRecomputed={load} onCashSaved={onCashSaved} />
+
+      {pdt && (<section>
         <h2>Pattern day trade budget</h2>
         <div className="stat-row">
           <div className="stat">
@@ -44,61 +491,7 @@ export default function Execution({ cash }) {
             ))}
           </div>
         )}
-      </section>
-
-      {data.smart_rule && (
-        <section>
-          <h2>Smart trading rule</h2>
-          <span
-            className={`pill ${data.smart_rule.verdict === "rebalance" ? "buy" : "retired"}`}
-            style={{ fontSize: 14 }}
-          >
-            {data.smart_rule.verdict.toUpperCase()}
-          </span>
-          <div className="sub" style={{ marginTop: 8 }}>
-            expected gain {data.smart_rule.expected_gain_bps} bps over{" "}
-            {data.smart_rule.horizon_days} days vs cost {data.smart_rule.cost_bps} bps
-            {" → net "}{data.smart_rule.net_benefit_bps} bps
-            {!data.smart_rule.enabled && " (advisory — trade_rule is set to band)"}
-          </div>
-        </section>
-      )}
-
-      <section>
-        <h2>Suggested trades</h2>
-        {data.trades.length === 0 ? (
-          <div className="notice">
-            Nothing outside the no-trade band — the portfolio is within tolerance of target.
-          </div>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Side</th><th>Symbol</th><th className="num">Amount</th>
-                <th className="num">Shares</th><th className="num">Now → target</th>
-                <th className="num">∂Sharpe/∂w</th><th>PDT</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.trades.map((t) => (
-                <tr key={t.symbol} style={{ opacity: t.pdt.allowed ? 1 : 0.45 }}>
-                  <td><span className={`pill ${t.side}`}>{t.side}</span></td>
-                  <td><strong>{t.symbol}</strong></td>
-                  <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
-                  <td className="num">{fmtNum(t.quantity, 4)}</td>
-                  <td className="num muted">
-                    {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
-                  </td>
-                  <td className="num">{fmtNum(t.marginal_sharpe, 3)}</td>
-                  <td className="muted" style={{ maxWidth: 230 }}>
-                    {t.pdt.is_day_trade ? t.pdt.reason : "—"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </section>
+      </section>)}
 
       <section>
         <h2>Execution tactic</h2>

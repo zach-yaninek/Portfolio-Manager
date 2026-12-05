@@ -13,6 +13,8 @@ this via `forecast_fn` once forecasters.ipynb artifacts exist.
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ProcessPoolExecutor
 from typing import Callable
 
 import numpy as np
@@ -26,7 +28,7 @@ from core.estimates import (
     regime_covariance,
 )
 from core.optimize import apply_market_blend, max_return_target_vol, max_sharpe_long_only
-from core.regimes import AssetRegimeModel
+from core.regimes.vintages import stitched_probs
 
 
 def stitched_online_probs(
@@ -35,23 +37,23 @@ def stitched_online_probs(
     cfg: StrategyConfig,
     min_history: int = 750,
 ) -> pd.DataFrame:
-    """Causal regime-probability path under periodic refits."""
-    pieces = []
-    boundaries = list(refit_dates) + [returns.index[-1] + pd.Timedelta(days=1)]
-    for start, end in zip(boundaries[:-1], boundaries[1:]):
-        train = returns.loc[: start - pd.Timedelta(days=1)]
-        if len(train) < min_history:
-            continue
-        model = AssetRegimeModel(
-            jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives
-        ).fit(train)
-        probs = model.regime_probabilities(
-            returns.loc[: end - pd.Timedelta(days=1)], online=True
-        )
-        pieces.append(probs.loc[start:])
-    if not pieces:
+    """Causal regime-probability path under periodic refits.
+
+    One implementation for backtest and live (core.regimes.vintages): live
+    inference stitches the same vintages from its on-disk store.
+    """
+    probs = stitched_probs(returns, refit_dates, cfg, min_history)
+    if probs is None:
         raise ValueError("insufficient history before the first refit date")
-    return pd.concat(pieces)
+    return probs
+
+
+def _stitched_or_none(args):
+    returns, refit_dates, cfg, min_history = args
+    try:
+        return stitched_online_probs(returns, refit_dates, cfg, min_history)
+    except ValueError:  # not enough history before any refit date
+        return None
 
 
 def precompute_regime_paths(
@@ -60,22 +62,33 @@ def precompute_regime_paths(
     cfg: StrategyConfig,
     refit_freq: str = "YS",
     min_history: int = 750,
+    n_jobs: int = 1,
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     """(market_probs, asset_probs) — the expensive part of the pipeline.
 
     Compute once and share across backtest parameter sweeps: regime paths
     depend only on the jump-model settings, not on optimizer/engine knobs
     (weight cap, no-trade band, trigger threshold, costs).
+
+    n_jobs > 1 fits assets in parallel processes (-1 = all cores); each
+    asset's path is independent, so results are identical to n_jobs=1.
+    Scripts using it need the usual ``if __name__ == "__main__":`` guard.
     """
     refit_dates = pd.date_range(
         market_returns.index[0], market_returns.index[-1], freq=refit_freq
     )
     market_probs = stitched_online_probs(market_returns, refit_dates, cfg, min_history)
-    asset_probs = {
-        sym: stitched_online_probs(asset_returns[sym].dropna(), refit_dates, cfg, min_history)
-        for sym in asset_returns.columns
-        if asset_returns[sym].dropna().shape[0] >= min_history
-    }
+    eligible = [sym for sym in asset_returns.columns
+                if asset_returns[sym].dropna().shape[0] >= min_history]
+    jobs = [(asset_returns[sym].dropna(), refit_dates, cfg, min_history) for sym in eligible]
+    workers = (os.cpu_count() or 1) if n_jobs == -1 else max(n_jobs, 1)
+    if workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(min(workers, len(jobs))) as pool:
+            paths = list(pool.map(_stitched_or_none, jobs))
+    else:
+        paths = [_stitched_or_none(job) for job in jobs]
+    asset_probs = {sym: path for sym, path in zip(eligible, paths, strict=True)
+                   if path is not None}
     return market_probs, asset_probs
 
 
@@ -118,7 +131,8 @@ def make_regime_target_fn(
                 continue
             ret_path = asset_returns[sym].dropna().loc[:date]
             cond = regime_conditional_moments(
-                ret_path, path, cfg.ewma_halflife_days, cfg.mean_shrinkage
+                ret_path, path, cfg.ewma_halflife_days, cfg.mean_shrinkage,
+                cfg.mean_halflife_days, cfg.regime_lag_days,
             )
             if forecast_fn is not None:
                 p_bear = forecast_fn(date, path)
@@ -132,7 +146,7 @@ def make_regime_target_fn(
         dominant = mkt_path.iloc[-1].idxmax()
         corr = regime_corr_matrix(
             asset_returns[symbols].loc[:date],
-            mkt_path[dominant],
+            mkt_path[dominant].shift(cfg.regime_lag_days),
             cfg.ewma_halflife_days,
             cfg.corr_shrinkage,
         )

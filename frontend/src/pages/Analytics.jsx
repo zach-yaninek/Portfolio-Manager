@@ -15,7 +15,7 @@ function BearBar({ p }) {
   );
 }
 
-export default function Analytics({ cash, regimes }) {
+export default function Analytics({ regimes }) {
   const [optimal, setOptimal] = useState(null);
   const [risk, setRisk] = useState(null);
   const [universe, setUniverse] = useState([]);
@@ -25,9 +25,9 @@ export default function Analytics({ cash, regimes }) {
 
   const load = useCallback(() => {
     get("/api/optimal").then(setOptimal).catch((e) => setError(e.message));
-    get(`/api/risk?cash=${cash || 0}`).then(setRisk).catch(() => setRisk(null));
+    get("/api/risk").then(setRisk).catch(() => setRisk(null));
     get("/api/universe").then(setUniverse).catch(() => setUniverse([]));
-  }, [cash]);
+  }, []);
 
   useEffect(load, [load]);
 
@@ -54,7 +54,7 @@ export default function Analytics({ cash, regimes }) {
           <thead>
             <tr>
               <th>Symbol</th><th>Status</th><th>P(bear) now</th>
-              <th>P(bear) next week</th><th>Source</th>
+              <th>P(bear) used by optimizer</th><th>GBT forecast (info)</th>
             </tr>
           </thead>
           <tbody>
@@ -63,8 +63,11 @@ export default function Analytics({ cash, regimes }) {
                 <td><strong>{a.symbol}</strong> <span className="muted">{a.category}</span></td>
                 <td><span className={`pill ${a.status}`}>{a.status}</span></td>
                 <td style={{ width: 180 }}><BearBar p={a.p_bear} /></td>
-                <td style={{ width: 180 }}><BearBar p={a.p_bear_forecast} /></td>
-                <td className="muted">{a.forecast_source ?? "—"}</td>
+                <td style={{ width: 180 }}>
+                  <BearBar p={a.p_bear_forecast} />
+                  <span className="muted" style={{ fontSize: 11 }}>{a.forecast_source ?? ""}</span>
+                </td>
+                <td style={{ width: 160 }}><BearBar p={a.p_bear_gbt} /></td>
               </tr>
             ))}
           </tbody>

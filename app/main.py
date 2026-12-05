@@ -1,7 +1,12 @@
-"""FastAPI backend. Run: uvicorn app.main:app --reload
+"""FastAPI backend + the built dashboard, in one process.
 
-The daily/weekly jobs run by default; set PFM_SCHEDULER=0 to disable them
-(e.g. dev servers that shouldn't surprise-fit or hit Yahoo).
+Run: ``pfm serve`` (or ``uvicorn app.main:app``) and open http://localhost:8000.
+When ``frontend/dist`` exists (``pfm build``) the React app is served from
+the same origin, so no separate ``npm run dev`` is needed; the Vite dev server
+still works for frontend development (it proxies /api here).
+
+The daily/weekly jobs and email alerts run by default; set PFM_SCHEDULER=0 to
+disable them (e.g. dev servers that shouldn't surprise-fit or hit Yahoo).
 """
 
 from __future__ import annotations
@@ -10,20 +15,43 @@ import io
 import os
 import threading
 from contextlib import asynccontextmanager
+from datetime import date
+from urllib.parse import urlsplit
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from core import __version__
-from core.config import MODELS_DIR
-from core.data import fetch_history
-from core.regimes import AssetRegimeModel
-
-from app.jobs import make_scheduler
+from app import notify
+from app.jobs import (
+    alert_late,
+    alert_prefs,
+    catch_up,
+    email_now,
+    execution_deadline,
+    held_back,
+    make_scheduler,
+    open_holds,
+    record_as_executed,
+    resolved_key,
+    run_daily,
+    run_weekly_refit,
+    settling_keys,
+    standing,
+)
 from app.services import Services
+from app.state import load_state
+from core import __version__
+from core.calendar import next_trading_day
+from core.config import MODELS_DIR, PROJECT_ROOT
+from core.data import fetch_history
+from core.portfolio import robinhood
+from core.portfolio.ledger import LedgerChanged
+
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -39,17 +67,19 @@ services = Services()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app_: FastAPI):
     scheduler = None
+    app_.state.scheduler = None
     if os.environ.get("PFM_SCHEDULER", "1") != "0":
         scheduler = make_scheduler(services)
         scheduler.start()
-        # The scheduler only fires while the app is running; a missed daily run
-        # (4:35pm ET) is never replayed. Pull fresh data on startup when the
-        # cache is behind, in the background so a slow Yahoo call can't block
-        # readiness. Same PFM_SCHEDULER gate: dev servers shouldn't hit Yahoo.
-        threading.Thread(target=services.refresh_if_stale,
-                         name="startup-refresh", daemon=True).start()
+        app_.state.scheduler = scheduler
+        # Cron fires are never replayed after the app was closed or the Mac
+        # slept, so catch up at startup: refresh + alert for any completed
+        # session not yet processed. Background thread so a slow Yahoo call
+        # can't block readiness. Same PFM_SCHEDULER gate.
+        threading.Thread(target=catch_up, args=(services,),
+                         name="startup-catch-up", daemon=True).start()
     yield
     if scheduler:
         scheduler.shutdown(wait=False)
@@ -63,6 +93,26 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# The service runs permanently in the background, reachable by any web page the
+# user visits. Refuse (a) foreign Host headers — DNS-rebinding pages reading
+# local data — and (b) state-changing requests from foreign origins (CSRF: a
+# page firing POST /api/jobs/daily or /api/holdings/sync). CLI/curl requests
+# carry no Origin and pass. PFM_ALLOWED_HOSTS widens (a) for LAN serving.
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"} | {
+    h.strip() for h in os.environ.get("PFM_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+
+@app.middleware("http")
+async def local_only(request, call_next):
+    host = urlsplit(f"//{request.headers.get('host', '')}").hostname
+    if host and host not in LOCAL_HOSTS:
+        return JSONResponse({"detail": f"host {host!r} not allowed"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).hostname not in LOCAL_HOSTS:
+            return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+    return await call_next(request)
 
 
 class TradeIn(BaseModel):
@@ -83,16 +133,70 @@ class StatusIn(BaseModel):
     status: str = Field(pattern="^(active|provisional|retired|insufficient-history)$")
 
 
+class SettingsIn(BaseModel):
+    cash: float | None = Field(default=None, ge=0)
+    email_enabled: bool | None = None
+    email_checkin: bool | None = None
+    email_regime_changes: bool | None = None
+    auto_record_fills: bool | None = None
+
+
+class ExecutedTrade(BaseModel):
+    symbol: str
+    side: str = Field(pattern="^(buy|sell)$")
+    quantity: float = Field(gt=0)
+    price: float = Field(gt=0)
+
+
+class ExecutedIn(BaseModel):
+    trades: list[ExecutedTrade]
+    executed_at: str | None = None
+    adjust_cash: bool = True
+    # the ledger version the form was filled against: a stale tab, a double
+    # click or a retried request then can't book the same fills twice
+    expected_version: int | None = None
+    # the alert whose orders these are: its trades are then settled (the
+    # legs recorded were made, the rest weren't) — if nothing else changed
+    # the ledger since the alert, moving no cash (jobs._recorded)
+    alert_session: str | None = None
+
+
+class ConfirmIn(BaseModel):
+    hold_id: str      # the hold the page showed: a stale tab can't settle another
+    # the cash your brokerage shows: fills entered on the Portfolio page or
+    # imported moved none, so the ledger's may be out of date
+    cash: float = Field(ge=0)
+    # the ledger the page showed (/api/alerts/status): "nothing more to
+    # record" is said of it, so a fill or cash change since settles nothing
+    expected_version: int | None = None
+    expected_cash: float | None = None
+
+
+class SyncIn(BaseModel):
+    holdings: dict[str, float]          # complete brokerage snapshot: symbol -> shares
+    cash: float | None = Field(default=None, ge=0)
+
+
 @app.get("/api/health")
 def health():
     uni = services.universe()
     return {
         "version": __version__,
         "universe_size": int(len(uni)),
-        "fitted_cjms": len(list(MODELS_DIR.glob("*_cjm.joblib"))),
+        "vintage_series": len([d for d in (MODELS_DIR / "vintages").glob("*") if d.is_dir()])
+        if (MODELS_DIR / "vintages").exists() else 0,
         "fitted_forecasters": len(list(MODELS_DIR.glob("*_gbt.joblib"))),
-        "market_model": (MODELS_DIR / "market_cjm.joblib").exists(),
+        "models_ready": _models_ready(),
     }
+
+
+def _models_ready() -> bool | None:
+    """Health must answer whatever state the models are in (the app launcher
+    and `pfm status` read it to decide whether the server is up)."""
+    try:
+        return services.models_ready()
+    except Exception:  # noqa: BLE001 — health must answer whatever is broken
+        return None
 
 
 @app.get("/api/prices/status")
@@ -110,7 +214,7 @@ def refresh_prices():
 
 
 @app.get("/api/portfolio")
-def portfolio(cash: float = 0.0):
+def portfolio(cash: float | None = Query(None, ge=0)):
     return services.portfolio_summary(cash)
 
 
@@ -128,6 +232,20 @@ def record_trade(trade: TradeIn):
 @app.post("/api/trades/import")
 async def import_trades(file: UploadFile):
     raw = await file.read()
+    if robinhood.looks_like_activity_csv(raw):
+        # Robinhood's activity export is the record for the dates it covers:
+        # app-recorded trades in that range (manual, suggested, auto, sync)
+        # are replaced, so overlapping re-imports never double count
+        try:
+            trades, summary = robinhood.parse_activity(raw)
+            if trades.empty:
+                raise ValueError("no Buy/Sell rows found in the file")
+            res = services.ledger.replace_trades(trades, summary["start"], summary["end"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        services.invalidate()
+        return {"format": "robinhood", "imported": res["added"], "replaced": res["replaced"],
+                **summary}
     try:
         frame = (pd.read_csv(io.BytesIO(raw)) if (file.filename or "").endswith(".csv")
                  else pd.read_excel(io.BytesIO(raw)))
@@ -154,7 +272,7 @@ def optimal():
 
 
 @app.get("/api/risk")
-def risk(cash: float = 0.0):
+def risk(cash: float | None = Query(None, ge=0)):
     result = services.risk(cash)
     if result is None:
         raise HTTPException(409, "no fitted models — run the notebooks or weekly refit")
@@ -191,8 +309,259 @@ def download_covariance():
 
 
 @app.get("/api/suggestions")
-def suggestions(cash: float = 0.0):
+def suggestions(cash: float | None = Query(None, ge=0)):
     return services.suggestions(cash)
+
+
+@app.post("/api/trades/executed")
+def record_executed(body: ExecutedIn):
+    """Record fills of suggested trades in one go (sells first so FIFO and the
+    open-position check see the right state) and move cash accordingly."""
+    when = body.executed_at or str(pd.Timestamp.now(tz="America/New_York").date())
+    ordered = sorted(body.trades, key=lambda t: t.side != "sell")
+    delta = (sum(t.quantity * t.price * (1 if t.side == "sell" else -1) for t in ordered)
+             if body.adjust_cash else None)
+    try:  # all or nothing, cash moved (and the alert marked) in the same transaction
+        ids = record_as_executed(
+            services.ledger, [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
+            alert=body.alert_session, cash_delta=delta, expected_version=body.expected_version)
+    except LedgerChanged as exc:      # cash too (CashChanged): it moved as this ran
+        raise HTTPException(409, f"nothing was recorded: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(422, f"nothing was recorded: {exc}") from exc
+    finally:
+        services.invalidate()
+    # cash never goes below $0: what buys cost beyond it is owed until a sale
+    # recorded with its cash pays it, or you set your cash (the page says so)
+    return {"recorded": len(ids), "cash": services.cash(),
+            "cash_owed": services.ledger.cash_owed}
+
+
+@app.post("/api/holdings/sync")
+def sync_holdings(body: SyncIn):
+    """Make the ledger match a brokerage snapshot (e.g. the Robinhood app):
+    records buy/sell adjustments at the latest close and sets cash, in one
+    transaction (a fill recorded meanwhile can't be overwritten)."""
+    today = str(pd.Timestamp.now(tz="America/New_York").date())
+    prices = services.latest_prices()
+    wanted = {s.upper() for s in body.holdings}
+    missing = sorted(s for s in wanted if pd.isna(prices.get(s)))
+    if missing:  # new symbols: pull their prices first
+        services.refresh_prices(extra=missing)
+        prices = services.latest_prices()
+    try:
+        made = services.ledger.sync_positions(
+            body.holdings, {k: float(v) for k, v in prices.dropna().items()}, today,
+            cash=body.cash)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    services.invalidate()
+    return {"adjustments": made, "cash": services.cash()}
+
+
+# ------------------------------------------------------- settings & alerts
+
+
+def _settings() -> dict:
+    prefs = alert_prefs(services)
+    return {"cash": services.cash(), "cash_owed": services.ledger.cash_owed, **prefs,
+            # an explicit 0 is a value; only a never-set cash invites the
+            # browser's one-time migration of its old local value
+            "cash_set": services.ledger.get_setting("cash") is not None,
+            "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1"}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _settings()
+
+
+@app.put("/api/settings")
+def put_settings(body: SettingsIn):
+    if body.cash is not None:
+        services.ledger.set_cash(body.cash)        # an edit: last writer wins
+    for key in ("email_enabled", "email_checkin", "email_regime_changes", "auto_record_fills"):
+        value = getattr(body, key)
+        if value is not None:
+            services.ledger.set_setting(key, "1" if value else "0")
+    services.invalidate()
+    return _settings()
+
+
+def _next_runs() -> dict:
+    scheduler = getattr(app.state, "scheduler", None)
+    if scheduler is None:
+        return {}
+    return {job.id: (job.next_run_time.isoformat(timespec="minutes")
+                     if job.next_run_time else None)
+            for job in scheduler.get_jobs()}
+
+
+@app.get("/api/alerts/status")
+def alerts_status():
+    # the version first: a fill recorded after this read makes the version
+    # this response hands "Nothing more to record" stale (409)
+    version = services.ledger.trades_version()
+    state = load_state()
+    report = state.get("last_report") or {}
+    # as it stands now, not as the last run left it: a hold settled since is
+    # gone, with its queued email, and a wait for auto-record that nothing
+    # waits for any more is no error
+    now = standing(services, state)
+    holds = now["holds"]
+    return {
+        "email": notify.config_summary(),
+        "prefs": alert_prefs(services),
+        "scheduler_running": getattr(app.state, "scheduler", None) is not None,
+        "next_runs": _next_runs(),
+        "last_processed_session": state.get("last_processed_session"),
+        "last_email": state.get("last_email"),
+        "pending_email": bool(now["pending_email"]),
+        # ...and what the email in the retry queue is: retrying, or withdrawn
+        # or expired (the next run drops it unsent)
+        "queued_email": now["queued_email"],
+        "last_error": now["last_error"],
+        "last_refit_at": state.get("last_refit_at"),
+        "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
+        "last_auto_record": state.get("last_auto_record"),
+        # an alert's trades are unknown: no new orders until you settle it
+        "needs_reconciliation": {"holds": holds} if holds else None,
+        # what the next run will find holds new orders back (pfm daily --show)
+        "held_back": now["held_back"],
+        "cash": services.cash(),        # shown beside the cash a hold is settled with
+        "ledger_version": version,      # ...and, with it, what settling it is said of
+        # every batch the latest auto-record pass settled or kept waiting
+        # (not one waiting for fills recorded or synced since)
+        "auto_record_log": now["auto_record_log"],
+        "last_report": {k: report.get(k) for k in
+                        ("session", "kind", "action", "market", "generated_at")}
+        if report else None,
+    }
+
+
+_SETTLED_ALREADY = ("that alert's trades are already settled, or it isn't the one on hold: "
+                    "reload the page")
+
+
+@app.post("/api/holdings/confirm")
+def confirm_holdings(body: ConfirmIn):
+    """Nothing more to record for the alert this hold is for: the ledger
+    already shows what you did (you didn't make its trades, or you entered
+    the ones you made), and your cash is what your brokerage shows — set in
+    the same transaction — so orders may be sized from both again.
+
+    One conditional transaction: that the hold is still open, and the trades
+    and cash it is settled against, are checked again inside the write
+    (Ledger.set_cash) — the ones the page showed, else the ones read here
+    before the hold was checked. A confirmation, sync, fill or cash edit
+    landing meanwhile settles nothing (409) rather than being overwritten."""
+    version, cash = services.ledger.trades_version(), services.cash()
+    watched = {key: services.ledger.get_setting(key) for key in settling_keys(body.hold_id)}
+    if body.hold_id not in {h["id"] for h in open_holds(services, load_state())}:
+        raise HTTPException(409, _SETTLED_ALREADY)
+    try:
+        services.ledger.set_cash(
+            body.cash, settings={resolved_key(body.hold_id): "nothing more to record"},
+            expected_version=version if body.expected_version is None else body.expected_version,
+            expected_cash=cash if body.expected_cash is None else body.expected_cash,
+            expected_settings=watched)
+    except LedgerChanged as exc:      # cash too (CashChanged)
+        if body.hold_id not in {h["id"] for h in open_holds(services, load_state())}:
+            raise HTTPException(409, _SETTLED_ALREADY) from exc
+        raise HTTPException(409, "nothing was settled: trades or cash changed since the page "
+                                 "showed them (another tab, a sync or the scheduled job): "
+                                 "reload the page, check that the ledger shows what you did, "
+                                 "and settle it again") from exc
+    finally:
+        services.invalidate()
+    return {"confirmed": body.hold_id, "cash": services.cash()}
+
+
+@app.post("/api/alerts/test")
+def alerts_test():
+    if not notify.configured():
+        raise HTTPException(409, "email alerts are not configured — run `pfm email setup`")
+    try:
+        notify.send_email("[PFM] Test alert",
+                          "Email alerts from your portfolio manager are working.")
+    except Exception as exc:
+        raise HTTPException(502, f"send failed: {exc}") from exc
+    return {"sent": True, **notify.config_summary()}
+
+
+@app.get("/api/signals/latest")
+def latest_signal():
+    """The saved signal — what the alert said — plus whether fills have been
+    recorded since (any trade entered after the signal was computed, or dated
+    after its session) or a brokerage sync after the session its orders were
+    for closed shows what was traded, and whether its email went out (or is
+    queued; a trade alert queued whose orders you acted on since is
+    withdrawn, one past their deadline expired: the next run drops it,
+    jobs.email_now)."""
+    # the version first: a fill recorded after this read makes the version this
+    # response hands the form stale (409), whatever the status below says
+    current = services.ledger.trades_version()
+    state = load_state()
+    report = state.get("last_report")
+    if not report:
+        return report
+    meta = state.get("last_report_meta") or {
+        "ledger_version": state.get("last_report_ledger_version")}  # older state files
+    report = {**report, "email": email_now(services, state, "last_report_meta"),
+              "recorded": _recorded_since(report["session"], meta.get("ledger_version"),
+                                          current)}
+    alert = state.get("last_alert")
+    armed = {b["alert_session"]
+             for b in [state.get("pending_fills"), *state.get("queued_fills", [])] if b}
+    auto_on = services.ledger.get_setting("auto_record_fills", "0") == "1"
+    if alert:  # the last emailed orders, until recorded or replaced by a newer alert
+        session = alert["report"]["session"]
+        # ...not auto-record's to book once the next run will hold instead
+        # (held_back: the Execution page says so beside them)
+        held = held_back(services, state) if auto_on and session in armed else None
+        if (held or {}).get("status") == "would_hold" and held["alert_session"] == session:
+            armed.discard(session)
+        # a complete brokerage snapshot synced after the session its orders were
+        # for closed shows what was traded: the run stands down for them, and
+        # they aren't offered to record (nothing looks recorded if it adjusted
+        # nothing: you didn't trade)
+        synced = services.ledger.holdings_synced_at()
+        synced_after = synced is not None and synced >= execution_deadline(session)
+        report["alert"] = {**alert["report"], "email": email_now(services, state, "last_alert"),
+                           "recorded": _recorded_since(session, alert.get("ledger_version"),
+                                                       current),
+                           # the session its orders were for: the fills' date
+                           "execution_date": next_trading_day(
+                               date.fromisoformat(session)).isoformat(),
+                           # auto-record will book these at that session's closes
+                           "auto_record": auto_on and session in armed and not synced_after,
+                           "synced_after": synced_after,
+                           # never on the page in their window (built, or put
+                           # there by a recompute, after it): too late to place,
+                           # email or not
+                           "late": alert_late(alert)}
+    # what a fill form is filled against (Record as executed sends it back)
+    report["ledger_version"] = current
+    return report
+
+
+def _recorded_since(session: str, version: int | None, current: int) -> bool:
+    """Anything recorded since the signal was computed (its ledger version
+    says; a sync dated today is a day after the session of an alert it
+    released). A signal saved before versions: any trade dated after it."""
+    if version is not None:
+        return current != version
+    return bool(services.ledger.has_trades_after(session))
+
+
+@app.post("/api/jobs/daily")
+def job_daily(force: bool = False, send: bool = True):
+    return run_daily(services, force=force, send=send)
+
+
+@app.post("/api/jobs/refit")
+def job_refit():
+    return run_weekly_refit(services, force=True)
 
 
 @app.get("/api/tactic")
@@ -231,10 +600,10 @@ def add_asset(asset: AssetIn):
     services.ledger.add_asset(sym, asset.category, asset.proxy_symbol,
                               status="provisional")
     services.refresh_prices()
-    series = services._asset_series(sym)
-    AssetRegimeModel(jump_penalty=services.cfg.jump_penalty,
-                     halflives=services.cfg.feature_halflives) \
-        .fit(series).save(MODELS_DIR / f"{sym}_cjm.joblib")
+    # fit its walk-forward vintages in the background (tens of seconds); it
+    # stays provisional — out of the optimizer — until the refit job promotes it
+    threading.Thread(target=services.ensure_vintages, kwargs={"symbols": [sym], "n_jobs": 1},
+                     name=f"vintages-{sym}", daemon=True).start()
     warn = "under 10y of history — bear-regime estimates will be noisy" \
         if n_obs < 10 * 252 else None
     return {"symbol": sym, "status": "provisional", "observations": n_obs,
@@ -249,3 +618,16 @@ def set_status(symbol: str, body: StatusIn):
         raise HTTPException(409, str(exc)) from exc
     services.invalidate()
     return {"symbol": symbol.upper(), "status": body.status}
+
+
+# ---------------------------------------------------------------- frontend
+# Mounted last so every /api route above takes precedence.
+
+if FRONTEND_DIST.exists():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
+else:
+    @app.get("/", response_class=HTMLResponse)
+    def frontend_missing():
+        return ("<h3>Dashboard not built yet</h3><p>Run <code>pfm build</code> "
+                "(needs Node.js), then reload. The API is up: "
+                "<a href='/docs'>/docs</a>.</p>")

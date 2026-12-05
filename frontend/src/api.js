@@ -16,6 +16,13 @@ export const post = (path, body) =>
     body: JSON.stringify(body),
   }).then(handle);
 
+export const put = (path, body) =>
+  fetch(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).then(handle);
+
 export const upload = (path, file) => {
   const form = new FormData();
   form.append("file", file);

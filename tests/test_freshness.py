@@ -69,3 +69,14 @@ def test_refresh_prices_calls_update_with_universe_symbols(monkeypatch):
     s.refresh_prices()
     for indicator in s.indicator_symbols():
         assert indicator in captured["symbols"]
+
+
+def test_a_result_computed_across_a_refresh_is_not_cached(services):
+    """Re-verification: a dashboard computation that started before the daily
+    job's refresh stored its old-data result after the clear, and the alert
+    then used it."""
+    def computed_while_the_job_refreshed():
+        services.invalidate()            # the job's refresh lands mid-computation
+        return "old"
+    assert services._cached("optimal", computed_while_the_job_refreshed) == "old"
+    assert services._cached("optimal", lambda: "new") == "new"

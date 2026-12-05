@@ -88,3 +88,26 @@ def test_corr_matrix_and_covariance_assembly():
     assert cov.loc["X", "X"] == pytest.approx(0.01**2)
     assert cov.loc["X", "Y"] == pytest.approx(corr.loc["X", "Y"] * 0.01 * 0.02)
     assert np.all(np.linalg.eigvalsh(cov.to_numpy()) > -1e-12)
+
+
+def test_regime_lag_credits_switch_day_to_prior_regime():
+    idx = pd.bdate_range("2024-01-01", periods=6)
+    ret = pd.Series([0.01, 0.01, -0.05, -0.01, -0.01, -0.01], index=idx)
+    bear = pd.Series([0, 0, 1, 1, 1, 1], index=idx, dtype=float)
+    probs = pd.DataFrame({"bull": 1 - bear, "bear": bear})
+    same = regime_conditional_moments(ret, probs, 10_000, 0.0)
+    lag = regime_conditional_moments(ret, probs, 10_000, 0.0, regime_lag_days=1)
+    # same-day: the -5% crash day that triggered "bear" counts as bear
+    assert same.loc["bear", "mu"] == pytest.approx(-0.02, rel=1e-3)
+    # predictive: that day followed a bull close, so it is bull-regime evidence
+    assert lag.loc["bull", "mu"] == pytest.approx((0.01 - 0.05) / 2, rel=1e-3)
+    assert lag.loc["bear", "mu"] == pytest.approx(-0.01, rel=1e-3)
+
+
+def test_mean_halflife_separates_mean_from_vol_decay(two_regime_data):
+    ret, probs = two_regime_data
+    short = regime_conditional_moments(ret, probs, 20, 0.0)
+    split = regime_conditional_moments(ret, probs, 20, 0.0, mean_halflife_days=10_000)
+    pd.testing.assert_series_equal(short["sigma"], split["sigma"])   # vols untouched
+    # the long mean halflife reaches back into the bull block for bull mu
+    assert split.loc["bull", "mu"] != pytest.approx(short.loc["bull", "mu"])
