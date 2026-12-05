@@ -3643,30 +3643,39 @@ def test_orders_read_late_only_if_the_page_never_offered_them_in_their_window(
 LATE_RECOMPUTE = "These orders were for Tue Nov 10, and came too late to place."
 
 
-@pytest.mark.parametrize("email", ["sent", "queued"])
+@pytest.mark.parametrize("email,times", [("sent", ("10:00", "10:05")),
+                                         ("queued", ("10:00", "10:05")),
+                                         ("sent", ("15:45", "15:50"))],
+                         ids=["sent", "queued", "sent, both after their window"])
 def test_a_recompute_back_to_the_emailed_orders_reads_as_their_email(outbox, monkeypatch,
-                                                                     email):
+                                                                     email, times):
     """Check of 066d733 (P3): Monday's alert emailed, or queued; Recompute
     signal now found other orders (the alert kept, as it should be), then
     Monday's own orders again. The signal said "recomputed after the alert:
     these orders were not emailed" over the very orders the email carried,
     and the Orders section below said they were. Orders equal to those of
     the alert on the page are its delivery, as the same orders twice are:
-    they read as its email does, and a retry that lands later updates both."""
+    they read as its email does, and a retry that lands later updates both.
+    After their window, the other orders came too late to place; Monday's,
+    put back, were offered in it: not late, and still the email's."""
     svc = _real_ledger_services(auto=False)
     if email == "queued":
         _failing_then(monkeypatch, outbox, fail_times=99)
     assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["kind"] == "rebalance"
     client = _client(monkeypatch, svc)
     real_now = jobs._now
-    for at, orders in [("10:00", B), ("10:05", A)]:
+    for at, orders in zip(times, (B, A)):
         _optimizer_finds(svc, orders)
         when = et(f"2026-11-10 {at}")
         monkeypatch.setattr(jobs, "_now", lambda now=None, when=when: real_now(now or when))
         assert client.post("/api/jobs/daily?force=true", json={}).json()["status"] == "processed"
         page = client.get("/api/signals/latest").json()
         assert page["alert"]["email"] == email, at                     # the alert kept
+        assert page["alert"]["late"] is False, at                      # offered in time
         assert page["email"] == (email if orders == A else "recomputed"), at
+        late = at > "15:30" and orders == B
+        assert [n for n in page["notes"] if "too late" in n] == (
+            [LATE_RECOMPUTE] if late else []), at
     if email == "queued":
         _failing_then(monkeypatch, outbox, fail_times=0)                # SMTP back
         jobs.run_daily(svc, now=et("2026-11-10 10:30"))

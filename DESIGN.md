@@ -740,9 +740,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   it again (orders it computes after their window read too late to place unless the
   page offered those very orders in it: the signal says so, and none are
   pre-selected, however many recomputes follow. Orders it did offer then, put back by
-  a recompute, don't read late, though they read as recomputed and not emailed. A
-  recompute decides nothing new: the signal says the next close decides again only if
-  the run it repeats came too late itself);
+  a recompute, don't read late, and read as not emailed unless an email carried them
+  (see Alert policy below). A recompute decides nothing new: the signal says the
+  next close decides again only if the run it repeats came too late itself);
   if it finds a session nothing has processed yet, it processes it normally, alert
   included. A send-free run (`pfm daily --no-email`) over such a session is only a
   preview: nothing is marked processed, so the scheduled job still sends that
