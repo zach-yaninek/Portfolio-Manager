@@ -724,24 +724,25 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   a day the Mac slept through is still caught. A session processed too late for its
   orders to be placed (its close came in, or the Mac woke, after their deadline,
   below) counts as missed: it is shown (the Execution page says its orders came too
-  late, and pre-selects none of them; it judges an alert older code saved, which
-  doesn't say, by when it was computed), its orders are never sent, and — email or
-  not — it decides nothing; the next close decides in its place, the period still
-  due and the trigger looked for since the last close that decided. A late "hold"
-  still decides (it orders nothing), and so does an alert built in time whose email
-  then expired in the retry queue: its orders were on the page in time, and you may
-  have placed them. Whether to trade is the configured trade rule (smart rule ±
-  band), exactly as `run_backtest` applies it.
+  late, and pre-selects none of them; older code didn't always mark an alert so: one
+  it saved reads late if its note says so, or it was computed after their deadline),
+  its orders are never sent, and — email or not — it decides nothing; the next close
+  decides in its place, the period still due and the trigger looked for since the
+  last close that decided. A late "hold" still decides (it orders nothing), and so
+  does an alert built in time whose email then expired in the retry queue: its orders
+  were on the page in time, and you may have placed them. Whether to trade is the
+  configured trade rule (smart rule ± band), exactly as `run_backtest` applies it.
 - **Idempotent, sleep-proof jobs.** `run_daily` processes each session at most once
   (state file + inter-process `flock`), so the cron fire, the catch-up timer, app
   startup and a manual `pfm daily` can't double-alert. A laptop asleep at 16:35 gets
   the alert within 20 minutes of waking — typically before the next open. The
   dashboard's *Recompute signal now* recomputes a processed session without emailing
   it again (orders it computes after their window read too late to place unless the
-  page offered those very orders in it: the signal says so, without saying the next
-  close decides, and none are pre-selected, however many recomputes follow. Orders
-  it did offer then, put back by a recompute, don't read late, though they read as
-  recomputed and not emailed. The run it repeats still decided);
+  page offered those very orders in it: the signal says so, and none are
+  pre-selected, however many recomputes follow. Orders it did offer then, put back by
+  a recompute, don't read late, though they read as recomputed and not emailed. A
+  recompute decides nothing new: the signal says the next close decides again only if
+  the run it repeats came too late itself);
   if it finds a session nothing has processed yet, it processes it normally, alert
   included. A send-free run (`pfm daily --no-email`) over such a session is only a
   preview: nothing is marked processed, so the scheduled job still sends that
@@ -800,15 +801,18 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   could be sent — new or queued — is never sent. Nor is one waiting in the retry
   queue once you acted on its orders: Record as executed for its alert, or any trade
   recorded since they were computed (its ledger version says: a fill entered or
-  imported, a sync that adjusted shares), withdraws it — unsent and never armed,
-  paused or not, its decision standing — and the page and `pfm status` say it's
-  withdrawn at once. The run can't tell when that trade was recorded, so one recorded
-  past the orders' deadline, before the next run dropped the email as expired, withdraws
-  it too, and the page turns from expired to withdrawn: both unsent, neither booked
-  nor checked, nothing waiting for either. A cash edit withdraws nothing: it records
-  no trade the orders could repeat. Each email is
+  imported, a sync that adjusted shares; one the first email versions queued, which
+  carries none, a trade dated after its session), withdraws it — unsent and never
+  armed, paused or not, its decision standing — and the page and `pfm status` say
+  it's withdrawn at once. The run can't tell when that trade was recorded, so one
+  recorded past the orders' deadline, before the next run dropped the email as
+  expired, withdraws it too, and the page turns from expired to withdrawn: both
+  unsent, neither booked nor checked, nothing waiting for either. A cash edit
+  withdraws nothing: it records no trade the orders could repeat. Each email is
   tied to the report it carried by an id: a later recompute of the same session never
-  replaces the orders an email already carried, nor inherits its "sent".
+  replaces the orders an email already carried, and reads as that email only with the
+  very orders it carried (orders equal to the previous report's, or to the alert's on
+  the page, are the same delivery: a retry that lands later updates both).
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).

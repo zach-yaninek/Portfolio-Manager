@@ -378,8 +378,10 @@ export default function Execution({ onCashChange, onCashSaved }) {
         <section>
           <h2>Orders from the {alert.session} alert</h2>
           {/* what became of their email, unless the signal above says it: an
-              older session's, or one a recompute changed (it keeps these) */}
-          {(alert.session !== signal.session || alert.email !== signal.email) && (
+              older session's, one a recompute changed (it keeps these), or
+              one a recompute found nothing to do for (its line says no email) */}
+          {(alert.session !== signal.session || alert.email !== signal.email ||
+            !actionable) && (
             <div className="sub" style={{ marginBottom: 8 }}>
               From the {alert.session} close{EMAIL_NOTE[alert.email] ?? EMAIL_NOTE.none} They
               were for the next session: record what you actually executed.

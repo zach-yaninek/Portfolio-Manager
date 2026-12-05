@@ -120,15 +120,19 @@ def _as_kept(trades) -> list[list]:
 def alert_late(alert: dict) -> bool:
     """Whether the orders an alert put on the Execution page came too late to
     place (_run_daily judges it, and keeps it with them). Older code kept it
-    only if so, or not at all: an alert it saved reads late if it was
-    computed after its deadline (one a recompute then put back on the page,
-    offered in time before, included: nothing is pre-selected, but you can
-    still tick them)."""
+    only if so, or not at all: an alert it saved reads late if its own note
+    says its orders came too late to place — older code judged that by when
+    the alert was issued, after the build, and said so — or if it was
+    computed at or after its deadline (kept to the second; one a recompute
+    then put back on the page, offered in time before, included: nothing is
+    pre-selected, but you can still tick them)."""
     if "late" in alert:
         return bool(alert["late"])
     report = alert.get("report") or {}
+    if any("came too late to place" in note for note in report.get("notes") or []):
+        return True
     built = report.get("generated_at")      # (every saved alert has it)
-    return bool(built) and datetime.fromisoformat(built) > alert_deadline(
+    return bool(built) and datetime.fromisoformat(built) >= alert_deadline(
         report["session"], report.get("kind"))
 
 
@@ -250,10 +254,14 @@ def _acted_on(services: Services, message: dict) -> str | None:
     sync that adjusted shares. The same orders, placed, could repeat what
     you did. The Execution page still shows them, and says they weren't
     sent. A cash edit withdraws nothing: no trade moved (an alert already
-    sent isn't taken back for one either)."""
+    sent isn't taken back for one either). One the first email versions
+    queued carries no fills: its session says when it was computed, as for
+    one queued before ledger versions."""
     fills = message.get("fills")
     if not fills:
-        return None
+        if _priority(message) != 3 or not message.get("session"):
+            return None                    # not a trade alert: a check-in still goes
+        fills = {"alert_session": message["session"]}
     alert = fills["alert_session"]
     if services.ledger.get_setting(recorded_key(alert)):
         return "you recorded its orders"
@@ -1428,9 +1436,8 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     too_late = expired and (late or orders not in shown)
     if too_late:
         # too late to place — said with the orders (`pfm daily --show`), and
-        # if they decided nothing, that the next close decides (a recompute's
-        # after their window, the page never having offered them: the run
-        # it repeats decided)
+        # if they decided nothing, that the next close decides (a recompute
+        # decides nothing new: so only if the run it repeats came too late)
         nxt = next_trading_day(date.fromisoformat(report.session))
         report.notes.append(f"These orders were for {nxt:%a %b %-d}, and came too late to "
                             "place" + (": the next close decides again." if late else "."))
@@ -1439,19 +1446,24 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 "emailed": None, "report": report.to_dict()}
     emailed = None
     saved = report.to_dict()
+    issued = state.get("last_alert") or {}
+    email, inherited_id = None, None
     if recompute:
         # a recompute of a processed session is for the dashboard: its alert
         # (if any) already went out or is queued, so it never emails again.
-        # Same orders as before: same email status; different ones weren't sent.
-        before = state.get("last_report") or {}
-        same = (before.get("kind") == saved["kind"]
-                and _orders(before.get("trades")) == _orders(saved["trades"]))
-        email = (state.get("last_report_meta") or {}).get("email") if same else (
-            "recomputed" if report.actionable else None)
-        # same orders: the same delivery, so a retry that lands later updates both
-        inherited_id = (state.get("last_report_meta") or {}).get("id") if same else None
-    else:
-        email, inherited_id = None, None
+        # The same orders as the report before it, or as the alert on the
+        # page (kept, a recompute in between): the same delivery, so the same
+        # email status, and a retry that lands later updates both. Different
+        # ones weren't sent.
+        for before, meta in ((state.get("last_report"), state.get("last_report_meta")),
+                             (issued.get("report"), issued)):
+            if (before and before.get("session") == report.session
+                    and before.get("kind") == saved["kind"]
+                    and _orders(before.get("trades")) == _orders(saved["trades"])):
+                email, inherited_id = (meta or {}).get("email"), (meta or {}).get("id")
+                break
+        else:
+            email = "recomputed" if report.actionable else None
     state["last_processed_session"] = report.session
     state["last_context"] = prior
     if unissued:
@@ -1464,7 +1476,6 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     state["last_report"] = saved
     state["last_report_meta"] = {"ledger_version": version, "email": email, "id": report_id}
     state.pop("last_report_ledger_version", None)        # superseded by the meta
-    issued = state.get("last_alert") or {}
     keep_issued = (recompute and (issued.get("report") or {}).get("session") == report.session
                    and issued.get("email") in ("sent", "queued"))
     if report.actionable and not keep_issued:
@@ -1476,9 +1487,8 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                                # too late to place: not offered to record,
                                # email or not (paused) — the page never offered
                                # them in their window, however many recomputes
-                               # since (the run one repeats still decided: the
-                               # next close doesn't); a recompute back to
-                               # orders it did offer isn't
+                               # since; a recompute back to orders it did offer
+                               # isn't
                                "late": too_late}
         if not expired and orders not in shown:
             shown = [*shown, orders]

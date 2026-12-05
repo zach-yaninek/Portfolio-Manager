@@ -27,6 +27,9 @@ class FakeLedger:
     def last_trade_date(self):
         return self.last_trade
 
+    def has_trades_after(self, day):
+        return bool(self.last_trade and self.last_trade > day)
+
     def holdings_confirmations(self):
         return 0
 
