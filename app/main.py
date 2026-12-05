@@ -416,6 +416,9 @@ def alerts_status():
         "last_processed_session": state.get("last_processed_session"),
         "last_email": state.get("last_email"),
         "pending_email": bool(now["pending_email"]),
+        # ...and what the email in the retry queue is: retrying, or withdrawn
+        # or expired (the next run drops it unsent)
+        "queued_email": now["queued_email"],
         "last_error": now["last_error"],
         "last_refit_at": state.get("last_refit_at"),
         "auto_record_fills": services.ledger.get_setting("auto_record_fills", "0") == "1",
@@ -492,7 +495,8 @@ def latest_signal():
     after its session) or a brokerage sync after the session its orders were
     for closed shows what was traded, and whether its email went out (or is
     queued; a trade alert queued whose orders you acted on since is
-    withdrawn: the next run drops it, jobs.email_now)."""
+    withdrawn, one past their deadline expired: the next run drops it,
+    jobs.email_now)."""
     # the version first: a fill recorded after this read makes the version this
     # response hands the form stale (409), whatever the status below says
     current = services.ledger.trades_version()
@@ -530,7 +534,11 @@ def latest_signal():
                                date.fromisoformat(session)).isoformat(),
                            # auto-record will book these at that session's closes
                            "auto_record": auto_on and session in armed and not synced_after,
-                           "synced_after": synced_after}
+                           "synced_after": synced_after,
+                           # never on the page in their window (built, or put
+                           # there by a recompute, after it): too late to place,
+                           # email or not
+                           "late": bool(alert.get("late"))}
     # what a fill form is filled against (Record as executed sends it back)
     report["ledger_version"] = current
     return report

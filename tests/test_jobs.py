@@ -2731,13 +2731,96 @@ def test_queued_orders_you_acted_on_are_withdrawn_unsent(outbox, monkeypatch, ho
     svc.ledger.close()
 
 
+@pytest.mark.parametrize("first", ["you recorded", "a run came"])
+def test_orders_recorded_after_their_window_hold_nothing_whenever_the_run_comes(
+        outbox, monkeypatch, capsys, first):
+    """Check of the step (P2): a withdrawn alert was checked at its close,
+    so its buy recorded after the 15:30 deadline, the sale not yet ($690
+    owed), held new orders if no run came between the deadline and the
+    record — none if one did — and the page and `pfm status` turned from
+    expired to "withdrawn ... before it could go out", untrue by then. An
+    alert whose email never reached you in time is neither booked nor
+    checked, withdrawn or expired: nothing waits for what's owed, as with
+    auto-record off (the header shows it), and each says why truly."""
+    svc, client = _queued_during_an_outage(monkeypatch, outbox)
+    pfm = _pfm(monkeypatch, capsys, svc)
+    assert "(expired unsent: its orders expired" in pfm("2026-11-10 15:31", "status")
+    if first == "a run came":
+        jobs.run_daily(svc, now=et("2026-11-10 15:32"))                # drops it: expired
+    assert _record_from_the_page(client, [("SPY", "buy", 1.7, 700.0)]).status_code == 200
+    out = pfm("2026-11-10 15:35", "status")
+    email = client.get("/api/signals/latest").json()["alert"]["email"]
+    if first == "you recorded":         # the next run withdraws it, as both say now
+        assert email == "withdrawn"
+        assert (f"pending email    {REBALANCE_TUE} (withdrawn unsent: trades were "
+                "recorded since it was computed)") in out
+    else:
+        assert email == "expired" and "pending email" not in out
+    jobs.run_daily(svc, now=et("2026-11-10 15:40"))
+    st = load_state()
+    assert st["last_alert"]["email"] == email and "pending_fills" not in st
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["kind"] == "quiet"
+    assert outbox == [] and "needs_reconciliation" not in load_state()
+    assert svc.ledger.cash_owed == pytest.approx(690.0)            # the header shows it
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
+def test_queued_orders_past_their_window_arent_said_to_be_retried(outbox, monkeypatch,
+                                                                   capsys, up):
+    """Check of the round: a rebalance's queued email stops at the end of
+    the window it names (15:30), not the close — but until the next run
+    dropped it (up to 20 minutes later, the market still open) the page said
+    it was being retried, pre-selecting its orders, and `pfm status` said
+    "(retrying)". Past its deadline it reads expired at once, as the run
+    then stores it."""
+    svc, client = _queued_during_an_outage(monkeypatch, outbox)
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    assert f"pending email    {REBALANCE_TUE} (retrying)" in pfm("2026-11-10 15:25", "status")
+    assert client.get("/api/signals/latest").json()["alert"]["email"] == "queued"
+    out = pfm("2026-11-10 15:35", "status")
+    assert "(retrying)" not in out
+    assert (f"pending email    {REBALANCE_TUE} (expired unsent: its orders expired before "
+            "it could go out)") in out
+    page = client.get("/api/signals/latest").json()
+    assert page["email"] == page["alert"]["email"] == "expired"
+    assert client.get("/api/alerts/status").json()["pending_email"] is False
+    jobs.run_daily(svc, now=et("2026-11-10 15:40"))           # the next run drops it unsent
+    assert outbox == [] and load_state()["last_alert"]["email"] == "expired"
+    svc.ledger.close()
+
+
 @pytest.mark.parametrize("up", [True, False], ids=["service up", "in-process"])
 def test_pfm_status_stops_saying_recorded_orders_are_retried(outbox, monkeypatch, capsys, up):
     svc, client = _queued_during_an_outage(monkeypatch, outbox)
     pfm = _pfm(monkeypatch, capsys, svc, up=up)
     assert f"pending email    {REBALANCE_TUE} (retrying)" in pfm("2026-11-10 10:30", "status")
     assert _record_from_the_page(client, [("TLT", "sell", 15, 80.0)]).status_code == 200
-    assert "pending email" not in pfm("2026-11-10 10:35", "status")
+    out = pfm("2026-11-10 10:35", "status")
+    assert "(retrying)" not in out
+    assert (f"pending email    {REBALANCE_TUE} (withdrawn unsent: trades were recorded "
+            "since it was computed)") in out
+    svc.ledger.close()
+
+
+def test_pfm_status_names_only_a_queued_email_in_the_state_it_read(outbox, monkeypatch,
+                                                                    capsys):
+    """`pfm status` reads the state, then asks the service what the retry
+    queue holds now: an email a run queued in between, past its deadline
+    already, isn't in the state it read — nothing to name (no crash)."""
+    from app import cli
+    svc = _held_with_smtp_down(monkeypatch, outbox, fail_times=0)      # held at Tue 16:40
+    assert "pending_email" not in load_state()
+    pfm = _pfm(monkeypatch, capsys, svc)
+    asked = cli._api
+
+    def api(path, method="GET", timeout=0):
+        res = asked(path, method, timeout)
+        return {**res, "queued_email": "expired"} if path == "/api/alerts/status" else res
+    monkeypatch.setattr(cli, "_api", api)
+    out = pfm("2026-11-10 17:00", "status")
+    assert "WAITING FOR YOU" in out and "pending email" not in out
     svc.ledger.close()
 
 
@@ -3133,18 +3216,52 @@ def test_an_alert_recorded_partly_by_older_code_waits_for_your_cash(
     svc.ledger.close()
 
 
-def test_an_alert_recorded_wholly_by_older_code_is_taken_at_its_word(outbox, monkeypatch):
-    """...whereas an alert the version before this one recorded as executed
-    in full is taken at its word, as that version took it: its records
-    stand auto-record down."""
+OLDER_SALE = ("TLT", "sell", 15, 80.0, "2026-11-10")
+OLDER_BUY = ("SPY", "buy", 1.7, 700.0, "2026-11-10")
+
+
+@pytest.mark.parametrize("how,cash", [
+    ("in one go", 510.0),
+    ("leg by leg, its sale first", 510.0),
+    ("leg by leg, its buy first", 1200.0),
+    ("its buy alone", 0.0),
+    ("its buy, then the sale entered on the Portfolio page", 0.0),
+    ("none of it", 500.0)])
+def test_whatever_older_code_recorded_for_an_alert_is_taken_at_its_word(outbox, monkeypatch,
+                                                                        how, cash):
+    """...whereas an alert only the version before this one recorded as
+    executed is taken at its word, as that version took it, whatever was
+    entered since. Its marker, the fills' date alone, says neither which
+    legs it put in, nor what else changed the ledger, nor what a buy it
+    recorded beyond the cash lost (it stopped the cash at $0): any reading
+    of the ledger misjudges some record — one of none, legs dated two days,
+    another alert's fills that day — holding for nothing, or booking legs
+    it said weren't made. So it stands auto-record down, nothing booked,
+    the cash as that version left it (a sync with your brokerage's cash
+    puts it right)."""
     svc = _real_ledger_services(auto=True)
-    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
-    _recorded_by_older_code(svc, [("TLT", "sell", 15, 80.0, "2026-11-10"),
-                                  ("SPY", "buy", 1.7, 700.0, "2026-11-10")], 500.0)
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                    # emailed, armed
+    if how == "in one go":
+        _recorded_by_older_code(svc, [OLDER_SALE, OLDER_BUY], 500.0)
+    elif how == "leg by leg, its sale first":
+        _recorded_by_older_code(svc, [OLDER_SALE], 500.0)
+        _recorded_by_older_code(svc, [OLDER_BUY], 1700.0)
+    elif how == "leg by leg, its buy first":
+        _recorded_by_older_code(svc, [OLDER_BUY], 500.0)               # $690 lost
+        _recorded_by_older_code(svc, [OLDER_SALE], 0.0)
+    elif how.startswith("its buy"):
+        _recorded_by_older_code(svc, [OLDER_BUY], 500.0)
+        if how.endswith("Portfolio page"):
+            client = _client(monkeypatch, svc)
+            assert _entered_on_the_portfolio_page(client, *OLDER_SALE[:4]).status_code == 200
+    else:
+        _recorded_by_older_code(svc, [], 500.0)       # none of its legs made
+    held = svc.ledger.positions().set_index("symbol")["quantity"].to_dict()
     svc.pos = 6
     assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "processed"
     assert load_state()["last_auto_record"]["skipped"] == "fills were recorded by hand"
-    assert svc.ledger.cash == pytest.approx(510.0)
+    assert svc.ledger.positions().set_index("symbol")["quantity"].to_dict() == held
+    assert (svc.ledger.cash, svc.ledger.cash_owed) == pytest.approx((cash, 0.0))
     svc.ledger.close()
 
 
@@ -3350,6 +3467,144 @@ def test_a_decision_built_too_late_to_follow_leaves_its_period_due(outbox):
     assert outbox == [res["emailed"]] and "Wed Nov 11" in outbox[0]
     st = load_state()
     assert st["last_decision_period"] == "2026-W46" and "undecided" not in st
+
+
+@pytest.mark.parametrize("when", ["in time", "too late, email on", "too late, alerts paused"])
+def test_orders_that_came_too_late_arent_offered_to_record(outbox, monkeypatch, when):
+    """Check of the round: orders built after their window (the Mac woke at
+    15:45) go nowhere, and the report says they came too late to place —
+    but with alerts paused there was no email to expire, so the Execution
+    page pre-selected them, one click from recording trades that weren't
+    made. The page is told they came too late, email or not."""
+    svc = _real_ledger_services(auto=False)
+    if when.endswith("paused"):
+        svc.ledger.set_setting("email_enabled", "0")
+    at = "2026-11-09 16:40" if when == "in time" else "2026-11-10 15:45"
+    assert jobs.run_daily(svc, now=et(at))["kind"] == "rebalance"
+    alert = _client(monkeypatch, svc).get("/api/signals/latest").json()["alert"]
+    assert alert["late"] is (when != "in time")
+    assert alert["email"] == {"in time": "sent", "too late, email on": "expired",
+                              "too late, alerts paused": None}[when]
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("case", ["changed, in time", "changed, after the window",
+                                  "the same, after the window"])
+def test_orders_a_recompute_changes_after_their_window_arent_offered_to_record(
+        outbox, monkeypatch, case):
+    """Check of the step (P2, from before it): Monday's close decided in
+    time — a hold — and on Tuesday, the optimizer having turned (cash
+    added), Recompute signal now made it a rebalance. At 15:45 its orders
+    had never been on the page in their window, yet the page pre-selected
+    them, saying nothing, one click from recording trades that weren't
+    made. Orders a recompute changes after their window read too late, as
+    orders built after it do — the hold still decided the week, so nothing
+    says the next close decides again. Before the window ends they can
+    still be placed, and orders it leaves as they were (alerts paused, the
+    same rebalance) were on the page in time."""
+    svc = _real_ledger_services(auto=False)
+    if case.startswith("the same"):
+        svc.ledger.set_setting("email_enabled", "0")
+    else:
+        svc.action = "hold"
+    first = jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert first["kind"] == ("rebalance" if case.startswith("the same") else "hold")
+    svc.action = "rebalance"
+    at = et("2026-11-10 09:00" if case.endswith("in time") else "2026-11-10 15:45")
+    real_now = jobs._now
+    monkeypatch.setattr(jobs, "_now", lambda now=None: real_now(now or at))
+    client = _client(monkeypatch, svc)
+    res = client.post("/api/jobs/daily?force=true", json={}).json()
+    assert (res["kind"], res["session"]) == ("rebalance", "2026-11-09")
+    page = client.get("/api/signals/latest").json()
+    assert page["alert"]["late"] is (case == "changed, after the window")
+    assert page["alert"]["email"] == (None if case.startswith("the same") else "recomputed")
+    assert not any("decides again" in note for note in page["notes"])
+    st = load_state()
+    assert st["last_decision_period"] == "2026-W46" and "undecided" not in st
+    svc.ledger.close()
+
+
+A, B = 1.0, 1.5     # Monday's orders, and the optimizer's once cash was added
+
+
+def _optimizer_finds(svc, orders):
+    """What the optimizer finds now: a hold, or Monday's orders scaled."""
+    svc.action = "hold" if orders == "hold" else "rebalance"
+    scale = 1.0 if orders == "hold" else orders
+
+    def suggestions(cash=None):
+        out = FakeServices.suggestions(svc, cash)
+        out["trades"] = [dict(t, dollars=t["dollars"] * scale, quantity=t["quantity"] * scale)
+                         for t in out["trades"]]
+        return out
+    svc.suggestions = suggestions
+
+
+@pytest.mark.parametrize("start,steps", [
+    # Monday's close, then each Recompute signal now on Tuesday: its time, the
+    # orders it finds, and whether the page then says they came too late
+    ("hold", [("15:45", B, True), ("15:50", B, True)]),
+    (A, [("15:45", B, True), ("15:50", B, True)]),
+    (A, [("15:45", B, True), ("15:50", A, False)]),
+    (A, [("11:00", B, False), ("15:45", A, False)]),
+    (A, [("11:00", B, False), ("15:45", B, False)]),
+    (A, [("15:45", "hold", False), ("15:50", A, False)]),
+], ids=["twice after the window", "twice after it, alerts paused",
+        "back to the orders it offered", "back after a change in the window",
+        "the change in the window again", "back after a hold"])
+def test_orders_read_late_only_if_the_page_never_offered_them_in_their_window(
+        outbox, monkeypatch, start, steps):
+    """Check of the step: a recompute's orders were judged late against the
+    computation before it, not against what the page offered in their
+    window. A second Recompute after the window found its own orders the
+    same, and pre-selected again orders the page never offered while they
+    could be placed (P2); one going back to Monday's orders — on the page
+    all through their window, alerts paused — said they came too late (P3).
+    Orders read late only if the page never offered them in their window,
+    however many recomputes come after it."""
+    svc = _real_ledger_services(auto=False)
+    if start != "hold":                    # emailed, they'd stay on the page as sent
+        svc.ledger.set_setting("email_enabled", "0")
+    _optimizer_finds(svc, start)
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["status"] == "processed"
+    client = _client(monkeypatch, svc)
+    real_now = jobs._now
+    shown = None if start == "hold" else A     # a hold leaves the orders before it
+    for at, orders, late in steps:
+        _optimizer_finds(svc, orders)
+        when = et(f"2026-11-10 {at}")
+        monkeypatch.setattr(jobs, "_now", lambda now=None, when=when: real_now(now or when))
+        res = client.post("/api/jobs/daily?force=true", json={}).json()
+        assert (res["status"], res["session"]) == ("processed", "2026-11-09")
+        shown = shown if orders == "hold" else orders
+        alert = client.get("/api/signals/latest").json()["alert"]
+        assert [t["dollars"] for t in alert["trades"]] == [-1200.0 * shown, 1200.0 * shown]
+        assert alert["late"] is late, at
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("orders", [A, B])
+def test_a_recompute_after_upgrading_takes_the_orders_on_the_page_as_offered_in_time(
+        outbox, monkeypatch, orders):
+    """The version before this one kept no record of the orders the page
+    offered in their window: a recompute after it, of a session that version
+    processed in time, takes the orders on the page as offered then — the
+    same orders don't read late, others do."""
+    svc = _real_ledger_services(auto=False)
+    svc.ledger.set_setting("email_enabled", "0")
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["kind"] == "rebalance"
+    st = load_state()
+    st.pop("shown_in_time")                # as the version before this one left it
+    state_mod.save_state(st)
+    _optimizer_finds(svc, orders)
+    when = et("2026-11-10 15:45")
+    real_now = jobs._now
+    monkeypatch.setattr(jobs, "_now", lambda now=None: real_now(now or when))
+    client = _client(monkeypatch, svc)
+    assert client.post("/api/jobs/daily?force=true", json={}).json()["status"] == "processed"
+    assert client.get("/api/signals/latest").json()["alert"]["late"] is (orders == B)
+    svc.ledger.close()
 
 
 def _monthly(states, start="2026-11-02", action="rebalance"):

@@ -241,8 +241,8 @@ const EMAIL_NOTE = {
   dropped: " — its email failed to send, and another took its place in the retry queue: " +
     "it won't be sent.",
   expired: " — its alert email couldn't be sent before the orders expired.",
-  withdrawn: " — its alert email was withdrawn unsent: trades were recorded before it " +
-    "could go out, and the same orders could repeat them.",
+  withdrawn: " — its alert email was withdrawn unsent: trades were recorded since it was " +
+    "computed, and the same orders could repeat them.",
   recomputed: " — recomputed after the alert: these orders were not emailed.",
   none: " — no alert email went out for it.",
 };
@@ -273,10 +273,12 @@ export default function Execution({ onCashChange, onCashSaved }) {
         const alert = report?.alert;
         const next = {};
         (alert?.trades ?? []).forEach((t) => {
-          // an alert whose email expired or was withdrawn unsent was never
-          // yours to execute, orders auto-record will book are left to it, and a
-          // brokerage sync after their session closed already shows what you hold
-          next[t.symbol] = { on: !alert.recorded && !alert.synced_after &&
+          // an alert whose email expired or was withdrawn unsent, or too late to
+          // place (never on the page in its window; alerts paused: no email),
+          // was never yours to execute,
+          // orders auto-record will book are left to it, and a brokerage sync
+          // after their session closed already shows what you hold
+          next[t.symbol] = { on: !alert.recorded && !alert.synced_after && !alert.late &&
                                  !["expired", "withdrawn"].includes(alert.email) &&
                                  !alert.auto_record && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
@@ -384,6 +386,11 @@ export default function Execution({ onCashChange, onCashSaved }) {
           {alert.recorded && (
             <div className="sub" style={{ marginBottom: 8 }}>
               Fills after this alert are already in the ledger — nothing is pre-selected.
+            </div>
+          )}
+          {!alert.recorded && alert.late && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              These orders came too late to place — nothing is pre-selected.
             </div>
           )}
           {!alert.recorded && alert.synced_after && (

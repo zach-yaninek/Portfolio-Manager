@@ -157,6 +157,7 @@ def _standing(state: dict, services=None) -> dict:
         return standing(services or _services(), state)
     return {"holds": (status.get("needs_reconciliation") or {}).get("holds") or [],
             "pending_email": state.get("pending_email") if status.get("pending_email") else None,
+            "queued_email": status.get("queued_email"),
             "held_back": status.get("held_back"), "last_error": status.get("last_error"),
             "auto_record_log": status.get("auto_record_log") or []}
 
@@ -168,6 +169,11 @@ def cmd_refit(_args) -> None:
         from app.jobs import run_weekly_refit
         result = run_weekly_refit(_services(), force=True)
     _print(result)
+
+
+# a trade alert in the retry queue the next run drops unsent, as the page says it
+_DROPPED = {"withdrawn": "withdrawn unsent: trades were recorded since it was computed",
+            "expired": "expired unsent: its orders expired before it could go out"}
 
 
 def cmd_status(_args) -> None:
@@ -198,8 +204,11 @@ def cmd_status(_args) -> None:
             or (state.get("last_error") or {}).get("what") == "auto-record"
             or (state.get("pending_email") or {}).get("fills")):
         now = _standing(state, None if up else _services())
+    queued = state.get("pending_email")
     if now["pending_email"]:
         print(f"pending email    {now['pending_email']['subject']} (retrying)")
+    elif queued and (why := _DROPPED.get(now.get("queued_email"))):  # the next run drops it
+        print(f"pending email    {queued['subject']} ({why})")
     report = state.get("last_report")
     if report and report.get("market"):
         m = report["market"]
