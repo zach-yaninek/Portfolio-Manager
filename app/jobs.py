@@ -246,28 +246,75 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
     return True
 
 
-def _acted_on(services: Services, message: dict) -> str | None:
+def _computed_at(state: dict, item: dict) -> datetime | None:
+    """When the orders of a trade alert queued, or a batch armed, before
+    ledger versions were computed, if anything says: its note
+    (_note_computed), else the latest report while they are its orders —
+    its session, the email's kind, and the orders where it carries them."""
+    if item.get("computed_at"):
+        return datetime.fromisoformat(item["computed_at"])
+    queued = "subject" in item                     # an email, not a batch
+    fills = item.get("fills") if queued else item
+    session = item.get("session") if queued else item.get("alert_session")
+    report = state.get("last_report") or {}
+    if not (report.get("generated_at") and report.get("session") == session
+            and (not queued or report.get("kind") == item.get("kind"))
+            and (not fills or _orders(fills["trades"]) == _orders(report.get("trades")))):
+        return None
+    return datetime.fromisoformat(report["generated_at"])
+
+
+def _note_computed(state: dict) -> None:
+    """Note, on a trade alert queued or a batch armed before ledger
+    versions, when its orders were computed while the report they came with
+    is still the latest (_computed_at): a recompute replaces it."""
+    queued = state.get("pending_email")
+    items = [b for b in [state.get("pending_fills"), *state.get("queued_fills", [])]
+             if b and b.get("ledger_version") is None]
+    if (queued and _priority(queued) == 3
+            and (queued.get("fills") or {}).get("ledger_version") is None):
+        items.append(queued)
+    for item in items:
+        if not item.get("computed_at") and (at := _computed_at(state, item)):
+            item["computed_at"] = _iso(at)
+
+
+def _changed_since(services: Services, state: dict, item: dict) -> bool:
+    """Whether trades were recorded since the orders of a queued trade
+    alert, or of a batch, were computed — whatever date they carry (a sync
+    dated today is a day after an alert it released): its ledger version
+    says. Before versions, when the trades were recorded says, set against
+    when the orders were computed (_computed_at) — auto-record's bookings
+    aside: they're its own (older code stamped a report with its job's
+    start, then booked the alert before it). If nothing says when they were
+    computed, a trade dated after their session does."""
+    fills = item.get("fills") or item
+    version = fills.get("ledger_version")
+    if version is not None:
+        return services.ledger.trades_version() != version
+    if (at := _computed_at(state, item)) is not None:
+        return services.ledger.recorded_after(at)
+    return services.ledger.has_trades_after(item.get("session") or fills["alert_session"])
+
+
+def _acted_on(services: Services, state: dict, message: dict) -> str | None:
     """Why a trade alert waiting in the retry queue isn't to be sent any
     more, if it isn't: you recorded its orders (Record as executed for its
-    alert), or trades were recorded since they were computed — its ledger
-    version says, as for auto-record (_fate): a fill entered or imported, a
-    sync that adjusted shares. The same orders, placed, could repeat what
-    you did. The Execution page still shows them, and says they weren't
-    sent. A cash edit withdraws nothing: no trade moved (an alert already
-    sent isn't taken back for one either). One the first email versions
-    queued carries no fills: its session says when it was computed, as for
-    one queued before ledger versions."""
+    alert), or trades were recorded since they were computed (_changed_since:
+    its ledger version says, as for auto-record, _fate — a fill entered or
+    imported, a sync that adjusted shares; one queued before versions, the
+    first email versions' without fills too, by when they were recorded).
+    The same orders, placed, could repeat what you did. The Execution page
+    still shows them, and says they weren't sent. A cash edit withdraws
+    nothing: no trade moved (an alert already sent isn't taken back for one
+    either)."""
     fills = message.get("fills")
-    if not fills:
-        if _priority(message) != 3 or not message.get("session"):
-            return None                    # not a trade alert: a check-in still goes
-        fills = {"alert_session": message["session"]}
-    alert = fills["alert_session"]
+    if not fills and (_priority(message) != 3 or not message.get("session")):
+        return None                        # not a trade alert: a check-in still goes
+    alert = fills["alert_session"] if fills else message["session"]
     if services.ledger.get_setting(recorded_key(alert)):
         return "you recorded its orders"
-    version = fills.get("ledger_version")
-    if (services.ledger.trades_version() != version if version is not None
-            else services.ledger.has_trades_after(alert)):      # queued before versions
+    if _changed_since(services, state, message):
         return "trades were recorded since its orders were computed"
     return None
 
@@ -321,14 +368,14 @@ def _retry_deadline(message: dict) -> datetime:
         datetime.fromisoformat(message["queued_at"]) + NON_TRADE_EMAIL_TTL))
 
 
-def _dropped_why(services: Services, message: dict) -> str | None:
+def _dropped_why(services: Services, state: dict, message: dict) -> str | None:
     """Why the next run drops a trade alert waiting in the retry queue
     unsent, if it will, as _flush_pending_email decides it: "withdrawn" —
     trades were recorded since it was computed (_acted_on: said first, as
     the run does, so one past its deadline reads withdrawn once you act on
     it before that run) — or "expired": its orders' deadline has passed.
     Neither is booked nor checked by auto-record."""
-    if _acted_on(services, message):
+    if _acted_on(services, state, message):
         return "withdrawn"
     if _priority(message) == 3 and _now() > _retry_deadline(message):
         return "expired"
@@ -340,14 +387,18 @@ def email_now(services: Services, state: dict, key: str) -> str | None:
     now: one still queued is withdrawn once you acted on its orders, or
     expired once their deadline passed — the next run drops it unsent
     (_dropped_why: a trade alert only); one no longer in the retry queue was
-    dropped from it (_deliver: older code left it said to be queued)."""
+    dropped from it (_deliver: older code left it said to be queued). Older
+    code saved no status with a signal: the retry queue says whether its
+    email waits there."""
     email = (state.get(key) or {}).get("email")
+    pending = state.get("pending_email")
+    if email is None and pending and _carries(state, key, pending):
+        email = "queued"
     if email != "queued":
         return email
-    pending = state.get("pending_email")
     if not (pending and _carries(state, key, pending)):
         return "dropped"
-    return _dropped_why(services, pending) or email
+    return _dropped_why(services, state, pending) or email
 
 
 def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
@@ -377,7 +428,7 @@ def _flush_pending_email(services: Services, state: dict, now: datetime,
     pending = state.get("pending_email")
     if not pending:
         return
-    if why := _acted_on(services, pending):
+    if why := _acted_on(services, state, pending):
         # you acted on these orders: withdrawn, unsent and unarmed — first,
         # so one found late says so (as the page has since you recorded),
         # not that it expired. The decision it carried stands: its orders
@@ -387,6 +438,7 @@ def _flush_pending_email(services: Services, state: dict, now: datetime,
         log.warning("not sending %r: %s", pending["subject"], why)
         state.pop("pending_email")
         _mark_email(state, pending, "withdrawn")
+        _drop_its_batch(state, pending)
         return
     deadline = _retry_deadline(pending)       # orders: worked out afresh
     if now > deadline:
@@ -395,10 +447,62 @@ def _flush_pending_email(services: Services, state: dict, now: datetime,
         log.warning("dropping expired pending email: %s", pending["subject"])
         state.pop("pending_email")
         _mark_email(state, pending, "expired")
+        _drop_its_batch(state, pending)
         return
     if may_send and notify.configured():  # honour send=False and paused alerts
         pending["deadline"] = _iso(deadline)
         _deliver(state, pending, now)
+
+
+def _its_batch(state: dict, message: dict) -> str | None:
+    """The session of the batch a trade alert the first email versions
+    queued takes with it when it is dropped unsent, if any. It carries no
+    fills: they armed auto-record with its orders when they computed them,
+    email or not (a batch without a ledger version, for its session). Not
+    if an alert email for that session went out before: they emailed a
+    recompute too, re-arming its orders, and the first reached you."""
+    if message.get("fills") or _priority(message) != 3:
+        return None
+    session = message.get("session")
+    sent = state.get("last_email") or {}
+    if sent.get("session") == session and sent.get("kind") in ("rebalance", "urgent"):
+        return None
+    batches = [state.get("pending_fills"), *state.get("queued_fills", [])]
+    return session if any(b and b["alert_session"] == session
+                          and b.get("ledger_version") is None for b in batches) else None
+
+
+def armed_alerts(state: dict) -> set[str]:
+    """The sessions of the alerts auto-record is armed with, as the page
+    says it: not a batch the first email versions armed for an alert still
+    waiting in the retry queue — like one this version queues, it is armed
+    only once the email goes out in time, and goes with it otherwise
+    (_its_batch)."""
+    armed = {b["alert_session"]
+             for b in [state.get("pending_fills"), *state.get("queued_fills", [])] if b}
+    pending = state.get("pending_email")
+    if pending and (session := _its_batch(state, pending)):
+        armed.discard(session)
+    return armed
+
+
+def _drop_its_batch(state: dict, message: dict) -> None:
+    """Drop the batch a trade alert dropped unsent takes with it (_its_batch):
+    like one this version queues, it was never to be armed."""
+    session = _its_batch(state, message)
+    if session is None:
+        return
+    batches = [b for b in [state.get("pending_fills"), *state.get("queued_fills", [])]
+               if b and not (b["alert_session"] == session
+                             and b.get("ledger_version") is None)]
+    log.warning("dropping the auto-record batch older code armed for the %s alert: "
+                "its email never went out", session)
+    state.pop("pending_fills", None)
+    state.pop("queued_fills", None)
+    if batches:
+        state["pending_fills"] = batches[0]
+        if batches[1:]:
+            state["queued_fills"] = batches[1:]
 
 
 def _email_clock(waits_for_you: bool) -> str:
@@ -755,7 +859,7 @@ def queued_email(services: Services, state: dict, still: list[dict]) -> str | No
     pending = state.get("pending_email")
     if not pending or _goes_with_a_settled_hold(state, still):
         return None
-    return _dropped_why(services, pending) or "retrying"
+    return _dropped_why(services, state, pending) or "retrying"
 
 
 def pending_email(services: Services, state: dict, still: list[dict]) -> dict | None:
@@ -923,7 +1027,8 @@ def _accounted_for(services: Services, batch: dict) -> str | None:
     return None
 
 
-def _fate(services: Services, batch: dict, session: str) -> tuple[str, object]:
+def _fate(services: Services, state: dict, batch: dict,
+          session: str) -> tuple[str, object]:
     """What a run for ``session`` does with this due batch, read only — the
     run and a preview share it, so a preview can't promise what the run
     won't do:
@@ -937,11 +1042,8 @@ def _fate(services: Services, batch: dict, session: str) -> tuple[str, object]:
     """
     if (why := _accounted_for(services, batch)) is not None:
         return "accounted", why
-    # anything recorded since the alert was computed (its version says):
-    # dates can't tell — a sync dated today is a day after an alert it released
-    version = batch.get("ledger_version")
-    if (services.ledger.trades_version() != version if version is not None
-            else services.ledger.has_trades_after(batch["alert_session"])):  # before versions
+    # anything recorded since the alert was computed, whatever its date
+    if _changed_since(services, state, batch):
         return "unknown", _unknown_why(services, batch)
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(batch["alert_session"])))
     day = fill_day.date().isoformat()
@@ -1017,7 +1119,7 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     # booking's transaction checks these too
     watched = {key: services.ledger.get_setting(key)
                for key in ("holdings_confirmations", recorded_key(alert))}
-    fate, detail = _fate(services, pending, session)
+    fate, detail = _fate(services, state, pending, session)
     if fate == "waiting":
         return outcome(waiting=detail)
     if fate != "book":          # accounted for, unknown, or a close that never came
@@ -1186,7 +1288,7 @@ def _no_orders_yet(services: Services, state: dict, session: str) -> dict | None
             # booking for its own, and moves on (_book_fills)
             _renumber(batches[i + 1:], batch.get("ledger_version"), json.loads(mark)["version"])
             continue
-        fate, detail = _fate(services, batch, session)
+        fate, detail = _fate(services, state, batch, session)
         if fate == "accounted":
             continue
         if fate == "book":
@@ -1298,6 +1400,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     # settled it (and ahead of the orders that follow)
     if state.get("needs_reconciliation"):
         _unsettled(services, state)
+    _note_computed(state)       # before a recompute replaces the report they came with
     _flush_pending_email(services, state, now, may_send)
     expected = latest_completed_session(now)
     expected_iso = expected.isoformat()
@@ -1451,12 +1554,14 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     if recompute:
         # a recompute of a processed session is for the dashboard: its alert
         # (if any) already went out or is queued, so it never emails again.
-        # The same orders as the report before it, or as the alert on the
-        # page (kept, a recompute in between): the same delivery, so the same
-        # email status, and a retry that lands later updates both. Different
-        # ones weren't sent.
-        for before, meta in ((state.get("last_report"), state.get("last_report_meta")),
-                             (issued.get("report"), issued)):
+        # The same orders as the alert on the page (kept, a recompute in
+        # between), or as the report before it: the same delivery, so the
+        # same email status, and a retry that lands later updates both. The
+        # alert first: it is the email's own record (older code saved its
+        # orders put back by a recompute as not emailed). Different ones
+        # weren't sent.
+        for before, meta in ((issued.get("report"), issued),
+                             (state.get("last_report"), state.get("last_report_meta"))):
             if (before and before.get("session") == report.session
                     and before.get("kind") == saved["kind"]
                     and _orders(before.get("trades")) == _orders(saved["trades"])):

@@ -30,6 +30,9 @@ class FakeLedger:
     def has_trades_after(self, day):
         return bool(self.last_trade and self.last_trade > day)
 
+    def recorded_after(self, when):
+        return False        # no trade is recorded here: last_trade only dates one
+
     def holdings_confirmations(self):
         return 0
 

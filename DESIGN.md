@@ -740,9 +740,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   it again (orders it computes after their window read too late to place unless the
   page offered those very orders in it: the signal says so, and none are
   pre-selected, however many recomputes follow. Orders it did offer then, put back by
-  a recompute, don't read late, and read as not emailed unless an email carried them
-  (see Alert policy below). A recompute decides nothing new: the signal says the
-  next close decides again only if the run it repeats came too late itself);
+  a recompute, don't read late, and read as the email that carried them while its
+  alert is still on the page — a recompute keeps that alert there only while its
+  email went out or is still being retried, so once one has put other orders there
+  instead, orders put back read as not emailed (see Alert policy below). A recompute
+  decides nothing new: the signal says the next close decides again only if the run
+  it repeats came too late itself);
   if it finds a session nothing has processed yet, it processes it normally, alert
   included. A send-free run (`pfm daily --no-email`) over such a session is only a
   preview: nothing is marked processed, so the scheduled job still sends that
@@ -800,19 +803,28 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   then. A trade alert whose orders expired before it
   could be sent — new or queued — is never sent. Nor is one waiting in the retry
   queue once you acted on its orders: Record as executed for its alert, or any trade
-  recorded since they were computed (its ledger version says: a fill entered or
-  imported, a sync that adjusted shares; one the first email versions queued, which
-  carries none, a trade dated after its session), withdraws it — unsent and never
-  armed, paused or not, its decision standing — and the page and `pfm status` say
-  it's withdrawn at once. The run can't tell when that trade was recorded, so one
-  recorded past the orders' deadline, before the next run dropped the email as
-  expired, withdraws it too, and the page turns from expired to withdrawn: both
-  unsent, neither booked nor checked, nothing waiting for either. A cash edit
-  withdraws nothing: it records no trade the orders could repeat. Each email is
-  tied to the report it carried by an id: a later recompute of the same session never
-  replaces the orders an email already carried, and reads as that email only with the
-  very orders it carried (orders equal to the previous report's, or to the alert's on
-  the page, are the same delivery: a retry that lands later updates both).
+  recorded since they were computed, whatever date it carries (its ledger version
+  says: a fill entered or imported, a sync that adjusted shares; for one queued before
+  ledger versions — the first email versions' carries no fills — when the trade was
+  recorded says, set against when the report it came with was built, auto-record's
+  own bookings aside, and with no such report a trade dated after its session),
+  withdraws it — unsent and never armed, paused or not, its decision standing — and
+  the page and `pfm status` say it's withdrawn at once (for a signal older code saved
+  without an email status, the page reads the retry queue). A trade recorded past the
+  orders' deadline, before the next run dropped the email as expired, withdraws it
+  too (the run checks that first), and the page turns from expired to withdrawn:
+  both unsent, neither booked nor checked, nothing waiting for either. The first
+  email versions armed auto-record with an alert's orders when they computed it,
+  email or not: dropped unsent, the alert takes that batch with it (not if an alert
+  email for its session went out before: they emailed a recompute too, and armed its
+  orders in place of the first's), and until its email goes out in time the page
+  doesn't say auto-record will book them. A cash edit withdraws nothing: it records
+  no trade the orders could repeat. Each email is tied to the report it carried by an
+  id: a later recompute of the same session never replaces the orders of an email
+  that went out or is still being retried (once it expired or was withdrawn, a
+  recompute's orders take their place), and reads as that email only with the very
+  orders it carried (orders equal to the alert's on the page, or to the previous
+  report's, are the same delivery: a retry that lands later updates both).
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).
@@ -824,10 +836,15 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   before its deadline (for a rebalance, the end of its window: it assumes only
   orders that reached you while the advice was to place them; not a send-free
   recompute, paused or unconfigured email, or a failed send: one the retry queue
-  dropped, withdrawn or expired, is neither booked nor checked). It doesn't book over
+  dropped, withdrawn or expired, is neither booked nor checked. A batch the first
+  email versions armed is theirs: they armed every alert when they computed it,
+  emailed or not, and it is booked or checked as they would have, unless the retry
+  queue drops its alert unsent — above). It doesn't book over
   any change made after the alert was computed,
   whatever date that change carries (`Ledger.trades_version`; the version decides,
-  not the date — a sync dated today is a day after an alert it released): it stands
+  not the date — a sync dated today is a day after an alert it released; for a batch
+  armed before versions, when the change was recorded, set against when the report
+  it came with was built, as for its queued email above): it stands
   down, and unless the change settles the alert (below), new orders wait for you.
   It books only sells the alert allowed, then buys budgeted against cash plus those
   proceeds at fill prices — booked in one transaction that first re-checks the
@@ -905,9 +922,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   fills that day), holding for nothing or booking legs it said weren't made. Its
   cash stays as that version left it (it stopped at $0 what a buy cost beyond it; a
   sync with your brokerage's cash puts it right). Only auto-record holds, and only
-  for an alert it books (emailed in time): with it off, or for an alert whose email
-  never went out in time (alerts paused or email not set up when it was built, or one
-  the retry queue dropped unsent, withdrawn or expired), nothing waits for what's
+  for an alert it books (emailed in time; the first email versions' batches aside,
+  above): with it off, or for an alert whose email never went out in time (alerts
+  paused or email not set up when it was built, or one the retry queue dropped
+  unsent, withdrawn or expired), nothing waits for what's
   owed, and the next alert is sized from the ledger as it stands; the header shows
   what's owed. For a batch a run left waiting
   for a close, the Execution page then says, until the next run, that auto-record

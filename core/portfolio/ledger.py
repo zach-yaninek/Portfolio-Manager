@@ -203,6 +203,11 @@ def _day_of(value) -> str | None:
     return stamp[:10] if stamp else None
 
 
+def _utc_stamp(when: datetime) -> str:
+    """A time as a trade row's created_at holds it: UTC, to the second."""
+    return when.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _slot(stamp: str, side: str) -> tuple:
     """Where a trade falls within its day in a replay: by time where it is
     known. An untimed trade can't be placed among timed ones, so a buy without
@@ -283,6 +288,9 @@ class Ledger:
     def __init__(self, path: Path | str = ":memory:"):
         self._lock = threading.RLock()
         self._depth = 0   # nesting of _serialized calls (only touched under the lock)
+        # when a trade is recorded: each row's created_at (_written_now) — the
+        # real clock, or a test's
+        self.clock = lambda: datetime.now(UTC)
         if str(path) != ":memory:":
             # fresh clones have no data/ yet (it's gitignored)
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -475,9 +483,10 @@ class Ledger:
         ids = []
         for symbol, side, quantity, price, executed_at in clean:
             ids.append(self._conn.execute(
-                "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (symbol, side, quantity, price, executed_at, source)).lastrowid)
+                "INSERT INTO trades (symbol, side, quantity, price, executed_at, source,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (symbol, side, quantity, price, executed_at, source,
+                 self._written_now())).lastrowid)
             self._bump_trades_version()
         try:
             self._replay()
@@ -524,9 +533,9 @@ class Ledger:
         """record_trade without the commit (lets callers batch atomically)."""
         symbol = symbol.upper()
         cur = self._conn.execute(
-            "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (symbol, side, quantity, price, executed_at, source),
+            "INSERT INTO trades (symbol, side, quantity, price, executed_at, source,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (symbol, side, quantity, price, executed_at, source, self._written_now()),
         )
         self._apply_fifo(cur.lastrowid, symbol, side, quantity, price, executed_at)
         self._bump_trades_version()
@@ -541,6 +550,11 @@ class Ledger:
             "INSERT INTO settings (key, value) VALUES ('trades_version', '1')"
             " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1,"
             " updated_at = datetime('now')")
+
+    def _written_now(self) -> str:
+        """When a trade row is written (created_at): UTC, to the second, as
+        SQLite's datetime('now') wrote it before."""
+        return _utc_stamp(self.clock())
 
     @_serialized
     def trades_version(self) -> int:
@@ -586,10 +600,10 @@ class Ledger:
                 (start, end)).rowcount
             for row in frame.itertuples(index=False):
                 self._conn.execute(
-                    "INSERT INTO trades (symbol, side, quantity, price, executed_at, source)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO trades (symbol, side, quantity, price, executed_at, source,"
+                    " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (str(row.symbol).upper(), row.side, float(row.quantity),
-                     float(row.price), str(row.executed_at), source))
+                     float(row.price), str(row.executed_at), source, self._written_now()))
             self._bump_trades_version()
             try:
                 self._replay()
@@ -890,6 +904,17 @@ class Ledger:
         return pd.read_sql_query(
             "SELECT date, total_value, cash FROM snapshots ORDER BY date", self._conn
         )
+
+    @_serialized
+    def recorded_after(self, when: datetime) -> bool:
+        """Whether a trade was recorded after ``when`` (its row written: an
+        import replacing a date range rewrites its rows), whatever date it
+        carries — entered, imported, synced or recorded as executed; not one
+        auto-record booked (source 'auto'), which is its own."""
+        row = self._conn.execute(
+            "SELECT 1 FROM trades WHERE created_at > ? AND source != 'auto' LIMIT 1",
+            (_utc_stamp(when),)).fetchone()
+        return row is not None
 
     @_serialized
     def has_trades_after(self, day: str) -> bool:

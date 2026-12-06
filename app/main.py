@@ -29,6 +29,7 @@ from app import notify
 from app.jobs import (
     alert_late,
     alert_prefs,
+    armed_alerts,
     catch_up,
     email_now,
     execution_deadline,
@@ -511,8 +512,7 @@ def latest_signal():
               "recorded": _recorded_since(report["session"], meta.get("ledger_version"),
                                           current)}
     alert = state.get("last_alert")
-    armed = {b["alert_session"]
-             for b in [state.get("pending_fills"), *state.get("queued_fills", [])] if b}
+    armed = armed_alerts(state)
     auto_on = services.ledger.get_setting("auto_record_fills", "0") == "1"
     if alert:  # the last emailed orders, until recorded or replaced by a newer alert
         session = alert["report"]["session"]
