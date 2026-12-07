@@ -2835,7 +2835,7 @@ def test_pfm_status_says_a_trade_alert_older_code_queued_expired(outbox, monkeyp
     no fills, deadline or report id — read expired past its window on the
     page and in the service's status, but `pfm status` looked at the queue
     only for an alert carrying fills, and still said "(retrying)"."""
-    svc = _real_ledger_services(auto=False)
+    svc = _real_ledger_services(auto=False, clock=lambda: et("2026-10-01 18:00"))
     subject = "[PFM] Rebalance: 2 trades for Tue Nov 10"
     state_mod.save_state({"last_processed_session": "2026-11-09", "pending_email": {
         "subject": subject, "text": "t", "html": None, "kind": "rebalance",
@@ -2856,14 +2856,17 @@ def test_a_trade_alert_older_code_queued_is_withdrawn_once_you_trade(outbox, mon
     — no fills, deadline or report id — was never withdrawn: after you
     entered a fill, `pfm status` still said "(retrying)" and the next run in
     its window emailed the orders you had acted on. Like one queued before
-    ledger versions, it is withdrawn by a trade dated after its session (a
+    ledger versions, it is withdrawn by a trade recorded since its orders
+    were computed — with nothing to say when, since its session closed (a
     cash edit moves no trade: it still goes)."""
-    svc = _real_ledger_services(auto=False)
+    rec = {"t": et("2026-10-01 18:00")}
+    svc = _real_ledger_services(auto=False, clock=lambda: rec["t"])
     subject = "[PFM] Rebalance: 2 trades for Tue Nov 10"
     state_mod.save_state({"last_processed_session": "2026-11-09", "pending_email": {
         "subject": subject, "text": "t", "html": None, "kind": "rebalance",
         "session": "2026-11-09", "queued_at": "2026-11-09T16:40:00-05:00"}})
     client = _client(monkeypatch, svc)
+    rec["t"] = et("2026-11-10 09:30")
     if change == "a fill entered":
         assert _entered_on_the_portfolio_page(client, "SPY", "buy", 1.7, 700.0).status_code == 200
     else:

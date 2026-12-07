@@ -741,9 +741,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   page offered those very orders in it: the signal says so, and none are
   pre-selected, however many recomputes follow. Orders it did offer then, put back by
   a recompute, don't read late, and read as the email that carried them while its
-  alert is still on the page — a recompute keeps that alert there only while its
-  email went out or is still being retried, so once one has put other orders there
-  instead, orders put back read as not emailed (see Alert policy below). A recompute
+  alert is still on the page — a recompute that finds other orders replaces that
+  alert unless its email went out or is still being retried, so once one has,
+  orders put back read as not emailed (see Alert policy below). A recompute
   decides nothing new: the signal says the next close decides again only if the run
   it repeats came too late itself);
   if it finds a session nothing has processed yet, it processes it normally, alert
@@ -805,9 +805,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   queue once you acted on its orders: Record as executed for its alert, or any trade
   recorded since they were computed, whatever date it carries (its ledger version
   says: a fill entered or imported, a sync that adjusted shares; for one queued before
-  ledger versions — the first email versions' carries no fills — when the trade was
-  recorded says, set against when the report it came with was built, auto-record's
-  own bookings aside, and with no such report a trade dated after its session),
+  ledger versions, when the trade was recorded says, auto-record's own bookings
+  aside, set against when the report it came with was built — the latest, while it
+  has the email's session, kind and orders (the first email versions' carries no
+  fills: its text lists them) — or with no such report, when it was queued if it
+  carries its fills (older code queued it as it computed them), else when its
+  session closed: computed after that, its orders may not cover a trade recorded
+  since),
   withdraws it — unsent and never armed, paused or not, its decision standing — and
   the page and `pfm status` say it's withdrawn at once (for a signal older code saved
   without an email status, the page reads the retry queue). A trade recorded past the
@@ -816,15 +820,24 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   both unsent, neither booked nor checked, nothing waiting for either. The first
   email versions armed auto-record with an alert's orders when they computed it,
   email or not: dropped unsent, the alert takes that batch with it (not if an alert
-  email for its session went out before: they emailed a recompute too, and armed its
-  orders in place of the first's), and until its email goes out in time the page
-  doesn't say auto-record will book them. A cash edit withdraws nothing: it records
-  no trade the orders could repeat. Each email is tied to the report it carried by an
-  id: a later recompute of the same session never replaces the orders of an email
-  that went out or is still being retried (once it expired or was withdrawn, a
-  recompute's orders take their place), and reads as that email only with the very
-  orders it carried (orders equal to the alert's on the page, or to the previous
-  report's, are the same delivery: a retry that lands later updates both).
+  email for its session went out before — the last trade alert sent is logged apart
+  from later emails: they emailed a recompute too, and armed its orders in place of
+  the first's), and until its email goes out in time the page doesn't say
+  auto-record will book them — nor, for any batch, beside orders other than the
+  ones it holds. A cash edit withdraws nothing: it records no trade the orders could
+  repeat. Each email is tied to the report it carried by an id (one queued before
+  ids, by its session, kind and orders): a later recompute of the same session never
+  replaces the orders of an email that went out or is still being retried (once it
+  expired or was withdrawn, a recompute's orders take their place), and reads as
+  that email only with the very orders it carried (orders equal to the alert's on
+  the page, or to the previous report's, are the same delivery: a retry that lands
+  later updates both). Older code saved neither a last alert nor an email status:
+  its latest report counts as the alert, kept as above, while an email in the
+  retry queue carries its orders, or if the email log says an alert for its session
+  and kind went out once it was built (older code stamped both with the job's
+  start; a send-free recompute after it wasn't emailed) — unless auto-record is
+  armed with other orders for that session. Orders put back that older code saved
+  as not emailed read as the alert's email.
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).

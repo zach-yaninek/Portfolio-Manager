@@ -30,6 +30,7 @@ from app.jobs import (
     alert_late,
     alert_prefs,
     armed_alerts,
+    armed_with,
     catch_up,
     email_now,
     execution_deadline,
@@ -534,7 +535,10 @@ def latest_signal():
                            "execution_date": next_trading_day(
                                date.fromisoformat(session)).isoformat(),
                            # auto-record will book these at that session's closes
-                           "auto_record": auto_on and session in armed and not synced_after,
+                           # (armed with these orders: older code could arm others)
+                           "auto_record": (auto_on and session in armed and not synced_after
+                                           and armed_with(state, session,
+                                                          alert["report"]["trades"])),
                            "synced_after": synced_after,
                            # never on the page in their window (built, or put
                            # there by a recompute, after it): too late to place,

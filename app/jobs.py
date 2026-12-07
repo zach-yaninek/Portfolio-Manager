@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from time import time as _wall_seconds
@@ -115,6 +116,38 @@ def _orders(trades) -> list[tuple]:
 def _as_kept(trades) -> list[list]:
     """A trade list's orders as the state file keeps them (_orders, in lists)."""
     return [list(o) for o in _orders(trades)]
+
+
+def _order_set(trades) -> list[tuple]:
+    """A trade list's orders unsigned, in a fixed order: as an email lists
+    them (_text_orders)."""
+    return sorted((symbol, side, abs(dollars)) for symbol, side, dollars in _orders(trades))
+
+
+# an order line of an email's text, as every version wrote it:
+# "  1. SELL TLT       $1,200.00  (~15.0000 sh @ $80.00) ..."
+_ORDER_LINE = re.compile(r"^ +\d+\. +(BUY|SELL) +(\S+) +\$([\d,]+\.\d\d)\b", re.MULTILINE)
+
+
+def _text_orders(text: str | None) -> list[tuple] | None:
+    """The orders an email's text lists (_order_set), or None if it lists
+    none."""
+    return sorted((symbol, side.lower(), float(amount.replace(",", "")))
+                  for side, symbol, amount in _ORDER_LINE.findall(text or "")) or None
+
+
+def _carried_orders(message: dict) -> list[tuple] | None:
+    """The orders a trade alert's email carries (_order_set): its fills', or
+    — the first email versions queued it without them — the ones its text
+    lists."""
+    fills = message.get("fills")
+    return _order_set(fills["trades"]) if fills else _text_orders(message.get("text"))
+
+
+def _closed(session: str) -> datetime:
+    """When ``session`` closed (1 pm on an early close)."""
+    day = date.fromisoformat(session)
+    return datetime.combine(day, session_close(day), tzinfo=ET)
 
 
 def alert_late(alert: dict) -> bool:
@@ -221,8 +254,13 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
                         message["subject"], queued["subject"])
         return False
     now = clock()   # when it actually went out
+    alerted = _last_alert_email(state)      # before the log moves on
     state["last_email"] = {"at": _iso(now), "subject": message["subject"],
                            "kind": message.get("kind"), "session": message.get("session")}
+    if _priority(message) == 3:             # the last trade alert sent, kept apart
+        state["last_alert_email"] = state["last_email"]
+    elif alerted:
+        state["last_alert_email"] = alerted
     if message.get("kind") == "error":  # the once-a-day clock starts when one goes out
         state[_email_clock(bool(message.get("waits_for_you")))] = _iso(now)
     if queued is not None and (queued is message or _supersedes(message, queued)):
@@ -242,26 +280,44 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
         state.pop("attention_in_flight")
     fills = message.get("fills")
     if fills and now <= datetime.fromisoformat(message["deadline"]):
+        if (fills.get("ledger_version") is None and not fills.get("computed_at")
+                and (at := _computed_at(state, message))):
+            fills["computed_at"] = _iso(at)    # older code's: its batch keeps the note
         _arm_fills(state, fills)
     return True
+
+
+def _last_alert_email(state: dict) -> dict:
+    """The last trade alert that went out, as the email log has it: _deliver
+    keeps it apart from the emails after it (older code kept only the last
+    email, so only if that one was a trade alert)."""
+    if "last_alert_email" in state:
+        return state["last_alert_email"] or {}
+    sent = state.get("last_email") or {}
+    return sent if sent.get("kind") in ("rebalance", "urgent") else {}
 
 
 def _computed_at(state: dict, item: dict) -> datetime | None:
     """When the orders of a trade alert queued, or a batch armed, before
     ledger versions were computed, if anything says: its note
     (_note_computed), else the latest report while they are its orders —
-    its session, the email's kind, and the orders where it carries them."""
+    its session, the email's kind, and the orders it carries
+    (_carried_orders: one listing none is no report's) — else, for an
+    email queued with its fills, when it was queued (older code queued it
+    as it computed them, and kept that through retries)."""
     if item.get("computed_at"):
         return datetime.fromisoformat(item["computed_at"])
     queued = "subject" in item                     # an email, not a batch
-    fills = item.get("fills") if queued else item
     session = item.get("session") if queued else item.get("alert_session")
+    orders = _carried_orders(item) if queued else _order_set(item.get("trades"))
     report = state.get("last_report") or {}
-    if not (report.get("generated_at") and report.get("session") == session
+    if (report.get("generated_at") and report.get("session") == session
             and (not queued or report.get("kind") == item.get("kind"))
-            and (not fills or _orders(fills["trades"]) == _orders(report.get("trades")))):
-        return None
-    return datetime.fromisoformat(report["generated_at"])
+            and orders is not None and orders == _order_set(report.get("trades"))):
+        return datetime.fromisoformat(report["generated_at"])
+    if queued and item.get("fills") and item.get("queued_at"):
+        return datetime.fromisoformat(item["queued_at"])
+    return None
 
 
 def _note_computed(state: dict) -> None:
@@ -287,14 +343,15 @@ def _changed_since(services: Services, state: dict, item: dict) -> bool:
     when the orders were computed (_computed_at) — auto-record's bookings
     aside: they're its own (older code stamped a report with its job's
     start, then booked the alert before it). If nothing says when they were
-    computed, a trade dated after their session does."""
+    computed, they were computed after their session closed: a trade
+    recorded since then says (one recorded between that close and the run
+    that computed them included)."""
     fills = item.get("fills") or item
     version = fills.get("ledger_version")
     if version is not None:
         return services.ledger.trades_version() != version
-    if (at := _computed_at(state, item)) is not None:
-        return services.ledger.recorded_after(at)
-    return services.ledger.has_trades_after(item.get("session") or fills["alert_session"])
+    at = _computed_at(state, item) or _closed(item.get("session") or fills["alert_session"])
+    return services.ledger.recorded_after(at)
 
 
 def _acted_on(services: Services, state: dict, message: dict) -> str | None:
@@ -336,14 +393,96 @@ def _arm_fills(state: dict, fills: dict) -> None:
 
 def _carries(state: dict, key: str, message: dict) -> bool:
     """Whether ``message`` is the email of the saved signal at ``key``
-    (last_report_meta: the latest report; last_alert: the last alert)."""
+    (last_report_meta: the latest report; last_alert: the last alert): its
+    report id says — one queued before reports had ids, its session and
+    kind, and the orders it carries where it carries any (_carried_orders:
+    older code's recompute could save other orders for the same session)."""
     meta = state.get(key) or {}
     if message.get("report_id"):
         return meta.get("id") == message["report_id"]
-    # queued before reports had ids
     report = state.get("last_report") if key == "last_report_meta" else meta.get("report")
-    return bool(report and report.get("session") == message.get("session")
-                and report.get("kind") == message.get("kind"))
+    if not (report and report.get("session") == message.get("session")
+            and report.get("kind") == message.get("kind")):
+        return False
+    orders = _carried_orders(message)
+    return orders is None or orders == _order_set(report.get("trades"))
+
+
+def _put_back(state: dict) -> bool:
+    """Whether the latest report is the last alert's orders put back by a
+    recompute that code before 214cc1f saved as not emailed, under an id of
+    their own: they read as the alert's email (and the next run gives them
+    its status and id: _older_records)."""
+    meta, alert = state.get("last_report_meta") or {}, state.get("last_alert") or {}
+    report, issued = state.get("last_report") or {}, alert.get("report") or {}
+    return bool(meta.get("email") == "recomputed" and issued
+                and report.get("session") == issued.get("session")
+                and report.get("kind") == issued.get("kind")
+                and _orders(report.get("trades")) == _orders(issued.get("trades")))
+
+
+def _saved_status(state: dict, key: str) -> str | None:
+    """The email status saved with the signal at ``key`` (last_report_meta,
+    last_alert) — as older code's records read too. One it saved without
+    a status (bbab40b to 4fc071a kept none) is "queued" while an email in the
+    retry queue carries its orders (_carries), else "sent" if the last trade
+    alert that went out was for its session and kind and went out once it
+    was built (that code stamped both with its job's start: orders a
+    send-free recompute found after it weren't emailed) — unless
+    auto-record is armed for that session with other orders (that code
+    armed it with the email's, or the first email versions with what they
+    computed last)."""
+    meta = state.get(key) or {}
+    if meta.get("email") is not None:
+        return meta["email"]
+    pending = state.get("pending_email")
+    if pending and _carries(state, key, pending):
+        return "queued"          # (one a recompute here saved before this read it so)
+    if "email" in meta:
+        return None              # saved with none: no email went out for it
+    report = (state.get("last_report") if key == "last_report_meta" else meta.get("report")) or {}
+    sent = _last_alert_email(state)
+    if not (report.get("generated_at") and sent.get("at")
+            and sent.get("session") == report.get("session")
+            and sent.get("kind") == report.get("kind")
+            and datetime.fromisoformat(sent["at"]) >= datetime.fromisoformat(
+                report["generated_at"])):
+        return None
+    armed = [b for b in [state.get("pending_fills"), *state.get("queued_fills", [])]
+             if b and b["alert_session"] == report["session"]]
+    if armed and _order_set(armed[0]["trades"]) != _order_set(report.get("trades")):
+        return None
+    return "sent"
+
+
+def _older_records(state: dict) -> None:
+    """Bring what older code saved of the latest alert into this version's
+    shape, before a recompute replaces it or the retry queue's outcome lands
+    on it. Older code saved no last alert (bbab40b to 4fc071a): the latest
+    report, if its trade alert went out or still waits in the retry queue
+    (_saved_status), is that alert — kept as this version keeps its own, so
+    a recompute that finds other orders leaves its orders on the page. And
+    its orders put back by a recompute, saved as not emailed by code before
+    214cc1f, take the alert's email and id (_put_back)."""
+    report = state.get("last_report")
+    if (not state.get("last_alert") and report and report.get("trades")
+            and report.get("kind") in ("rebalance", "urgent")
+            and (email := _saved_status(state, "last_report_meta")) in ("sent", "queued")):
+        meta = state.get("last_report_meta") or {
+            "ledger_version": state.get("last_report_ledger_version")}
+        state["last_alert"] = {"report": report, "ledger_version": meta.get("ledger_version"),
+                               "email": email, "id": meta.get("id")}
+    if _put_back(state):
+        alert = state["last_alert"]
+        state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"))
+
+
+def armed_with(state: dict, session: str, trades) -> bool:
+    """Whether auto-record is armed for ``session`` with these orders: older
+    code could arm it with others than the alert the page shows."""
+    return any(b and b["alert_session"] == session
+               and _order_set(b["trades"]) == _order_set(trades)
+               for b in [state.get("pending_fills"), *state.get("queued_fills", [])])
 
 
 def _mark_email(state: dict, message: dict, status: str) -> None:
@@ -388,12 +527,12 @@ def email_now(services: Services, state: dict, key: str) -> str | None:
     expired once their deadline passed — the next run drops it unsent
     (_dropped_why: a trade alert only); one no longer in the retry queue was
     dropped from it (_deliver: older code left it said to be queued). Older
-    code saved no status with a signal: the retry queue says whether its
-    email waits there."""
-    email = (state.get(key) or {}).get("email")
+    code's records read as _saved_status says; the last alert's orders put
+    back by a recompute, as the alert (_put_back)."""
+    if key == "last_report_meta" and _put_back(state):
+        key = "last_alert"
+    email = _saved_status(state, key)
     pending = state.get("pending_email")
-    if email is None and pending and _carries(state, key, pending):
-        email = "queued"
     if email != "queued":
         return email
     if not (pending and _carries(state, key, pending)):
@@ -464,8 +603,7 @@ def _its_batch(state: dict, message: dict) -> str | None:
     if message.get("fills") or _priority(message) != 3:
         return None
     session = message.get("session")
-    sent = state.get("last_email") or {}
-    if sent.get("session") == session and sent.get("kind") in ("rebalance", "urgent"):
+    if _last_alert_email(state).get("session") == session:
         return None
     batches = [state.get("pending_fills"), *state.get("queued_fills", [])]
     return session if any(b and b["alert_session"] == session
@@ -1021,8 +1159,10 @@ def _accounted_for(services: Services, batch: dict) -> str | None:
     if _recorded(services, batch):
         return "fills were recorded by hand"
     synced, at = batch.get("confirmations"), services.ledger.holdings_synced_at()
-    if (synced is not None and services.ledger.holdings_confirmations() > synced
-            and at is not None and at >= execution_deadline(alert)):
+    if (at is not None and at >= execution_deadline(alert)
+            and (synced is None or services.ledger.holdings_confirmations() > synced)):
+        # (one armed without the count — by code before 4cd2637, or from an
+        # email it queued — was armed before the session closed)
         return "your brokerage sync replaced them"
     return None
 
@@ -1401,6 +1541,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     if state.get("needs_reconciliation"):
         _unsettled(services, state)
     _note_computed(state)       # before a recompute replaces the report they came with
+    _older_records(state)       # ...and before the retry queue's outcome lands on them
     _flush_pending_email(services, state, now, may_send)
     expected = latest_completed_session(now)
     expected_iso = expected.isoformat()
@@ -1550,6 +1691,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     emailed = None
     saved = report.to_dict()
     issued = state.get("last_alert") or {}
+    issued_email = _saved_status(state, "last_alert")
     email, inherited_id = None, None
     if recompute:
         # a recompute of a processed session is for the dashboard: its alert
@@ -1560,12 +1702,12 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         # alert first: it is the email's own record (older code saved its
         # orders put back by a recompute as not emailed). Different ones
         # weren't sent.
-        for before, meta in ((issued.get("report"), issued),
-                             (state.get("last_report"), state.get("last_report_meta"))):
+        for key, before in (("last_alert", issued.get("report")),
+                            ("last_report_meta", state.get("last_report"))):
             if (before and before.get("session") == report.session
                     and before.get("kind") == saved["kind"]
                     and _orders(before.get("trades")) == _orders(saved["trades"])):
-                email, inherited_id = (meta or {}).get("email"), (meta or {}).get("id")
+                email, inherited_id = _saved_status(state, key), (state.get(key) or {}).get("id")
                 break
         else:
             email = "recomputed" if report.actionable else None
@@ -1582,7 +1724,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     state["last_report_meta"] = {"ledger_version": version, "email": email, "id": report_id}
     state.pop("last_report_ledger_version", None)        # superseded by the meta
     keep_issued = (recompute and (issued.get("report") or {}).get("session") == report.session
-                   and issued.get("email") in ("sent", "queued"))
+                   and issued_email in ("sent", "queued"))
     if report.actionable and not keep_issued:
         # the orders stay on the Execution page until recorded or replaced by
         # a newer alert — a quiet report the next evening doesn't erase them,
