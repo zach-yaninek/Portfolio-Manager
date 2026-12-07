@@ -703,10 +703,13 @@ def _older_records(state: dict) -> None:
     (_saved_status), is that alert — kept as this version keeps its own, so
     a recompute that finds other orders leaves its orders on the page. Its
     orders put back by a recompute, saved as not emailed by code before
-    214cc1f, take the alert's email and id (_put_back). And an alert that
-    came too late to place (alert_late: older code emailed it after the
-    window it names) isn't auto-record's to book: this version arms none,
-    so the batch older code armed with its orders goes."""
+    214cc1f, take the alert's email and id (_put_back). And orders that
+    came too late to place (alert_late: older code emailed them after the
+    window they name) aren't auto-record's to book: this version arms none,
+    so the batch older code armed with them goes — the last alert's, or
+    those of the latest report older code saved (no email status) though it
+    isn't that alert: emailed on a later tick, say, it reads only that an
+    alert email for its session went out ("unconfirmed")."""
     report = state.get("last_report")
     if (not state.get("last_alert") and report and report.get("trades")
             and report.get("kind") in ("rebalance", "urgent")
@@ -718,9 +721,11 @@ def _older_records(state: dict) -> None:
     if _put_back(state):
         alert = state["last_alert"]
         state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"))
-    alert = state.get("last_alert") or {}
-    if alert.get("report") and alert_late(alert):
-        session, orders = alert["report"]["session"], _order_set(alert["report"]["trades"])
+    older = report if report and "email" not in (state.get("last_report_meta") or {}) else None
+    for late in (state.get("last_alert") or {}, {"report": older} if older else {}):
+        if not ((late.get("report") or {}).get("trades") and alert_late(late)):
+            continue
+        session, orders = late["report"]["session"], _order_set(late["report"]["trades"])
         kept = [b for b in _batches(state)
                 if not (b["alert_session"] == session and _order_set(b["trades"]) == orders)]
         if len(kept) < len(_batches(state)):

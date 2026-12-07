@@ -907,7 +907,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   report id) isn't, once that email is known to have carried other orders. Orders
   put back that older code saved as not emailed read as the alert's email. An
   alert older code emailed after the window its orders name reads too late to
-  place, and the batch it armed with them goes: this version arms none such. And
+  place, and the batch it armed with them goes, kept as the alert or not
+  (emailed on a later tick, its orders read unconfirmed): this version arms none
+  such. And
   once an email the first email versions queued goes out, a batch of theirs for
   its session holding other orders (their Recompute's, while it waited) goes too:
   auto-record books what reached you, or — that email carrying no fills to arm

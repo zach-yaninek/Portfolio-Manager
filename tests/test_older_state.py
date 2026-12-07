@@ -680,28 +680,38 @@ def test_a_recompute_that_finds_older_codes_queued_orders_reads_as_their_email(
     svc.ledger.close()
 
 
-def test_older_codes_alert_that_came_too_late_isnt_booked(outbox, monkeypatch):
+@pytest.mark.parametrize("sent", ["by the run that built it", "by a later tick"])
+def test_older_codes_alert_that_came_too_late_isnt_booked(outbox, monkeypatch, sent):
     """Check of 3fb74c6 (P3): older code processed Monday's session on
     Tuesday at 15:45 — after the 15:30 end of the window its alert names —
     emailed it and armed auto-record with it. Adopted, it read too late to
     place ("nothing is pre-selected") while the page said auto-record would
     book it, and Tuesday's close did. This version arms no alert that came
-    too late, nor keeps one older code armed."""
+    too late, nor keeps one older code armed — nor one it emailed on a later
+    tick (SMTP down at 15:45), whose record reads only that an alert email
+    for the session went out (unconfirmed, not adopted): its orders came too
+    late all the same (check of bc245b5)."""
     svc, rec = _services(auto=True)
     assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["emailed"] == REBALANCE_TUE
     st = load_state()
     late = "2026-11-10T15:45:00-05:00"
     report = {**st["last_report"], "generated_at": late}
+    at = late if sent == "by the run that built it" else "2026-11-10T15:48:00-05:00"
     state_mod.save_state({
         **{k: st[k] for k in KEPT if k != "last_report"}, "last_report": report,
-        "last_email": {"at": late, "subject": REBALANCE_TUE, "kind": "rebalance", "session": S},
+        "last_email": {"at": at, "subject": REBALANCE_TUE, "kind": "rebalance", "session": S},
         "pending_fills": {"alert_session": S, "trades": report["trades"]}})
     rec["t"] = et("2026-11-10 15:50")
     jobs.run_daily(svc, now=et("2026-11-10 15:50"))                # a tick: adopted
     client = _client(monkeypatch, svc)
     _pin(monkeypatch, "2026-11-10 15:55")
-    alert = _page(client)["alert"]
-    assert (alert["email"], alert["late"], alert["auto_record"]) == ("sent", True, False)
+    page = _page(client)
+    if sent == "by the run that built it":
+        alert = page["alert"]
+        assert (alert["email"], alert["late"], alert["auto_record"]) == ("sent", True, False)
+    else:
+        assert page["email"] == "unconfirmed" and page.get("alert") is None
+    assert "pending_fills" not in load_state()
     before = _held(svc)
     svc.advance_on_refresh = True
     rec["t"] = et("2026-11-10 16:40")
