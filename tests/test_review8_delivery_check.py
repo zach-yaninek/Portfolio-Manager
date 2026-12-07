@@ -14,13 +14,17 @@ Runs against FakeServices over a real ledger (tests/test_jobs.py helpers),
 SMTP mocked by the ``outbox`` fixture.
 """
 
+from datetime import datetime
+
 import pytest
 from fakes import TRADES, FakeServices
 from test_jobs import REBALANCE_TUE, _client, _failing_then, _pfm, _real_ledger_services, et
 
 import app.state as state_mod
 from app import jobs, notify
+from app.notify import send_email as REAL_SEND_EMAIL
 from app.state import load_state
+from core.calendar import ET
 
 
 @pytest.fixture
@@ -161,8 +165,8 @@ def test_a_cash_change_after_the_build_withdraws_the_first_send_only_if_unfunded
     assert outbox == [] and "pending_fills" not in st and "pending_email" not in st
     assert st["last_alert"]["email"] == res["withdrawn"] == "unfunded"
     assert _alert_email(client) == ("unfunded", "unfunded")
-    assert ("latest signal    rebalance for 2026-11-09 (its email withdrawn unsent: the cash "
-            "changed since it was computed, and no longer covers its buys)"
+    assert ("latest signal    rebalance for 2026-11-09 (its email withdrawn unsent: its buys "
+            "need more than the cash, less what's owed, plus its sells)"
             ) in _pfm(monkeypatch, capsys, svc)("2026-11-09 16:50", "status")
     svc.pos = 6
     res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
@@ -194,8 +198,8 @@ def test_a_queued_buy_the_cash_no_longer_covers_is_withdrawn(outbox, monkeypatch
     current sizing returned hold. The retry checks the alert's funding
     snapshot too: its buys need more than the cash now plus its sells, so
     it's withdrawn unsent and unarmed — said at once on the page, in the
-    status and by `pfm status` — and its decision stands, as for a queued
-    alert whose orders you acted on: they were on the page in time."""
+    status and by `pfm status` — and (check of 1379039, D1) it decided
+    nothing: the next close decides again, from the cash then."""
     svc, client = _queued_buy(monkeypatch, outbox)
     _page_clock(monkeypatch, "2026-11-09 16:50")
     assert client.put("/api/settings", json={"cash": 0}).status_code == 200
@@ -205,30 +209,37 @@ def test_a_queued_buy_the_cash_no_longer_covers_is_withdrawn(outbox, monkeypatch
     assert (status["pending_email"], status["queued_email"]) == (False, "unfunded")
     out = _pfm(monkeypatch, capsys, svc, up=up)("2026-11-09 16:50", "status")
     assert "(retrying)" not in out
-    assert (f"pending email    {BUY_TUE} (withdrawn unsent: the cash changed since it was "
-            "computed, and no longer covers its buys)") in out
+    assert (f"pending email    {BUY_TUE} (withdrawn unsent: its buys need more than the "
+            "cash, less what's owed, plus its sells)") in out
     jobs.run_daily(svc, now=et("2026-11-09 17:00"))                    # SMTP is back
     st = load_state()
     assert outbox == [] and "pending_email" not in st and "pending_fills" not in st
     assert st["last_alert"]["email"] == st["last_report_meta"]["email"] == "unfunded"
     out = _pfm(monkeypatch, capsys, svc, up=up)("2026-11-09 17:05", "status")
     assert "pending email" not in out and (     # out of the retry queue: still said
-        "(its email withdrawn unsent: the cash changed since it was computed") in out
+        "(its email withdrawn unsent: its buys need more than the cash") in out
+    # its orders, as computed, aren't what the cash funds: it decided nothing
+    # (check of 1379039, D1), and Tuesday's close decides again — a hold at $0
+    assert "undecided" in load_state()
     svc.pos = 6
-    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["kind"] == "quiet"
-    assert outbox == [] and "needs_reconciliation" not in load_state()
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["kind"] == "hold"
+    assert outbox == [CHECK_IN] and "needs_reconciliation" not in load_state()
     svc.ledger.close()
 
 
-@pytest.mark.parametrize("cash, goes", [(0.0, False), (300.0, False), (499.99, False),
-                                        (500.0, True), (5000.0, True)],
-                         ids=["cash to $0", "cash below the buy", "a cent short",
-                              "the same cash typed again", "a deposit"])
+@pytest.mark.parametrize("cash, goes", [(0.0, False), (300.0, False), (489.99, False),
+                                        (490.0, True), (499.99, True), (500.0, True),
+                                        (5000.0, True)],
+                         ids=["cash to $0", "cash below the buy", "a cent over $10 short",
+                              "$10 short", "a cent short", "the same cash typed again",
+                              "a deposit"])
 def test_a_queued_buy_goes_only_while_the_cash_funds_it(outbox, monkeypatch, cash, goes):
     """A cash edit withdraws the queued alert only if its buys no longer
     fit (fund_buys' rule: cash plus the proceeds of its sells that will
-    execute). The same cash typed again, or a deposit, leaves it fundable:
-    it goes, armed, and auto-record books it at the close."""
+    execute) by more than the smallest order the app sends ($10: check of
+    1379039, D1 — a cent short no longer withdraws it). A few dollars short,
+    the same cash typed again, or a deposit leaves it fundable: it goes,
+    armed, and auto-record books it at the close (the buy it funds)."""
     svc, client = _queued_buy(monkeypatch, outbox)
     assert client.put("/api/settings", json={"cash": cash}).status_code == 200
     jobs.run_daily(svc, now=et("2026-11-10 09:00"))
@@ -303,4 +314,310 @@ def test_an_alert_queued_before_the_funding_snapshot_is_checked_against_the_cash
     st = load_state()
     assert outbox == ([BUY_TUE] if goes else [])
     assert st["last_alert"]["email"] == ("sent" if goes else "unfunded")
+    svc.ledger.close()
+
+
+# ------------------------------------------------------ the check of 1379039
+
+
+def _fully_invested_alert_queued(monkeypatch, outbox):
+    """The real sizing (Services.suggestions, fund_buys) over a real ledger:
+    $1,000 of SPY and $1,000 cash, a 50/50 SPY/TLT target. Monday's alert —
+    buy TLT $1,000, all the cash — couldn't be sent (SMTP down for that run
+    only)."""
+    from test_review8_cash_owed import _RealSizing
+    svc = _RealSizing(auto=True, target={"SPY": 0.5, "TLT": 0.5})
+    svc.ledger.record_trade("SPY", "buy", 10, 100.0, "2026-10-01")
+    svc.ledger.set_cash(1000.0)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    res = jobs.run_daily(svc, now=et(MONDAY))
+    assert (res["kind"], res["emailed"]) == ("rebalance", None)
+    queued = load_state()["pending_email"]
+    assert [(t["symbol"], t["side"], t["dollars"]) for t in queued["fills"]["trades"]] == [
+        ("TLT", "buy", 1000.0)]
+    return svc, _client(monkeypatch, svc)
+
+
+def _brokerage_cash(svc, client, how, cash):
+    """Your brokerage's cash, typed in the header or synced (share counts
+    as the ledger has them) the next morning, before the open."""
+    morning = et("2026-11-10 08:30")
+    svc.ledger.clock = lambda: morning
+    if how == "cash edit":
+        _ok(client.put("/api/settings", json={"cash": cash}))
+    else:   # (the API stamps a sync with the real time: this one's is the test's)
+        assert svc.ledger.sync_positions({"SPY": 10}, {"SPY": 100.0, "TLT": 100.0},
+                                         "2026-11-10", cash=cash, at=morning) == []
+
+
+@pytest.mark.parametrize("cash", [997.42, 990.0], ids=["$2.58 short", "$10 short"])
+@pytest.mark.parametrize("how", ["cash edit", "sync with cash"])
+def test_a_queued_alert_a_few_dollars_short_still_goes(outbox, monkeypatch, how, cash):
+    """Check of 1379039 (D1, P2): queued overnight, the alert was a few
+    dollars short once your brokerage's cash was typed in or synced the next
+    morning — $997.42, not the $1,000 the ledger had (a fee, the fills' true
+    prices) — and the delivery check withdrew it whole, its decision
+    standing: Tuesday's close was quiet, though sizing still called for a
+    $997.42 TLT buy. A shortfall no bigger than the smallest order the app
+    sends (min_trade_dollars: $10) leaves the orders as computed: it goes,
+    armed, and auto-record books the buy the cash funds."""
+    svc, client = _fully_invested_alert_queued(monkeypatch, outbox)
+    _brokerage_cash(svc, client, how, cash)
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))                # SMTP back: the retry
+    st = load_state()
+    assert outbox == [BUY_TUE] and "pending_email" not in st
+    assert st["last_alert"]["email"] == "sent" and st["pending_fills"]
+    svc.pos = 6
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert load_state()["last_auto_record"]["count"] == 1
+    assert svc.ledger.cash == pytest.approx(0.0, abs=0.01)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("when", ["before its deadline", "after it"])
+@pytest.mark.parametrize("how", ["cash edit", "sync with cash"])
+def test_a_queued_alert_the_cash_no_longer_funds_decides_nothing(outbox, monkeypatch, capsys,
+                                                                 how, when):
+    """...(D1): more than that short — $600, not $1,000 — it is withdrawn as
+    unfunded, but its decision no longer stands. Its orders, as computed,
+    can't be what your cash funds: like an alert withdrawn unfunded on its
+    first send, it decided nothing — its signal says the next close decides
+    again, and that close does, sized from the cash then. So too if the run
+    that finds it is past its window (the Mac asleep through it)."""
+    svc, client = _fully_invested_alert_queued(monkeypatch, outbox)
+    _brokerage_cash(svc, client, how, 600.0)
+    if when == "before its deadline":
+        _page_clock(monkeypatch, "2026-11-10 09:05")
+        jobs.run_daily(svc, now=et("2026-11-10 09:00"))
+        st = load_state()
+        assert outbox == [] and "pending_email" not in st and "pending_fills" not in st
+        assert st["last_alert"]["email"] == st["last_report_meta"]["email"] == "unfunded"
+        assert "undecided" in st and "last_decision_period" not in st
+        for report in (st["last_report"], st["last_alert"]["report"]):
+            assert any("withdrawn before their email went out" in n
+                       and n.endswith("The next close decides again.") for n in report["notes"])
+        assert _alert_email(client) == ("unfunded", "unfunded")
+    svc.pos = 6
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert res["kind"] == "rebalance"
+    assert len(outbox) == 1 and "for Wed Nov 11" in outbox[0]
+    st = load_state()
+    assert st["last_decision_period"] == "2026-W46" and "undecided" not in st
+    assert st["last_alert"]["email"] == "sent"
+    buys = [t for t in st["last_alert"]["report"]["trades"] if t["side"] == "buy"]
+    assert [t["symbol"] for t in buys] == ["TLT"]
+    svc.ledger.close()
+
+
+def _real_smtp_path(monkeypatch, wall, slow_lookup: int, minutes: float):
+    """notify.send_email as it is (not mocked): it loads the email config —
+    the keychain lookup — then connects, logs in and hands the message
+    over. The ``slow_lookup``-th config load takes ``minutes`` (a locked
+    keychain's prompt, the Mac asleep mid-lookup); a message handed over is
+    logged at the time it is."""
+    cfg = notify.EmailConfig(host="smtp.example.invalid", port=587, user="me@example.invalid",
+                             password="pw", recipients=("me@example.invalid",),
+                             sender="me@example.invalid")
+    loads = {"n": 0}
+
+    def load(env_file=None):
+        loads["n"] += 1
+        if loads["n"] == slow_lookup:
+            wall["t"] += minutes * 60
+        return cfg
+
+    class SMTP:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def has_extn(self, name):
+            return True
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg):
+            wall["smtp"].append((datetime.fromtimestamp(wall["t"], ET).isoformat(),
+                                 msg["Subject"]))
+    monkeypatch.setattr(notify, "load_email_config", load)
+    monkeypatch.setattr(notify, "configured", lambda: load() is not None)
+    monkeypatch.setattr(notify, "send_email", REAL_SEND_EMAIL)
+    monkeypatch.setattr(notify.smtplib, "SMTP", SMTP)
+    return loads
+
+
+@pytest.mark.parametrize("minutes", [2, 0], ids=["past its window", "in time"])
+@pytest.mark.parametrize("path", ["first send", "retry"])
+def test_an_alert_whose_smtp_session_runs_past_its_window_isnt_handed_over(
+        outbox, monkeypatch, path, minutes):
+    """Check of 1379039 (D2): the deadline was checked before send_email's
+    own config load (a keychain lookup) and the SMTP connection and login:
+    two minutes there, and an alert for a 15:30 window was handed over at
+    15:31 — taken as sent in time, decided, its orders pre-selected. The
+    last check is made again in the SMTP session, once the server has taken
+    the login, right before the message is handed over: past its window
+    it isn't. It expired unsent; a first send decided nothing (the next
+    close decides again), its orders too late to place. In time, it goes."""
+    from test_review8_deadline_clock import _queued_monday, _wall_clock
+    svc = _queued_monday(monkeypatch, outbox) if path == "retry" else (
+        _real_ledger_services(auto=True))
+    wall = _wall_clock(monkeypatch, et("2026-11-10 15:29"))
+    # configured() is the first load; send_email's own is the second
+    _real_smtp_path(monkeypatch, wall, slow_lookup=2, minutes=minutes)
+    res = jobs.run_daily(svc, now=et("2026-11-10 15:29"))
+    st = load_state()
+    if not minutes:
+        assert wall["smtp"] == [("2026-11-10T15:29:00-05:00", REBALANCE_TUE)]
+        assert st["last_alert"]["email"] == "sent" and st["pending_fills"]
+        svc.ledger.close()
+        return
+    assert wall["smtp"] == [] and "pending_email" not in st and "pending_fills" not in st
+    assert st["last_alert"]["email"] == st["last_report_meta"]["email"] == "expired"
+    if path == "first send":
+        assert res["kind"] == "rebalance" and res["emailed"] is None
+        assert st["last_alert"]["late"] is True
+        assert "undecided" in st and "last_decision_period" not in st
+    page = _client(monkeypatch, svc).get("/api/signals/latest").json()
+    assert page["alert"]["email"] == "expired"                # nothing pre-selected
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("cash, goes", [(0.0, False), (500.0, True)],
+                         ids=["cash to $0", "cash unchanged"])
+def test_a_buy_the_first_email_versions_queued_is_checked_against_the_cash_now(
+        outbox, monkeypatch, cash, goes):
+    """Check of 1379039 (D3): the first email versions queued a trade alert
+    without fills, so the funding check skipped it — its $500 buy was mailed
+    after the cash fell to $0, though sizing said hold, and the batch they
+    armed for it stayed armed. Its orders are in its text (_text_orders):
+    with nothing saying what they were sized from, they're checked against
+    the cash now — unfunded, withdrawn with that batch, deciding nothing —
+    and with the cash unchanged it goes, as before."""
+    from test_jobs import _queued_by_older_code
+    rec = {"t": et("2026-10-01 18:00")}
+    svc = _real_ledger_services(auto=True, clock=lambda: rec["t"])
+    _sized_from_the_cash(svc)                                  # a $500 buy from the $500 cash
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    client = _client(monkeypatch, svc)
+    _ok(client.put("/api/settings", json={"cash": cash}))
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))
+    st = load_state()
+    assert "pending_email" not in st
+    if goes:
+        assert outbox == [BUY_TUE] and st["pending_fills"]["alert_session"] == "2026-11-09"
+        svc.ledger.close()
+        return
+    assert outbox == [] and "pending_fills" not in st
+    assert st["last_report_meta"]["email"] == "unfunded"
+    assert "undecided" in st and "last_decision_period" not in st
+    svc.ledger.close()
+
+
+def test_an_alert_sized_before_the_upgrade_says_what_its_buys_need(outbox, monkeypatch,
+                                                                   capsys):
+    """Check of 1379039 (D4): 3fb74c6 sized buys from the cash, not the cash
+    less what's owed, and queued its alerts without a funding snapshot.
+    Queued so while $50 was owed, the retry checks it against the cash now,
+    less what's owed: unfunded — and the page and `pfm status` said "the
+    cash changed since it was computed", though nothing wrote it. They say
+    what is so: its buys need more than the cash, less what's owed, plus its
+    sells. Withdrawn so, it decided nothing: the next close decides again."""
+    svc = _real_ledger_services(auto=True)                       # $500 cash
+    svc.ledger.record_trades([("SPY", "buy", 1, 550.0, "2026-11-02")], cash_delta=-550.0)
+    assert svc.ledger.cash_position() == (0.0, pytest.approx(50.0))
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    assert jobs.run_daily(svc, now=et(MONDAY))["emailed"] is None
+    st = load_state()
+    fills = st["pending_email"]["fills"]
+    del fills["cash_version"], fills["cash"]                     # as 3fb74c6 queued it
+    st["last_alert"].pop("cash_version", None)
+    state_mod.save_state(st)
+    revision = svc.ledger.cash_version()
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))
+    st = load_state()
+    assert svc.ledger.cash_version() == revision                 # no cash write since
+    assert outbox == [] and st["last_alert"]["email"] == "unfunded"
+    assert "undecided" in st
+    out = _pfm(monkeypatch, capsys, svc)("2026-11-10 09:05", "status")
+    assert "changed since" not in out
+    assert ("(its email withdrawn unsent: its buys need more than the cash, less what's "
+            "owed, plus its sells)") in out
+    notes = st["last_alert"]["report"]["notes"]
+    assert not any("changed" in n for n in notes)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("read", ["cash_version", "trades_version", "get_setting"])
+def test_a_ledger_read_failing_in_the_first_sends_delivery_check_queues_the_alert(
+        outbox, monkeypatch, read):
+    """Check of 1379039 (D5): the first send's delivery check reads the
+    ledger after the run took the session and the period; a read failing
+    there (a lock held past the timeout, a disk error) propagated out of the
+    run — the alert neither sent nor queued, nothing reported, the decision
+    standing, the next tick up to date. A check that can't be made is a send
+    that failed: the alert waits in the retry queue, and the next tick,
+    the ledger readable, sends it."""
+    import sqlite3
+    svc = _real_ledger_services(auto=True)
+    rendered, failing = [], {"on": True}
+    real_render, real_read = jobs.render_email, getattr(svc.ledger, read)
+
+    def render(report):
+        rendered.append(1)
+        return real_render(report)
+
+    def flaky(*a, **kw):
+        if rendered and failing["on"]:
+            raise sqlite3.OperationalError("database is locked")
+        return real_read(*a, **kw)
+    monkeypatch.setattr(jobs, "render_email", render)
+    monkeypatch.setattr(svc.ledger, read, flaky)
+    res = jobs.run_daily(svc, now=et(MONDAY))
+    failing["on"] = False
+    st = load_state()
+    assert (res["status"], res["emailed"]) == ("processed", None)
+    assert outbox == [] and st["pending_email"]["subject"] == REBALANCE_TUE
+    assert "database is locked" in st["pending_email"]["error"]
+    assert st["last_alert"]["email"] == "queued"
+    jobs.run_daily(svc, now=et("2026-11-09 17:05"))
+    assert outbox == [REBALANCE_TUE] and load_state()["pending_fills"]
+    svc.ledger.close()
+
+
+def test_an_email_that_cant_be_rendered_leaves_the_session_to_the_next_try(outbox,
+                                                                          monkeypatch):
+    """...(D5): nor is an alert lost when its email can't be rendered (or
+    the holdings snapshot it carries can't be read): that comes before the
+    run records anything. It records the failure — reported, as any — and
+    the session is left to the next try, which decides and sends it."""
+    svc = _real_ledger_services(auto=True)
+    real_render, broken = jobs.render_email, {"on": True}
+
+    def render(report):
+        if broken["on"]:
+            raise RuntimeError("template error")
+        return real_render(report)
+    monkeypatch.setattr(jobs, "render_email", render)
+    res = jobs.run_daily(svc, now=et(MONDAY))
+    st = load_state()
+    assert res["status"] == "error" and "template error" in res["error"]
+    assert "last_processed_session" not in st and "last_alert" not in st
+    assert "template error" in st["last_error"]["error"]
+    assert outbox == ["[PFM] Problem: daily update failed"]
+    broken["on"] = False
+    res = jobs.run_daily(svc, now=et("2026-11-09 17:45"))          # past the back-off
+    assert res["status"] == "processed" and outbox[-1] == REBALANCE_TUE
+    assert load_state()["last_alert"]["email"] == "sent"
     svc.ledger.close()

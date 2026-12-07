@@ -731,21 +731,28 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   trigger is checked over every session since the last processed one, so a flip on
   a day the Mac slept through is still caught. A session processed too late for its
   orders to be placed (its close came in, or the Mac woke, after their deadline,
-  below — or its run was held up past it before the alert could be handed to SMTP,
-  while the email was rendered, say: the page gets the orders only when the run
-  ends) counts as missed: it is shown (the Execution page says its orders came too
+  below — or its run was held up past it before the alert could be handed over to
+  the mail server, while the email was rendered, say: the page gets the orders only
+  when the run ends) counts as missed: it is shown (the Execution page says its orders came too
   late, and pre-selects none of them; older code didn't always mark an alert so: one
   it saved reads late if its note says so, or it was computed after their deadline),
   its orders are never sent, and — email or not — it decides nothing; the next close
   decides in its place, the period still due and the trigger looked for since the
   last close that decided. A late "hold" still decides (it orders nothing), and so
-  does an alert whose email was tried in time and then expired, or was withdrawn, in
-  the retry queue: its orders were on the page in time, and you may have placed them.
-  One withdrawn before its first send (the ledger moved while it was built: Alert
-  policy below) decides nothing either: its orders reached neither you nor the page,
-  and its signal says the next close decides again (if their deadline has passed by
-  the time the run ends, they came too late to place as well, and none is
-  pre-selected). Whether to trade is the
+  does an alert whose email was tried in time and then expired in the retry queue,
+  or was withdrawn there because trades were recorded: its orders were on the page in
+  time, and you may have placed them (those trades may be them). One withdrawn before
+  its first send (the ledger moved while it was built: Alert policy below) decides
+  nothing either: its orders reached neither you nor the page, and its signal says the
+  next close decides again (if their deadline has passed by the time the run ends,
+  they came too late to place as well, and none is pre-selected) — nor does one
+  withdrawn from the retry queue because your cash doesn't fund it (unfunded): its
+  orders, as computed, aren't what the cash funds, and the next close decides again,
+  sized from the cash then, in the context the alert was decided in (no session was
+  processed since: a queued alert doesn't outlive the next session's run). An
+  email that can't be rendered (or the holdings snapshot it carries read) leaves the
+  session undecided: the run records nothing, reports the failure, and the next try
+  decides it. Whether to trade is the
   configured trade rule (smart rule ± band), exactly as `run_backtest` applies it.
 - **Idempotent, sleep-proof jobs.** `run_daily` processes each session at most once
   (state file + inter-process `flock`), so the cron fire, the catch-up timer, app
@@ -814,22 +821,25 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   signal rather than that it is being retried; a report that goes out drops
   one still queued on the same once-a-day clock; and state is saved on every run, so a
   retry is never sent twice. "In time" is judged on the running job clock, not on a
-  time the job sampled earlier: a trade alert's deadline is checked immediately
-  before the email is handed to SMTP — the job's ledger reads, the email's
-  rendering, a Mac asleep mid-job all count (the time they took is counted on the
-  true clock, across a DST change too) — and auto-record is armed only if SMTP took
-  it by that deadline. What a delivery records is when it went out (the email's time, a
+  time the job sampled earlier: a trade alert's deadline is checked before the SMTP
+  session, and again in it once the server has taken the login, right before the
+  email is handed over — the job's ledger reads, the email's rendering, the keychain
+  lookup of the SMTP password, the connection and login, a Mac asleep mid-job all
+  count (the time they took is counted on the true clock, across a DST change too) —
+  and auto-record is armed only if SMTP took it by that deadline (the hand-over itself
+  is the one step after the check). What a delivery records is when it went out (the email's time, a
   report's once-a-day clock, a hold's notice), and so is the day a failure
   report or reminder counts for: a job started the evening before that fails after
   midnight reports it as the new day's, and a report or notice found before midnight
   that goes out after it is the new day's too. A report built on waking says it was
   computed then. A trade alert whose orders expired before it
   could be sent — new or queued — is never sent. Nor is one whose orders the ledger
-  has moved past: one delivery check, in the same path immediately before SMTP — right
-  before the deadline check, for the first send and every retry alike (the retry
-  queue also asks it before its own deadline check, so one found late says it was
-  withdrawn, and the page and `pfm status` ask it as they read) — sets the alert
-  against the two snapshots it carries. Its holdings snapshot: once you acted on its
+  has moved past: one delivery check, in the same path — right before the deadline
+  check, before the SMTP session and again in it, for the first send and every retry
+  alike (the retry queue also asks it before its own deadline check, so one found late
+  says it was withdrawn, and the page and `pfm status` ask it as they read; a check
+  that can't be made, a ledger read failing, is a send that failed: retried) — sets
+  the alert against the two snapshots it carries. Its holdings snapshot: once you acted on its
   orders — Record as executed for its alert, or any trade
   recorded since they were computed, whatever date it carries (its ledger version
   says: a fill entered or imported, a sync that adjusted shares; for one queued before
@@ -848,22 +858,27 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   from: the cash revision it was computed at (unchanged, so is their funding) and
   the cash less what's owed it was sized from. Once the cash was written since and
   its buys need more than the cash now (less what's owed) plus the proceeds of its
-  sells that will execute (the rule that sized them, within half a cent an order),
-  it is withdrawn as unfunded — a $500 buy sized from $500 cash, the cash then set to
-  $0, would otherwise go out though sizing now says hold. A deposit, the same cash
-  typed again, what's owed settled, or a drop its sells still cover withdraws
-  nothing: it goes as computed, and the next decision sizes from the cash then. One
-  queued before the funding snapshot (e59ec07 to 3fb74c6 saved none) is checked
-  against the cash now; the first email versions' carry no orders, and for them a
-  cash edit withdraws nothing. Withdrawn either way it is unsent and never armed,
+  sells that will execute (the rule that sized them) by more than the smallest order
+  the app sends (min_trade_dollars, $10 — sized now they'd differ by less than any
+  order it sends — or half a cent an order, rounding, if that's more), it is withdrawn
+  as unfunded — a $500 buy sized from $500 cash, the cash then set to $0, would
+  otherwise go out though sizing now says hold. A deposit, the same cash typed again,
+  what's owed settled, a few dollars' drift (a fee, the fills' true prices: $997.42
+  for a $1,000 buy), or a drop its sells still cover withdraws nothing: it goes as
+  computed, auto-record books the buys the cash funds, and the next decision sizes
+  from the cash then. One queued before the funding snapshot (e59ec07 to 3fb74c6
+  saved none) is checked against the cash now — less what's owed, though 3fb74c6
+  sized from the cash itself (so withdrawn, it says what its buys need, not that your
+  cash changed) — and so is one the first email versions queued without fills, by the
+  orders its text lists. Withdrawn either way it is unsent and never armed,
   paused or not, and the page and `pfm status` say so, and why, at once (for a
   signal older code saved without an email status, the page reads the retry
   queue — but if older code's own Recompute replaced the report that email came
   with by other orders, no signal on the page carries it, and only `pfm status`
-  says it was withdrawn, or expired). Withdrawn from the retry queue, its decision
-  stands: its orders were on
-  the page in time, and you may have placed them (a cash drop can be the trace of
-  one). Withdrawn on its first send — a fill recorded, or the cash changed, while
+  says it was withdrawn, or expired). Withdrawn from the retry queue because trades
+  were recorded, its decision stands: its orders were on the page in time, and you may
+  have placed them; withdrawn there as unfunded, it decided nothing (above: Decision
+  schedule). Withdrawn on its first send — a fill recorded, or the cash changed, while
   the report was built or its email rendered — its orders reached neither you nor
   the page (state is saved as the run ends): like orders built too late it decided
   nothing, its signal says the next close decides again, and that close does, on the
@@ -905,11 +920,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   recompute here that finds others replaces them on the page, while auto-record
   books the emailed ones. A "sent" older code marked by session and kind alone (no
   report id) isn't, once that email is known to have carried other orders. Orders
-  put back that older code saved as not emailed read as the alert's email. An
-  alert older code emailed after the window its orders name reads too late to
-  place, and the batch it armed with them goes, kept as the alert or not
-  (emailed on a later tick, its orders read unconfirmed): this version arms none
-  such. And
+  put back that older code saved as not emailed read as the alert's email. A
+  report older code saved that becomes the alert keeps the status it took as
+  the signal's too, so the two read alike once the batch that said it goes.
+  Whether orders older code saved came too late to place is judged once, and
+  kept with the alert: by when their email went out, as its log says — not by
+  the report's time, which older code's Recompute stamped anew — or, the log
+  having moved on to a later email, by when they were computed. Orders whose
+  email went out after the window they name (older code sent and armed until
+  the close) read too late to place, and the batch it armed with them goes,
+  kept as the alert or not: this version arms none such; one emailed in time
+  stays armed, whenever a recompute stamped it since. And
   once an email the first email versions queued goes out, a batch of theirs for
   its session holding other orders (their Recompute's, while it waited) goes too:
   auto-record books what reached you, or — that email carrying no fills to arm
@@ -945,7 +966,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   proceeds at fill prices — booked in one transaction that first re-checks the
   ledger, so a fill entered by hand meanwhile makes it stand down instead of
   booking twice, and cash edited (or what's owed settled) meanwhile makes it re-plan
-  the buys it can afford. It books all of an
+  the buys it can afford. The report says when it trimmed the buys to fit, and what
+  was owed — or that it booked none of them, the budget leaving nothing. It books
+  all of an
   alert's legs or none: if a fill-day close is missing it waits for it (up to five
   days) rather than book half a rebalance, and says so on the Execution page and in
   the next email. So it does for one the provider disputes — the leg's refreshed
@@ -1108,10 +1131,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, dropped (displaced from the retry
   queue), expired, withdrawn (you acted on its orders: trades recorded since they
-  were computed), unfunded (the cash changed since, and no longer covers its buys), or recomputed
+  were computed), unfunded (its buys need more than the cash, less what's owed, plus
+  its sells), or recomputed
   and not emailed — withdrawn and unfunded on its first send too; a queued trade
   alert reads withdrawn as soon as you act on its orders, unfunded as soon as the
-  cash no longer covers its buys, expired once they're past their deadline, a
+  cash doesn't cover its buys, expired once they're past their deadline, a
   queued check-in never does).
   The optimizer's current output appears below only as a labelled preview. The **Robinhood
   account-activity CSV import** (`core/portfolio/robinhood.py`) books real fills and

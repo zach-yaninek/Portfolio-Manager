@@ -43,20 +43,25 @@ After that:
   anything still owed for buys recorded beyond your cash, which the sells pay first. Quiet
   periods send one short check-in per decision period (toggle in the dashboard). If the
   Mac was asleep at the close, the alert arrives within ~20 minutes of waking — unless
-  its orders' window has passed by the time it would go out (checked right before it
-  is handed to the mail server, however long the run took): then it isn't sent (the
+  its orders' window has passed by the time it would go out (checked once the mail
+  server has taken the login, right before the email is handed over, however long the
+  run took): then it isn't sent (the
   Execution page shows its orders, none pre-selected), and the next close decides
   again. An email that fails
   to send is retried until its orders go stale (the end of the window it names: 3:30 pm,
   12:30 on an early close; an urgent alert's, the close) — it has then expired. Right
   before an alert goes out, first try or retry, the app checks its orders still fit
   your ledger: trades recorded after they were computed withdraw it, and so does a cash
-  change that leaves its buys more than your cash plus its sells (a deposit doesn't:
+  change that leaves its buys needing more than your cash plus its sells, by more than
+  the smallest order the app sends ($10: a deposit, or a few dollars' drift, doesn't —
   it goes as computed) — even once stale, if the next run hasn't dropped it yet.
   Either way it's never sent, the Execution page still shows its orders, none
   pre-selected, and it and `pfm status` say which at once (for one an earlier version
   of the app queued and then recomputed with other orders, only `pfm status` does).
-  One withdrawn on its first try decided nothing: the next close decides again.
+  One withdrawn on its first try, or on any try because your cash doesn't fund it,
+  decided nothing: the next close decides again, from the cash then (one withdrawn from
+  the retry queue because trades were recorded keeps its decision: they may be its
+  orders, placed from the Execution page).
 - Trade the next session. Trade sizes in alerts come from the holdings the app has on
   record, so keep them current — pick whichever is least effort:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The

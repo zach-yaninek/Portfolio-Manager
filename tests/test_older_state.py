@@ -780,3 +780,180 @@ def test_the_page_doesnt_say_auto_record_books_an_older_alert_the_run_holds(
     _pin(monkeypatch, "2026-11-10 16:45")
     assert _page(client)["alert"]["recorded"]          # nothing pre-selected after the hold
     svc.ledger.close()
+
+
+# ------------------------------------------------------------ the check of bc245b5
+
+BOOKED = {"TLT": 5.0, "SPY": 1200 / 700}      # Monday's orders, booked at Tuesday's closes
+
+
+def _fcb279c_recomputed(svc, at):
+    """fcb279c emailed Monday's alert at 16:40 and armed auto-record with a
+    ledger version; its Recompute signal now at ``at`` found the same
+    orders, and saved them as the latest report and as the last alert,
+    stamped anew (no ids, nothing said of lateness)."""
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["emailed"] == REBALANCE_TUE
+    st = load_state()
+    v = st["pending_fills"]["ledger_version"]
+    report = {**st["last_report"], "generated_at": et(at).isoformat(timespec="seconds")}
+    state_mod.save_state({
+        **{k: st[k] for k in KEPT if k != "last_report"}, "last_report": report,
+        "last_report_meta": {"ledger_version": v, "email": "sent"},
+        "last_alert": {"report": report, "ledger_version": v, "email": "sent"},
+        "last_email": {"at": "2026-11-09T16:40:00-05:00", "subject": REBALANCE_TUE,
+                       "kind": "rebalance", "session": S},
+        "pending_fills": {"alert_session": S, "trades": report["trades"], "ledger_version": v}})
+
+
+def _sent_by_older_codes_retry(at):
+    """Older code's retry sent the email waiting in the queue, logged with
+    that tick's start: 1fd8331 on armed auto-record with its fills on
+    delivery, up to the close (the first email versions had armed it when
+    they computed them)."""
+    st = load_state()
+    queued = st.pop("pending_email")
+    st["last_email"] = {"at": et(at).isoformat(timespec="seconds"), "subject": queued["subject"],
+                        "kind": queued["kind"], "session": queued["session"]}
+    if queued.get("fills"):
+        st["pending_fills"] = queued["fills"]
+    state_mod.save_state(st)
+
+
+@pytest.mark.parametrize("shape", ["bbab40b", "1fd8331", "7f23859", "fcb279c"])
+def test_an_alert_older_code_emailed_in_time_is_booked_though_recomputed_after_its_window(
+        outbox, monkeypatch, shape):
+    """Check of bc245b5 (P2): older code emailed Monday's alert on Monday
+    evening, in time, and armed auto-record with it; its Recompute signal
+    now on Tuesday at 15:45 — after the 15:30 end of the window, before the
+    close — found the same orders, stamping the report anew. bc245b5 read
+    them as too late to place by that stamp, and dropped the batch the
+    in-time email armed: Tuesday's close booked nothing. When the email
+    went out is the log's to say."""
+    svc, rec = _services(auto=True)
+    if shape == "fcb279c":
+        _fcb279c_recomputed(svc, "2026-11-10 15:45")
+    else:
+        _emailed_by_older_code(svc, shape)
+        _older_recompute(shape, "2026-11-10 15:45", 1.0)
+    rec["t"] = et("2026-11-10 15:50")
+    jobs.run_daily(svc, now=et("2026-11-10 15:50"))                # a tick after the upgrade
+    assert load_state().get("pending_fills")
+    if shape in ("7f23859", "fcb279c"):        # a batch with a version says what it carried
+        client = _client(monkeypatch, svc)
+        _pin(monkeypatch, "2026-11-10 15:55")
+        alert = _page(client)["alert"]
+        assert (alert["email"], alert["late"], alert["auto_record"]) == ("sent", False, True)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert _held(svc) == pytest.approx(BOOKED)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("shape", ["1fd8331", "7f23859"])
+def test_an_alert_older_code_retried_after_its_window_isnt_booked(outbox, monkeypatch, shape):
+    """Check of bc245b5 (P3): older code queued Monday's alert while SMTP
+    was down, and its retry sent it on Tuesday at 15:45 — after the 15:30
+    end of the window its email names (older code's deadline was the
+    close) — arming auto-record with it. Built in time, it read in time,
+    and Tuesday's close booked it. Orders whose email went out after their
+    window came too late to place, as the log says: this version arms none
+    such, nor keeps one older code armed."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, shape)
+    _sent_by_older_codes_retry("2026-11-10 15:45")
+    rec["t"] = et("2026-11-10 15:50")
+    jobs.run_daily(svc, now=et("2026-11-10 15:50"))
+    assert "pending_fills" not in load_state()
+    if shape == "7f23859":
+        client = _client(monkeypatch, svc)
+        _pin(monkeypatch, "2026-11-10 15:55")
+        alert = _page(client)["alert"]
+        assert (alert["email"], alert["late"], alert["auto_record"]) == ("sent", True, False)
+    before = _held(svc)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert _held(svc) == before and "last_auto_record" not in load_state()
+    svc.ledger.close()
+
+
+def test_an_adopted_alert_reads_the_same_on_its_signal_once_its_batch_is_booked(
+        outbox, monkeypatch):
+    """Check of bc245b5 (P3): 7f23859 emailed Monday's alert at 16:40 (armed
+    with a ledger version), and its Recompute signal now at 18:00 found the
+    same orders: the batch says they went out — adopted as the alert,
+    "sent". Tuesday's run booked the batch and stopped short of a report (a
+    decision symbol's close missing): the alert still read "sent", but the
+    very same report, as the signal, read "unconfirmed" — one above the
+    other on the page. The status adopted is saved with the signal too."""
+    svc, rec = _services(auto=True)
+    _emailed_by_older_code(svc, "7f23859")
+    _older_recompute("7f23859", "2026-11-09 18:00", 1.0)
+    rec["t"] = et("2026-11-09 18:20")
+    jobs.run_daily(svc, now=et("2026-11-09 18:20"))
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-09 18:25")
+    page = _page(client)
+    assert page["email"] == page["alert"]["email"] == "sent"
+    svc.advance_on_refresh = True
+    svc.missing = ["UUP"]
+    rec["t"] = et("2026-11-10 16:40")
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "incomplete_closes"
+    assert "pending_fills" not in load_state()                     # booked
+    _pin(monkeypatch, "2026-11-10 16:45")
+    page = _page(client)
+    assert page["email"] == page["alert"]["email"] == "sent"
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("shape", ["bbab40b", "1fd8331"])
+def test_a_recompute_that_finds_the_orders_the_email_log_says_went_out_reads_as_sent(
+        outbox, monkeypatch, shape):
+    """Check of bc245b5 (P3): older code queued Monday's alert ($1,200), and
+    its send-free Recompute, after you added cash, saved $1,800. This
+    version sent the queued email, and logged the orders it carried. You
+    took the cash back out, and a Recompute here found the $1,200 again: it
+    said "recomputed after the alert: these orders were not emailed", on
+    the signal and as the alert — the log says the email carried exactly
+    these."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, shape)
+    _older_recompute(shape, "2026-11-09 18:00", 1.5)
+    rec["t"] = et("2026-11-09 18:20")
+    jobs.run_daily(svc, now=et("2026-11-09 18:20"))                # this version sends it
+    assert outbox == [REBALANCE_TUE] and load_state()["last_alert_email"]["orders"]
+    client = _client(monkeypatch, svc)
+    _optimizer_finds(svc, 1.0)
+    _recompute(client, monkeypatch, "2026-11-09 18:40")             # Monday's again
+    page = _page(client)
+    assert (_orders(page["alert"]["trades"]), page["email"], page["alert"]["email"]) == (
+        MONDAY, "sent", "sent")
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("shape", ["bbab40b", "1fd8331"])
+def test_an_older_alert_stays_offered_after_the_next_close(outbox, monkeypatch, shape):
+    """Check of bc245b5 (P2): auto-record off (the default). A fill was
+    entered on Monday at 16:20 — after the close, before older code's 16:40
+    run computed Monday's alert — dated Monday. Once Tuesday's run replaced
+    the report, the page read the alert (saved before ledger versions) by
+    its session's close: "recorded since", so nothing to record from it,
+    though nothing was recorded after its orders were computed. The alert's
+    own report says when they were."""
+    svc, rec = _services(auto=False)
+    rec["t"] = et("2026-11-09 16:20")
+    svc.ledger.record_trade("UUP", "buy", 1.0, 28.0, S, source="manual")
+    _emailed_by_older_code(svc, shape)                              # its 16:40 run
+    rec["t"] = et("2026-11-09 17:00")
+    jobs.run_daily(svc, now=et("2026-11-09 17:00"))                 # adopts it
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-09 17:05")
+    assert _page(client)["alert"]["recorded"] is False
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["session"] == "2026-11-10"
+    _pin(monkeypatch, "2026-11-10 16:45")
+    alert = _page(client)["alert"]
+    assert (alert["session"], alert["recorded"]) == (S, False)
+    svc.ledger.close()

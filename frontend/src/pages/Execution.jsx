@@ -247,8 +247,8 @@ const EMAIL_NOTE = {
   withdrawn_since_close: " — its alert email was withdrawn unsent: trades were recorded " +
     "after its session closed, and the earlier version of the app that queued it didn't " +
     "note when its orders were computed, so the same orders could repeat them.",
-  unfunded: " — its alert email was withdrawn unsent: your cash changed since it was " +
-    "computed, and no longer covers its buys.",
+  unfunded: " — its alert email was withdrawn unsent: its buys need more than your cash, " +
+    "less what's owed, plus its sells.",
   recomputed: " — recomputed after the alert: these orders were not emailed.",
   // an earlier version's email log says an alert for this session went out, not with what
   unconfirmed: " — an alert email for this session went out, but an earlier version of " +

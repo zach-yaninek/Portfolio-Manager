@@ -178,8 +178,8 @@ _DROPPED = {"withdrawn": "withdrawn unsent: trades were recorded since it was co
                                      "session closed, and the earlier version of this app "
                                      "that queued it didn't note when its orders were "
                                      "computed",
-            "unfunded": "withdrawn unsent: the cash changed since it was computed, and no "
-                        "longer covers its buys",
+            "unfunded": "withdrawn unsent: its buys need more than the cash, less what's "
+                        "owed, plus its sells",
             "expired": "expired unsent: its orders expired before it could go out"}
 
 

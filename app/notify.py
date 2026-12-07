@@ -24,6 +24,7 @@ import shutil
 import smtplib
 import ssl
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -152,8 +153,13 @@ def build_message(cfg: EmailConfig, subject: str, text: str, html: str | None = 
 
 
 def send_email(subject: str, text: str, html: str | None = None,
-               cfg: EmailConfig | None = None, timeout: float = 30.0) -> None:
-    """Send one message; raises RuntimeError if alerts aren't configured."""
+               cfg: EmailConfig | None = None, timeout: float = 30.0,
+               last_check: Callable[[], None] | None = None) -> None:
+    """Send one message; raises RuntimeError if alerts aren't configured.
+    ``last_check`` runs in the SMTP session once the server has taken the
+    login, right before the message is handed over — after the config load
+    (a keychain lookup), the connection and the login: raising, it stops the
+    message there, unsent."""
     cfg = cfg or load_email_config()
     if cfg is None:
         raise RuntimeError("email alerts are not configured — run `pfm email setup`")
@@ -162,6 +168,8 @@ def send_email(subject: str, text: str, html: str | None = None,
     if cfg.port == 465:
         with smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=timeout, context=context) as smtp:
             smtp.login(cfg.user, cfg.password)
+            if last_check is not None:
+                last_check()
             smtp.send_message(msg)
         return
     with smtplib.SMTP(cfg.host, cfg.port, timeout=timeout) as smtp:
@@ -174,6 +182,8 @@ def send_email(subject: str, text: str, html: str | None = None,
         smtp.starttls(context=context)
         smtp.ehlo()
         smtp.login(cfg.user, cfg.password)
+        if last_check is not None:
+            last_check()
         smtp.send_message(msg)
 
 

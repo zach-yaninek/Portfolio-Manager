@@ -346,3 +346,30 @@ def test_a_report_saved_before_owed_was_reported_reads_as_nothing_owed(mails):
            "unmanaged": [], "asset_flips": [], "notes": []}
     text = render_text(SignalReport(**old))
     assert "Strategy capital $1,800.00 (cash $0.00)." in text and "owed" not in text
+
+
+def test_auto_record_says_when_whats_owed_leaves_nothing_for_the_buys(mails):
+    """Check of 1379039 (cash F3): an alert not sized from what's owed (as
+    the version before this one sized it: FakeServices' fixed orders, sell
+    TLT $1,200, buy SPY $1,200), armed with $1,320 owed from a buy recorded
+    before it. Tuesday's booking budgets $0 - $1,320 + $1,200 < 0: the SPY
+    buy isn't booked (scale 0), and the note said only that 1 trade was —
+    neither the buy left out nor what was owed (a scale of 0 read as not
+    scaled). It says both."""
+    svc = _real_ledger_services(auto=True)                       # TLT 20, $500 cash
+    jobs.record_as_executed(svc.ledger, [("SPY", "buy", 2.6, 700.0, "2026-11-06")],
+                            cash_delta=-1_820.0)
+    assert (svc.ledger.cash, svc.ledger.cash_owed) == (0.0, pytest.approx(1_320.0))
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))
+    assert load_state()["pending_fills"]["alert_session"] == "2026-11-09"
+    svc.advance_on_refresh = True
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    st = load_state()
+    info = st["last_auto_record"]
+    assert (info["count"], info["owed"]) == (1, 1_320.0)
+    assert svc.ledger.position_quantity("SPY") == pytest.approx(2.6)   # the buy: not booked
+    (note,) = [n for n in st["last_report"]["notes"] if n.startswith("Auto-recorded")]
+    assert note.startswith("Auto-recorded 1 trades from the 2026-11-09 alert at 2026-11-10 "
+                           "closing prices (its buys not booked: the cash, less the $1,320.00 "
+                           "owed, and the sell proceeds at those prices fund none of them)."), note
+    svc.ledger.close()
