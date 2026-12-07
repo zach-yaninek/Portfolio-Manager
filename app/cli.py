@@ -173,6 +173,8 @@ def cmd_refit(_args) -> None:
 
 # a trade alert in the retry queue the next run drops unsent, as the page says it
 _DROPPED = {"withdrawn": "withdrawn unsent: trades were recorded since it was computed",
+            "unfunded": "withdrawn unsent: the cash changed since it was computed, and no "
+                        "longer covers its buys",
             "expired": "expired unsent: its orders expired before it could go out"}
 
 
@@ -195,10 +197,11 @@ def cmd_status(_args) -> None:
                                  if last_email else "—"))
     # what you can end between runs, as it stands now — worked out only when
     # the state has any of it (holds, a wait for auto-record, orders waiting
-    # to be emailed: recorded since, they're withdrawn; past their deadline,
-    # expired — a trade alert, whether or not older code gave it its fills,
-    # as jobs._priority tells): with no service to ask, that reads the ledger
-    # and, for a batch auto-record waits on, the price cache
+    # to be emailed: recorded since, or their buys no longer funded, they're
+    # withdrawn; past their deadline, expired — a trade alert, whether or not
+    # older code gave it its fills, as jobs._priority tells): with no service
+    # to ask, that reads the ledger and, for a batch auto-record waits on, the
+    # price cache
     now = {"holds": [], "pending_email": state.get("pending_email"),
            "last_error": state.get("last_error")}
     waiting = state.get("pending_email") or {}
@@ -215,7 +218,11 @@ def cmd_status(_args) -> None:
     if report and report.get("market"):
         m = report["market"]
         print(f"market regime    {m['regime']} (P(bear)={m['p_bear']:.0%}) as of {m['as_of']}")
-        print(f"latest signal    {report['kind']} for {report['session']}")
+        # its email withdrawn unsent (last before SMTP, first send or retry), as
+        # the page says it: once out of the retry queue, nothing else does
+        gone = (state.get("last_report_meta") or {}).get("email")
+        print(f"latest signal    {report['kind']} for {report['session']}"
+              + (f" (its email {_DROPPED[gone]})" if gone in ("withdrawn", "unfunded") else ""))
     if now["holds"]:   # no failure: only you can end it
         from app.jobs import on_hold
         print(f"WAITING FOR YOU  {on_hold([h['alert_session'] for h in now['holds']])}")

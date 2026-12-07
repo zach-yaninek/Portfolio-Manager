@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtDateTime, fmtNum, fmtPct, fmtUsd, get, post, put } from "../api.js";
 
 const RECOMPUTE_MSG = {
@@ -243,6 +243,8 @@ const EMAIL_NOTE = {
   expired: " — its alert email couldn't be sent before the orders expired.",
   withdrawn: " — its alert email was withdrawn unsent: trades were recorded since it was " +
     "computed, and the same orders could repeat them.",
+  unfunded: " — its alert email was withdrawn unsent: your cash changed since it was " +
+    "computed, and no longer covers its buys.",
   recomputed: " — recomputed after the alert: these orders were not emailed.",
   none: " — no alert email went out for it.",
 };
@@ -251,7 +253,7 @@ const KIND_LABEL = {
   rebalance: "REBALANCE", urgent: "URGENT REBALANCE", hold: "HOLD", quiet: "NO DECISION DUE",
 };
 
-export default function Execution({ onCashChange, onCashSaved }) {
+export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   const [signal, setSignal] = useState(undefined);   // saved report: what the alert said
   const [preview, setPreview] = useState(null);      // current optimizer output
   const [error, setError] = useState("");
@@ -262,8 +264,14 @@ export default function Execution({ onCashChange, onCashSaved }) {
   const [execDate, setExecDate] = useState("");
   const [recording, setRecording] = useState(false);
   const [recorded, setRecorded] = useState("");
+  // the cash your brokerage shows now: asked for once your cash was set after
+  // the alert (it may already include its fills), never pre-filled
+  const [brokerCash, setBrokerCash] = useState("");
+  const filledFor = useRef(undefined);   // the alert the fill edits are for
 
-  const load = useCallback(() => {
+  // keep: after a record refused for the cash alone, the edits stay (the
+  // fills you made are the same) while the cash and what it says reload
+  const load = useCallback((keep = false) => {
     get("/api/signals/latest")
       .then((report) => {
         setSignal(report);
@@ -271,15 +279,21 @@ export default function Execution({ onCashChange, onCashSaved }) {
         // after a quieter close, until recorded or replaced by a newer alert);
         // pre-select only if nothing was recorded since that alert
         const alert = report?.alert;
+        // ...for the same alert and orders (a recompute may replace them)
+        const key = alert ? JSON.stringify([alert.session, (alert.trades ?? []).map(
+          (t) => [t.symbol, t.side, t.quantity, t.price])]) : null;
+        if (keep === true && filledFor.current === key) return;
+        filledFor.current = key;
         const next = {};
         (alert?.trades ?? []).forEach((t) => {
-          // an alert whose email expired or was withdrawn unsent, or too late to
-          // place (never on the page in its window; alerts paused: no email),
+          // an alert whose email expired or was withdrawn unsent (trades since, or
+          // buys the cash no longer covers), or too late to place (never on the
+          // page in its window; alerts paused: no email),
           // was never yours to execute,
           // orders auto-record will book are left to it, and a brokerage sync
           // after their session closed already shows what you hold
           next[t.symbol] = { on: !alert.recorded && !alert.synced_after && !alert.late &&
-                                 !["expired", "withdrawn"].includes(alert.email) &&
+                                 !["expired", "withdrawn", "unfunded"].includes(alert.email) &&
                                  !alert.auto_record && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });
@@ -299,7 +313,9 @@ export default function Execution({ onCashChange, onCashSaved }) {
 
   const setFill = (sym, patch) => setFills((f) => ({ ...f, [sym]: { ...f[sym], ...patch } }));
 
-  const recordFills = async () => {
+  // how: "net" moves your cash by the fills' net; "cash" saves the cash your
+  // brokerage shows now with them; "shares" leaves your cash as it is
+  const recordFills = async (how) => {
     const trades = (signal?.alert?.trades ?? [])
       .filter((t) => fills[t.symbol]?.on)
       .map((t) => ({ symbol: t.symbol, side: t.side,
@@ -314,10 +330,14 @@ export default function Execution({ onCashChange, onCashSaved }) {
     setRecorded("");
     try {
       const res = await post("/api/trades/executed", {
-        trades, adjust_cash: true, executed_at: execDate || null,
+        trades, executed_at: execDate || null,
+        ...(how === "cash" ? { cash: Number(brokerCash) } : { adjust_cash: how !== "shares" }),
         // the ledger this form was filled against: a double submit or a stale
         // tab books nothing (409) instead of the same fills twice
         expected_version: signal?.ledger_version ?? null,
+        // ...and the cash: a cash edit, a sync or a hold settled since (another
+        // tab) books nothing either
+        expected_cash_version: signal?.cash_version ?? null,
         // whose orders these are: that alert's trades are then settled
         alert_session: signal?.alert?.session ?? null });
       // remounts the page with the recorded state; cash stops at $0, and
@@ -325,11 +345,23 @@ export default function Execution({ onCashChange, onCashSaved }) {
       onCashChange?.(res.cash, res.cash_owed);
     } catch (err) {
       // nothing was booked (all or nothing): keep the edits so the row can be fixed
-      setRecorded(err.message.includes("recorded since")
+      const stale = err.message.includes("recorded since");
+      const cash = err.message.includes("cash was changed since") ||
+        err.message.includes("set after this alert");
+      setRecorded(stale
         ? "Fills were recorded since this page loaded — nothing was booked. " +
           "Check the ledger (reloaded below) before recording again."
-        : err.message);
-      if (err.message.includes("recorded since")) load();
+        : cash
+          ? "Your cash was changed since this page loaded (another tab, a sync or the " +
+            "scheduled job) — nothing was booked. Check it, reloaded above, before " +
+            "recording again."
+          : err.message);
+      if (stale) load();
+      if (cash) {
+        load(true);
+        // the header's box too, without reloading the page (your edits stay)
+        get("/api/settings").then((s) => onCashLoaded?.(s.cash, s.cash_owed)).catch(() => {});
+      }
     } finally {
       setRecording(false);
     }
@@ -347,6 +379,12 @@ export default function Execution({ onCashChange, onCashSaved }) {
   // still the newest signal, to show what was booked)
   const showOrders = orders.length > 0 && (!alert.recorded || alert.session === signal.session);
   const selected = orders.filter((t) => fills[t.symbol]?.on).length;
+  // your cash set after this alert (or maybe: an earlier version of the app
+  // saved it) may already include its fills: they're recorded with the cash
+  // your brokerage shows now, or as shares only
+  const reconciled = !!alert?.cash_set_after;
+  const brokerValue = brokerCash.trim() === "" ? NaN : Number(brokerCash);
+  const brokerValid = Number.isFinite(brokerValue) && brokerValue >= 0;
 
   return (
     <>
@@ -410,19 +448,57 @@ export default function Execution({ onCashChange, onCashSaved }) {
               then leaves them to you).
             </div>
           )}
+          {reconciled && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              {alert.cash_set_unknown
+                // an earlier version of the app saved the alert, and didn't
+                // note when your cash was set: it may have been after it
+                ? <>An earlier version of the app saved this alert, and didn't note when your
+                  cash was set ({fmtUsd(signal.ledger_cash)} in the ledger): it may already
+                  include these fills, so recording them won't add their net to it.</>
+                : <>Your cash was set after this alert ({fmtUsd(signal.ledger_cash)} in the
+                  ledger), so it may already include these fills: recording them won't add
+                  their net to it.</>}
+              {" "}Enter the cash your brokerage shows now — it's saved with the fills — or
+              record the shares only and keep your cash as it is.
+            </div>
+          )}
           <FillTable trades={orders} fills={fills} setFill={setFill} />
-          <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14 }}>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14,
+                        flexWrap: "wrap" }}>
             <label className="sub">
               filled on{" "}
               <input type="date" value={execDate} onChange={(e) => setExecDate(e.target.value)} />
             </label>
-            <button className="primary" disabled={!selected || recording} onClick={recordFills}>
-              {recording ? "Recording…" : `Record ${selected} as executed`}
-            </button>
-            <span className="sub">
-              Sells are listed first — their proceeds fund the buys. Adjust shares and price
-              to your actual fills; cash updates automatically.
-            </span>
+            {reconciled ? (
+              <>
+                <label className="sub">
+                  cash your brokerage shows now{" "}
+                  <input className="cell" type="number" step="0.01" min="0" value={brokerCash}
+                    placeholder="brokerage cash" aria-label="Cash your brokerage shows now"
+                    style={{ width: 130 }} onChange={(e) => setBrokerCash(e.target.value)} />
+                </label>
+                <button className="primary" disabled={!selected || recording || !brokerValid}
+                  onClick={() => recordFills("cash")}>
+                  {recording ? "Recording…" : `Record ${selected} with this cash`}
+                </button>
+                <button className="ghost" disabled={!selected || recording}
+                  onClick={() => recordFills("shares")}>
+                  Record {selected}, shares only
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="primary" disabled={!selected || recording}
+                  onClick={() => recordFills("net")}>
+                  {recording ? "Recording…" : `Record ${selected} as executed`}
+                </button>
+                <span className="sub">
+                  Sells are listed first — their proceeds fund the buys. Adjust shares and
+                  price to your actual fills; cash updates automatically.
+                </span>
+              </>
+            )}
           </div>
           {recorded && <div className="sub" style={{ marginTop: 8 }}>{recorded}</div>}
         </section>
@@ -435,7 +511,8 @@ export default function Execution({ onCashChange, onCashSaved }) {
             Not a scheduled trade. Orders are due only on decision days or a regime trigger,
             when an alert is sent; this shows where today's estimates would point
             ({preview.action}). Strategy capital {fmtUsd(preview.capital)} (cash{" "}
-            {fmtUsd(preview.cash)}).
+            {fmtUsd(preview.cash)}
+            {preview.cash_owed > 0.005 && <>, less {fmtUsd(preview.cash_owed)} owed</>}).
           </div>
           {preview.unmanaged.length > 0 && (
             <div className="sub">

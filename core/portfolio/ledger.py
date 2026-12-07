@@ -15,6 +15,7 @@ Quantities are REAL throughout: Robinhood positions are fractional shares.
 from __future__ import annotations
 
 import functools
+import json
 import math
 import re
 import sqlite3
@@ -29,8 +30,12 @@ LONG_TERM_DAYS = 365
 _QTY_EPS = 1e-9
 # a shortfall beyond the cash under this, or under the rounding a record says its
 # prices may put the cash off by (an average price shown to the cent, on a buy that
-# spends all the cash), is rounding, not a debt: cash just stops at $0
+# spends all the cash), is rounding, not a debt: cash just stops at $0 — for records
+# that say whose they are (an alert's), once what they leave together says so: until
+# then the shortfall is kept for their next record (_move_cash)
 _ROUNDING = 1.0
+# less than this left short isn't kept: the cash is in cents
+_HALF_CENT = 0.005
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -95,6 +100,12 @@ class LedgerChanged(ValueError):
 
 class CashChanged(LedgerChanged):
     """Cash moved since the caller planned against it."""
+
+
+class CashReconciled(LedgerChanged):
+    """Your brokerage's cash was set (a cash edit, a hold settled, a sync
+    with cash, fills recorded with it) since the revision a caller would move
+    it from: that balance may already include what the move adds."""
 
 
 class OversellError(ValueError):
@@ -378,7 +389,11 @@ class Ledger:
                       expected_cash: float | None = None,
                       settings: dict[str, str] | None = None,
                       expected_settings: dict[str, str | None] | None = None,
-                      rounding: float = 0.0) -> list[int]:
+                      rounding: float = 0.0, *, cash: float | None = None,
+                      expected_owed: float | None = None,
+                      expected_cash_version: int | None = None,
+                      cash_not_set_since: int | None = None,
+                      carry: str | None = None) -> list[int]:
         """Record several trades, in the given order, as one transaction: all
         of them or — if any is rejected, e.g. an oversell — none.
 
@@ -388,24 +403,44 @@ class Ledger:
         (LedgerChanged) and move cash by ``cash_delta`` from its current
         value (_move_cash: never below $0, what's beyond it owed — past
         ``rounding``, how far the prices may put the cash off, e.g. half a cent
-        a share of an alert's fills, at average prices shown to the cent): concurrent
+        a share of an alert's fills, at average prices shown to the cent; within
+        it, for the records ``carry`` names — an alert's — kept for their next
+        record, carried_shortfall): concurrent
         submissions can neither lose a cash update nor book the same fills
-        twice. ``expected_settings`` refuses
+        twice. Or, instead of moving it, set the cash to ``cash``: your
+        brokerage's balance with these fills in it (it settles what's owed).
+        ``expected_settings`` refuses
         likewise if any of these settings changed (None: unset) — e.g. a
         brokerage sync that moved no trade. ``expected_cash`` refuses
-        (CashChanged) if cash moved since a plan was funded from it. Trades
+        (CashChanged) if cash moved since a plan was funded from it, and
+        ``expected_owed`` likewise if what's owed did (a plan funded from the
+        cash less what's owed: setting the cash settles what's owed, even
+        when it leaves the cash as it was); ``expected_cash_version`` if the
+        cash was written at all since that revision (cash_version: a form
+        filled against it is stale); and ``cash_not_set_since``
+        (CashReconciled) if your brokerage's cash was set after that revision
+        (cash_set_version) — a balance that may already include the fills a
+        move would add. Trades
         dated before existing ones are placed by replaying FIFO over the whole
         history (a historical oversell is refused). ``settings`` are written in
         the same transaction (what booked these, for recovery after a crash).
         Each recorded trade advances the change counter by one.
         """
+        if cash is not None and cash_delta is not None:
+            raise ValueError("set the cash or move it, not both")
+        if cash is not None and not (math.isfinite(cash) and cash >= 0):
+            raise ValueError("cash cannot be negative")
         if not self._conn.in_transaction:
             self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._expect(expected_version, expected_cash, expected_settings)
+            self._expect(expected_version, expected_cash, expected_settings,
+                         owed=expected_owed, cash_version=expected_cash_version,
+                         not_set_since=cash_not_set_since)
             ids = self._insert_rows(rows, source)
             if cash_delta is not None:
-                self._move_cash(float(cash_delta), float(rounding))
+                self._move_cash(float(cash_delta), float(rounding), carry)
+            elif cash is not None:
+                self._write_cash(cash)
             for key, value in (settings or {}).items():
                 self._write_setting(key, value)
         except Exception:
@@ -414,7 +449,8 @@ class Ledger:
         self._conn.commit()
         return ids
 
-    def _move_cash(self, delta: float, rounding: float = 0.0) -> None:
+    def _move_cash(self, delta: float, rounding: float = 0.0,
+                   carry: str | None = None) -> None:
         """Inside the caller's write transaction: move cash by ``delta``.
         Cash never goes below $0; what a buy costs beyond it is owed
         (cash_owed), and the next cash recorded pays that first — so a buy
@@ -422,25 +458,78 @@ class Ledger:
         shortfall under $1 (_ROUNDING), or under ``rounding`` (how far the
         prices may put the cash off: the caller's to say, e.g. for all of an
         alert's legs so far), is rounding, not owed: cash stops at $0. Past
-        it, all of it is owed."""
-        cash = self.cash - self.cash_owed + delta
+        it, all of it is owed.
+
+        For the records ``carry`` names (an alert's) the rounding is said of
+        what they leave together, not of one record's part: a shortfall
+        within it isn't owed — cash shows $0, nothing is held or sized for it,
+        and no one else's record pays it — but it is kept for them
+        (carried_shortfall), and their next record that moves cash starts
+        from it. A later leg that pays for it then comes out as in one go,
+        and one that adds to it past the rounding owes all of it. What their
+        last record leaves within it stays rounding; setting the cash
+        (_write_cash) settles it. Every move is a write of the cash
+        (cash_version)."""
+        carried = self._carried()
+        short = carried.pop(carry, 0.0) if carry else 0.0
+        cash = self.cash - self.cash_owed - short + delta
         owed = -cash if -cash >= max(_ROUNDING, rounding) else 0.0
+        if carry and not owed and -cash >= _HALF_CENT:
+            carried[carry] = -cash
         self._write_setting("cash", repr(max(cash, 0.0)))
         if owed or self.cash_owed:
             self._write_setting("cash_owed", repr(owed))
+        self._write_carried(carried)
+        self._bump_cash_version(set_=False)
 
     def _write_cash(self, value: float) -> None:
         """Inside the caller's write transaction: set the cash — your
-        brokerage's, which settles anything owed."""
+        brokerage's, which settles anything owed, and any shortfall kept for
+        an alert's records. A set of the cash (cash_set_version)."""
         self._write_setting("cash", repr(float(value)))
         if self.cash_owed:
             self._write_setting("cash_owed", repr(0.0))
+        self._write_carried({})
+        self._bump_cash_version(set_=True)
+
+    def _carried(self) -> dict[str, float]:
+        """The shortfalls kept within rounding, by whose records left them
+        (_move_cash's ``carry``): none in a ledger no record kept one in."""
+        try:
+            kept = json.loads(self.get_setting("cash_carried") or "{}")
+        except ValueError:
+            return {}
+        return ({str(k): float(v) for k, v in kept.items()}
+                if isinstance(kept, dict) else {})
+
+    def _write_carried(self, carried: dict[str, float]) -> None:
+        """Inside the caller's write transaction: keep these shortfalls
+        (written only when they change: a ledger that never kept one stays
+        without the setting)."""
+        if carried != self._carried():
+            self._write_setting("cash_carried", json.dumps(carried, sort_keys=True))
+
+    def _bump_cash_version(self, set_: bool) -> None:
+        """Count a write of the cash, inside the caller's transaction: every
+        set and every move, whatever amount (the same amount saved again
+        still settles what's owed). A set — your brokerage's balance — also
+        becomes the cash's latest set revision (cash_set_version): a balance
+        that may include fills made before it."""
+        version = self.cash_version() + 1
+        self._write_setting("cash_version", str(version))
+        if set_:
+            self._write_setting("cash_set_version", str(version))
 
     def _expect(self, version: int | None, cash: float | None,
-                settings: dict[str, str | None] | None) -> None:
+                settings: dict[str, str | None] | None, *, owed: float | None = None,
+                cash_version: int | None = None,
+                not_set_since: int | None = None) -> None:
         """Inside the caller's write transaction: refuse (LedgerChanged) if
         the trades changed since ``version``, or any of ``settings`` (None:
-        unset); or (CashChanged) if cash moved since ``cash``."""
+        unset); (CashChanged) if cash moved since ``cash``, what's owed since
+        ``owed``, or the cash was written at all since revision
+        ``cash_version``; or (CashReconciled) if your brokerage's cash was set
+        after revision ``not_set_since``."""
         if version is not None and self.trades_version() != version:
             raise LedgerChanged(
                 "trades were recorded since this was computed; reload and check "
@@ -450,6 +539,16 @@ class Ledger:
                 raise LedgerChanged(f"{key} changed since this was planned")
         if cash is not None and abs(self.cash - cash) > 0.005:
             raise CashChanged("cash changed since this was planned")
+        if owed is not None and abs(self.cash_owed - owed) > 0.005:
+            raise CashChanged("what's owed changed since this was planned")
+        if cash_version is not None and self.cash_version() != cash_version:
+            raise CashChanged(
+                "the cash was changed since this was read (another tab, a sync or the "
+                "scheduled job); reload and check before recording again")
+        if not_set_since is not None and self.cash_set_version() > not_set_since:
+            raise CashReconciled(
+                "your brokerage's cash was set since this was computed, so it may already "
+                "include what this would add")
 
     def _insert_rows(self, rows, source: str) -> list[int]:
         """Insert trades inside the caller's transaction, each validated and
@@ -562,6 +661,22 @@ class Ledger:
         row = self._conn.execute(
             "SELECT value FROM settings WHERE key = 'trades_version'").fetchone()
         return int(row["value"]) if row else 0
+
+    @_serialized
+    def cash_version(self) -> int:
+        """The cash's revision: a monotonic counter of its writes — every set
+        (a cash edit, a hold settled, a sync with cash, fills recorded with
+        your brokerage's cash) and every move by fills' cash (Record as
+        executed, auto-record). 0 on a ledger older code last wrote the cash
+        of: what it wrote wasn't counted."""
+        return int(self.get_setting("cash_version", "0") or 0)
+
+    @_serialized
+    def cash_set_version(self) -> int:
+        """The revision at which your brokerage's cash was last set (0: never,
+        since revisions are counted). A balance set after an alert was
+        computed may already include its fills."""
+        return int(self.get_setting("cash_set_version", "0") or 0)
 
     def _apply_fifo(self, trade_id, symbol, side, quantity, price, executed_at) -> None:
         if side == "sell":
@@ -963,6 +1078,27 @@ class Ledger:
         return float(self.get_setting("cash_owed", "0") or 0.0)
 
     @_serialized
+    def cash_position(self) -> tuple[float, float]:
+        """(cash, cash_owed), read in one statement: the two halves of one
+        signed balance (cash stops at $0, what a buy costs beyond it is
+        owed), so a fill recorded between two reads can't pair one half from
+        before it with the other from after. Cash less what's owed — below
+        $0 while anything is owed — is what the portfolio's value counts and
+        what buys can spend: a sale pays what's owed before it funds a buy,
+        as _move_cash books it."""
+        rows = dict(self._conn.execute(
+            "SELECT key, value FROM settings WHERE key IN ('cash', 'cash_owed')").fetchall())
+        return float(rows.get("cash") or 0.0), float(rows.get("cash_owed") or 0.0)
+
+    @_serialized
+    def carried_shortfall(self, carry: str) -> float:
+        """What ``carry``'s records (an alert's) left beyond the cash within
+        their rounding (record_trades): not owed — cash shows $0 for it, and
+        no one else's record pays it — but their next record that moves cash
+        starts from it. Setting the cash settles it."""
+        return self._carried().get(carry, 0.0)
+
+    @_serialized
     def _count_confirmation(self) -> None:
         self._conn.execute(
             "INSERT INTO settings (key, value) VALUES ('holdings_confirmations', '1')"
@@ -991,7 +1127,10 @@ class Ledger:
         """Set the cash balance, and ``settings`` in the same transaction:
         both or neither (e.g. a hold settled by hand with your brokerage
         cash). It's your brokerage's cash, so it settles anything owed
-        (cash_owed). Like record_trades, it takes the write transaction before it
+        (cash_owed), and any shortfall kept for an alert's records
+        (carried_shortfall); it counts as a set of the cash (cash_version,
+        cash_set_version), the same amount saved again included. Like
+        record_trades, it takes the write transaction before it
         reads, and refuses, writing nothing, if the trades, cash or
         ``expected_settings`` changed since the caller read them."""
         if value < 0:

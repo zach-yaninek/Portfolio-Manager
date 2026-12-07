@@ -39,16 +39,23 @@ After that:
   emails you if a close is still missing the next morning). When the strategy says to
   trade — on its decision day or a market-regime trigger, filtered by the smart trading
   rule — you get an **email with the exact orders** (sells first, dollar amounts and
-  share counts). The buys never spend more than your cash plus that email's sells. Quiet
+  share counts). The buys never spend more than your cash plus that email's sells — less
+  anything still owed for buys recorded beyond your cash, which the sells pay first. Quiet
   periods send one short check-in per decision period (toggle in the dashboard). If the
   Mac was asleep at the close, the alert arrives within ~20 minutes of waking — unless
-  its orders' window has passed by then: then it isn't sent (the Execution page shows
-  its orders, none pre-selected), and the next close decides again. An email that fails
+  its orders' window has passed by the time it would go out (checked right before it
+  is handed to the mail server, however long the run took): then it isn't sent (the
+  Execution page shows its orders, none pre-selected), and the next close decides
+  again. An email that fails
   to send is retried until its orders go stale (the end of the window it names: 3:30 pm,
-  12:30 on an early close; an urgent alert's, the close) — it has then expired — or
-  until trades are recorded after it was computed: it's then withdrawn (even once stale,
-  if the next run hasn't dropped it yet). Either way it's never sent, the Execution page
-  still shows its orders, none pre-selected, and it and `pfm status` say which at once.
+  12:30 on an early close; an urgent alert's, the close) — it has then expired. Right
+  before an alert goes out, first try or retry, the app checks its orders still fit
+  your ledger: trades recorded after they were computed withdraw it, and so does a cash
+  change that leaves its buys more than your cash plus its sells (a deposit doesn't:
+  it goes as computed) — even once stale, if the next run hasn't dropped it yet.
+  Either way it's never sent, the Execution page still shows its orders, none
+  pre-selected, and it and `pfm status` say which at once. One withdrawn on its first
+  try decided nothing: the next close decides again.
 - Trade the next session. Trade sizes in alerts come from the holdings the app has on
   record, so keep them current — pick whichever is least effort:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The
@@ -58,7 +65,8 @@ After that:
     else entered since the alert and no buy still owed for; what an earlier version of
     the app recorded on its own is taken at its word) or synced with your brokerage,
     cash included, after that close. If it can't tell what you traded or what cash
-    that left — a close never came, you entered other fills since the alert (on the
+    that left — a close never came (or the price provider's corrected one stayed
+    refused), you entered other fills since the alert (on the
     Portfolio page, or imported: they move no cash), an earlier version of the app
     recorded part of it and this one the rest, a sync before that close changed your
     share counts (you could still trade after it), or a buy you recorded cost more
@@ -70,16 +78,26 @@ After that:
     that close.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
-    automatically, in one go or leg by leg in any order: cash stops at $0, and what a
-    buy costs beyond it, past rounding in the alert's fill prices, is owed until its
-    sale is recorded; the header shows it meanwhile). Record the sale before the next
-    run: with *assume I trade each alert* on, that run, checking an alert it books (one
-    that reached you in time) and finding a buy still owed for, holds new orders until
+    automatically, in one go or leg by leg in any order, with the same result: cash
+    stops at $0, and what a buy costs beyond it is owed until its sale is recorded —
+    within rounding in the alert's fill prices it isn't owed, but the alert's sale
+    still pays it; the header shows what's owed meanwhile, and the portfolio's value
+    and new orders count it as cash you don't have). If your cash was set after the
+    alert (typed in, a sync with cash, or a hold settled), it may already include those
+    fills: the page then asks for the cash your brokerage shows now and saves it with
+    them, or records the shares only — it never adds their net to that balance. So it
+    does for the orders an earlier version of the app saved, once you update: that
+    version didn't note when your cash was set. A page left open while your cash
+    changed elsewhere records nothing: reload it and check. Record the sale before the
+    next run: with *assume I trade each alert* on, that run, checking an alert it books
+    (one that reached you in time) and finding a buy still owed for, holds new orders until
     you settle that alert as above (recording the sale after it pays what's owed, but
     doesn't release them); without it, or for an alert whose email never reached you in
     time (alerts paused when it was computed, or one withdrawn or expired unsent:
-    auto-record leaves it be), nothing waits, and the next alert is sized from the
-    ledger as it stands. Orders a sync after their session's close already accounts
+    auto-record leaves it be), nothing waits: the next alert is sized from the ledger
+    as it stands, its cash less what's owed, so its sells pay that first (if the sale
+    you didn't record paid for the buy, those orders would repeat it). Orders a sync
+    after their session's close already accounts
     for, or that came too late to place, aren't pre-selected. The optimizer's current
     output below it is just a preview.
   - **Exact, in bulk:** Robinhood → Account → Reports and statements → Reports →

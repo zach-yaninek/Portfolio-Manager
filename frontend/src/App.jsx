@@ -151,8 +151,9 @@ export default function App() {
       {cashOwed > 0.005 && (
         <div className="notice">
           Buys you recorded cost {fmtUsd(cashOwed)} more than the cash the ledger had, so
-          cash shows $0 and the next sale you record as executed pays that first. If no sale
-          paid for them, enter the cash your brokerage shows.
+          cash shows $0 and the next sale you record as executed pays that first. Until
+          then it comes off your cash: the portfolio's value and new orders count it. If no
+          sale paid for them, enter the cash your brokerage shows.
         </div>
       )}
 
@@ -179,6 +180,12 @@ export default function App() {
         onCashSaved={(c) => {
           showSavedCash(c);
           setCashOwed(0);
+        }}
+        // the cash as the server holds it, read again by the page after it
+        // changed elsewhere (another tab, a sync): shown, the page kept
+        onCashLoaded={(c, owed) => {
+          showSavedCash(c);
+          setCashOwed(owed || 0);
         }} />
     </div>
   );

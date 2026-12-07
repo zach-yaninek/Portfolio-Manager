@@ -267,8 +267,24 @@ class Services:
         return (1 + self.rf_annual()) ** (1 / TRADING_DAYS) - 1
 
     def cash(self) -> float:
-        """Cash balance persisted in the ledger (shared by browser and jobs)."""
+        """Cash balance persisted in the ledger (shared by browser and jobs):
+        never below $0 — what buys recorded beyond it cost is owed beside it,
+        and the value and the sizing count the two together (net_cash)."""
         return self.ledger.cash
+
+    def cash_position(self, cash: float | None = None) -> tuple[float, float]:
+        """(cash, owed) the portfolio is valued and sized from: the ledger's,
+        read together — or ``cash`` given (a what-if), your brokerage's, with
+        nothing owed, as setting the cash settles what's owed."""
+        return (float(cash), 0.0) if cash is not None else self.ledger.cash_position()
+
+    def net_cash(self, cash: float | None = None) -> float:
+        """The cash less what's owed — below $0 while buys recorded beyond
+        the cash are owed for: what the portfolio's value counts, and what
+        orders' buys may spend besides their sells, which pay what's owed
+        before they fund a buy."""
+        held, owed = self.cash_position(cash)
+        return held - owed
 
     def decision_symbols(self) -> set[str]:
         """Everything a trade decision reads a price for: the market and the
@@ -294,15 +310,10 @@ class Services:
         """
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
-        refused = refused_histories(PRICES_PATH)
-        window = recent.index[0].date().isoformat() if len(recent) else ""
-
-        def disputed(sym: str) -> bool:
-            # refused while the provider still prints it: quiet because of us,
-            # not halted. One glitchy refresh (a short or failed download)
-            # doesn't release it; a provider silent through the halted rule's
-            # whole window (delisted) falls back to that rule
-            return sym in refused and str(refused[sym].get("last", "")) >= window
+        symbols = sorted(self.decision_symbols())
+        # quiet because of us, not halted (disputed_closes): its cached
+        # prices, this session's included, aren't taken
+        disputed = set(self.disputed_closes([*symbols, self.cfg.risk_free_symbol], session))
 
         # a model's proxy series (BTC-USD for IBIT), with the wrappers it stands for
         wrappers: dict[str, list[str]] = {}
@@ -310,8 +321,8 @@ class Services:
             if p := self._proxy(w):
                 wrappers.setdefault(p, []).append(w)
         missing = []
-        for sym in sorted(self.decision_symbols()):
-            if disputed(sym):   # its cached prices, this session's included
+        for sym in symbols:
+            if sym in disputed:
                 missing.append(sym)
                 continue
             if sym not in recent:
@@ -328,9 +339,27 @@ class Services:
                     missing.append(sym)
         # the risk-free rate sets the optimizer's hurdle: a disputed quote is
         # unusable (its session close isn't required: bond holidays)
-        if disputed(self.cfg.risk_free_symbol):
+        if self.cfg.risk_free_symbol in disputed:
             missing.append(self.cfg.risk_free_symbol)
         return missing
+
+    def disputed_closes(self, symbols, session: pd.Timestamp) -> list[str]:
+        """Of ``symbols``, those whose cached closes are disputed as of
+        ``session``: the provider's refreshed history is refused (the cache
+        keeps the symbol's rows as they were — a close it corrected since
+        included) while it still prints the symbol, its newest bar within the
+        halted rule's window (the six sessions through ``session``). None of
+        their cached closes is taken meanwhile: not for a decision
+        (missing_closes), nor as a fill price (jobs._fate). One glitchy
+        refresh (a short or failed download) doesn't release one; a provider
+        silent through that whole window (delisted) disputes nothing."""
+        refused = refused_histories(PRICES_PATH)
+        asked = {s for s in symbols if s in refused}
+        if not asked:
+            return []
+        recent = self.close_prices().loc[:session].tail(6)
+        window = recent.index[0].date().isoformat() if len(recent) else ""
+        return sorted(s for s in asked if str(refused[s].get("last", "")) >= window)
 
     def refused_histories(self) -> dict[str, str]:
         """Why a symbol's refreshed price history is being refused, if it is:
@@ -621,11 +650,17 @@ class Services:
         return close.iloc[-1] if len(close) else pd.Series(dtype=float)
 
     def current_weights(self, cash: float | None = None) -> tuple[pd.Series, float]:
-        cash = self.cash() if cash is None else cash
+        """Weights of the holdings marked to market, beside ``cash`` — by
+        default the ledger's, less what's owed (net_cash)."""
+        cash = self.net_cash() if cash is None else cash
         return market_value_weights(self.ledger.positions(), self.latest_prices(), cash)
 
     def portfolio_summary(self, cash: float | None = None) -> dict:
-        cash = self.cash() if cash is None else cash
+        """What the portfolio is worth: the holdings at their latest close
+        plus the cash less what's owed (net_cash). ``cash`` is the cash as
+        the ledger holds it, ``cash_owed`` beside it."""
+        held, owed = self.cash_position(cash)
+        cash = held - owed
         positions = self.ledger.positions()
         prices = self.latest_prices()
         holdings = []
@@ -655,7 +690,8 @@ class Services:
         realized = self.ledger.realized_pnl()
         return {
             "total_value": total_value,
-            "cash": cash,
+            "cash": held,
+            "cash_owed": owed,
             "holdings": holdings,
             "stats_regime_aware": regime_stats,
             "stats_trailing_2y": stats,
@@ -677,7 +713,7 @@ class Services:
     # ------------------------------------------------------------------- risk
 
     def risk(self, cash: float | None = None) -> dict | None:
-        cash = self.cash() if cash is None else cash
+        cash = self.net_cash(cash)
         est = self.estimates()
         if est is None:
             return None
@@ -724,9 +760,13 @@ class Services:
 
         The strategy sleeve = cash + holdings in the model universe. Holdings
         outside it (no fitted model) are reported as ``unmanaged`` and never
-        traded or used to fund buys.
+        traded or used to fund buys. The cash is less what buys recorded
+        beyond it are owed for (net_cash; ``cash`` is the cash as the ledger
+        holds it, ``cash_owed`` beside it): it comes off the capital, and the
+        sells pay it before they fund a buy.
         """
-        cash = self.cash() if cash is None else cash
+        held, owed = self.cash_position(cash)
+        cash = held - owed
         opt = self.optimal()
         est = self.estimates()
         # orders execute in the session after the newest close (tomorrow, for
@@ -747,7 +787,8 @@ class Services:
             "trades": [],
             "unmanaged": [],
             "capital": 0.0,
-            "cash": cash,
+            "cash": held,
+            "cash_owed": owed,
         }
         if opt is None or est is None:
             return result
@@ -815,6 +856,7 @@ class Services:
             })
         # band filtering can keep a buy while dropping the sells that funded it:
         # never suggest spending more than cash + the sells that will execute
+        # (the cash less what's owed: the sells cover a deficit before any buy)
         orders, funding = fund_buys(orders, cash, self.cfg.min_trade_dollars)
         result["funding"] = funding
         for o in orders:

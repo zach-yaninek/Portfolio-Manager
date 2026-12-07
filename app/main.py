@@ -27,6 +27,8 @@ from pydantic import BaseModel, Field
 
 from app import notify
 from app.jobs import (
+    UNKNOWN_CASH_VERSION,
+    alert_cash_version,
     alert_late,
     alert_prefs,
     armed_alerts,
@@ -51,7 +53,7 @@ from core.calendar import next_trading_day
 from core.config import MODELS_DIR, PROJECT_ROOT
 from core.data import fetch_history
 from core.portfolio import robinhood
-from core.portfolio.ledger import LedgerChanged
+from core.portfolio.ledger import CashReconciled, LedgerChanged
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 
@@ -154,9 +156,16 @@ class ExecutedIn(BaseModel):
     trades: list[ExecutedTrade]
     executed_at: str | None = None
     adjust_cash: bool = True
+    # the cash your brokerage shows now, the fills in it: set with them
+    # instead of moving the cash by their net (a balance set after the
+    # alert may already include them, so moving it is refused then)
+    cash: float | None = Field(default=None, ge=0)
     # the ledger version the form was filled against: a stale tab, a double
     # click or a retried request then can't book the same fills twice
     expected_version: int | None = None
+    # ...and the cash revision (/api/signals/latest): a form older than a
+    # cash edit, a sync or a hold settled elsewhere records nothing
+    expected_cash_version: int | None = None
     # the alert whose orders these are: its trades are then settled (the
     # legs recorded were made, the rest weren't) — if nothing else changed
     # the ledger since the alert, moving no cash (jobs._recorded)
@@ -315,18 +324,48 @@ def suggestions(cash: float | None = Query(None, ge=0)):
     return services.suggestions(cash)
 
 
+_CASH_SET_AFTER = ("nothing was recorded: your cash was set after this alert was computed, "
+                   "so it may already include these fills: reload the page and record them "
+                   "with the cash your brokerage shows now, or as shares only (your cash as "
+                   "it is)")
+# ...or may have been: no cash revision is kept for the alert — an earlier
+# version of the app saved it, or the state no longer holds it
+# (jobs.alert_cash_version)
+_CASH_MAYBE_SET_AFTER = ("nothing was recorded: your cash may have been set after this alert "
+                         "was computed — the app has no record of which came first (an "
+                         "earlier version of it saved the alert, or the alert is no longer "
+                         "the one on the page) — so it may already include these fills: "
+                         "reload the page and record them with the cash your brokerage shows "
+                         "now, or as shares only (your cash as it is)")
+
+
 @app.post("/api/trades/executed")
 def record_executed(body: ExecutedIn):
     """Record fills of suggested trades in one go (sells first so FIFO and the
-    open-position check see the right state) and move cash accordingly."""
+    open-position check see the right state) and move cash accordingly — or
+    set it to the cash your brokerage shows now (``cash``), the fills in it:
+    a balance set after the alert (a cash edit, a hold settled, a sync with
+    cash) may already include them, so it isn't moved by their net then."""
+    if body.cash is not None and not body.adjust_cash:
+        raise HTTPException(422, "nothing was recorded: record the fills with the cash your "
+                                 "brokerage shows, or as shares only, not both")
     when = body.executed_at or str(pd.Timestamp.now(tz="America/New_York").date())
     ordered = sorted(body.trades, key=lambda t: t.side != "sell")
     delta = (sum(t.quantity * t.price * (1 if t.side == "sell" else -1) for t in ordered)
-             if body.adjust_cash else None)
+             if body.adjust_cash and body.cash is None else None)
+    # the cash revision the alert's orders were computed at: your cash set
+    # after it may already include them
+    alert_cash = (alert_cash_version(load_state(), body.alert_session)
+                  if body.alert_session else None)
     try:  # all or nothing, cash moved (and the alert marked) in the same transaction
         ids = record_as_executed(
             services.ledger, [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
-            alert=body.alert_session, cash_delta=delta, expected_version=body.expected_version)
+            alert=body.alert_session, cash_delta=delta, cash=body.cash,
+            expected_version=body.expected_version,
+            expected_cash_version=body.expected_cash_version, alert_cash_version=alert_cash)
+    except CashReconciled as exc:
+        raise HTTPException(409, _CASH_MAYBE_SET_AFTER if alert_cash == UNKNOWN_CASH_VERSION
+                            else _CASH_SET_AFTER) from exc
     except LedgerChanged as exc:      # cash too (CashChanged): it moved as this ran
         raise HTTPException(409, f"nothing was recorded: {exc}") from exc
     except ValueError as exc:
@@ -334,7 +373,9 @@ def record_executed(body: ExecutedIn):
     finally:
         services.invalidate()
     # cash never goes below $0: what buys cost beyond it is owed until a sale
-    # recorded with its cash pays it, or you set your cash (the page says so)
+    # recorded with its cash pays it, or you set your cash (the page says so);
+    # within the alert's rounding it isn't owed, but kept for the alert's next
+    # record (Ledger.carried_shortfall)
     return {"recorded": len(ids), "cash": services.cash(),
             "cash_owed": services.ledger.cash_owed}
 
@@ -420,7 +461,7 @@ def alerts_status():
         "last_email": state.get("last_email"),
         "pending_email": bool(now["pending_email"]),
         # ...and what the email in the retry queue is: retrying, or withdrawn
-        # or expired (the next run drops it unsent)
+        # (unfunded: its buys) or expired (the next run drops it unsent)
         "queued_email": now["queued_email"],
         "last_error": now["last_error"],
         "last_refit_at": state.get("last_refit_at"),
@@ -498,11 +539,16 @@ def latest_signal():
     after its session) or a brokerage sync after the session its orders were
     for closed shows what was traded, and whether its email went out (or is
     queued; a trade alert queued whose orders you acted on since is
-    withdrawn, one past their deadline expired: the next run drops it,
-    jobs.email_now)."""
+    withdrawn, one whose buys the cash no longer covers unfunded, one past
+    their deadline expired: the next run drops it, jobs.email_now — or
+    withdrawn or unfunded before its first send, jobs._deliver)."""
     # the version first: a fill recorded after this read makes the version this
-    # response hands the form stale (409), whatever the status below says
+    # response hands the form stale (409), whatever the status below says —
+    # and the cash revision likewise (a cash edit, a sync or a hold settled)
     current = services.ledger.trades_version()
+    cash_version = services.ledger.cash_version()
+    cash_set = services.ledger.cash_set_version()
+    ledger_cash = services.cash()
     state = load_state()
     report = state.get("last_report")
     if not report:
@@ -528,6 +574,7 @@ def latest_signal():
         # nothing: you didn't trade)
         synced = services.ledger.holdings_synced_at()
         synced_after = synced is not None and synced >= execution_deadline(session)
+        alert_cash = alert_cash_version(state, session)   # the cash revision it was computed at
         report["alert"] = {**alert["report"], "email": email_now(services, state, "last_alert"),
                            "recorded": _recorded_since(session, alert.get("ledger_version"),
                                                        current),
@@ -541,11 +588,22 @@ def latest_signal():
                                                           alert["report"]["trades"])),
                            "synced_after": synced_after,
                            # never on the page in their window (built, or put
-                           # there by a recompute, after it): too late to place,
-                           # email or not
-                           "late": alert_late(alert)}
-    # what a fill form is filled against (Record as executed sends it back)
+                           # there by a recompute, after it — or the run held up
+                           # past it before its email could go): too late to
+                           # place, email or not
+                           "late": alert_late(alert),
+                           # your brokerage's cash set since it was computed may
+                           # already include its fills: they're recorded with
+                           # the cash it shows now, or as shares only — as for
+                           # an alert older code saved: it didn't note when
+                           # (cash_set_unknown)
+                           "cash_set_after": cash_set > alert_cash,
+                           "cash_set_unknown": alert_cash == UNKNOWN_CASH_VERSION}
+    # what a fill form is filled against (Record as executed sends them back),
+    # and the cash it shows beside them
     report["ledger_version"] = current
+    report["cash_version"] = cash_version
+    report["ledger_cash"] = ledger_cash
     return report
 
 

@@ -2674,16 +2674,19 @@ def _client(monkeypatch, svc):
     return ASGIClient(main.app)
 
 
-def _record_from_the_page(client, rows):
+def _record_from_the_page(client, rows, **how):
     """Record as executed as the Execution page sends it: the last alert's
-    orders ticked, against the ledger version the page loaded."""
+    orders ticked, against the ledger version and cash revision the page
+    loaded. ``how``: cash=<your brokerage's, now> (asked for once your cash
+    was set after the alert), or adjust_cash=False (shares only)."""
     page = client.get("/api/signals/latest").json()
     return client.post("/api/trades/executed", json={
         "trades": [{"symbol": s, "side": side, "quantity": q, "price": p}
                    for s, side, q, p in rows],
         "executed_at": page["alert"]["execution_date"],
         "expected_version": page["ledger_version"],
-        "alert_session": page["alert"]["session"]})
+        "expected_cash_version": page["cash_version"],
+        "alert_session": page["alert"]["session"], **how})
 
 
 def _entered_on_the_portfolio_page(client, symbol, side, quantity, price):
@@ -3432,8 +3435,11 @@ def test_a_sync_before_the_close_then_the_alerts_records_holds_for_what_it_is(
     svc.ledger.sync_positions({"TLT": 20.05}, {"TLT": 80.0}, "2026-11-09", cash=496.0,
                               at=et("2026-11-09 18:00"))
     client = _client(monkeypatch, svc)
+    # the sync set your cash after the alert: its fills are recorded with
+    # the cash your brokerage shows now (review 6210881422)
     assert _record_from_the_page(client, [("TLT", "sell", 15, 80.0),
-                                          ("SPY", "buy", 1.7, 700.0)]).status_code == 200
+                                          ("SPY", "buy", 1.7, 700.0)],
+                                 cash=506.0).status_code == 200
     svc.pos = 6
     assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
     (hold,) = load_state()["needs_reconciliation"]["holds"]
@@ -3446,11 +3452,12 @@ def test_a_sync_before_the_close_then_the_alerts_records_holds_for_what_it_is(
 def _recorded_by_older_code(svc, rows, cash_before):
     """Record as executed as the version before this one did it: the fills,
     cash moved but stopping at $0 (what a buy cost beyond it was lost), and
-    a marker that is the fills' date alone."""
+    a marker that is the fills' date alone. That code counted no cash
+    revision: the cash is written as it left it, not set as your brokerage's."""
     svc.ledger.record_trades(rows, source="suggestion",
                              settings={jobs.recorded_key("2026-11-09"): "2026-11-10"})
-    svc.ledger.set_cash(max(cash_before + sum(
-        q * p * (1 if side == "sell" else -1) for _s, side, q, p, _at in rows), 0.0))
+    svc.ledger.set_setting("cash", repr(max(cash_before + sum(
+        q * p * (1 if side == "sell" else -1) for _s, side, q, p, _at in rows), 0.0)))
 
 
 @pytest.mark.parametrize("before", ["the sale", "the buy",

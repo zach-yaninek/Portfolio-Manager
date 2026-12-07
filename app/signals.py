@@ -53,11 +53,12 @@ class SignalReport:
     smart_rule: dict | None
     trades: list[dict] = field(default_factory=list)
     target_top: list[dict] = field(default_factory=list)
-    capital: float = 0.0
+    capital: float = 0.0            # the holdings sized, plus the cash less what's owed
     cash: float = 0.0
     unmanaged: list[dict] = field(default_factory=list)
     asset_flips: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    cash_owed: float = 0.0          # buys recorded beyond the cash (none in older reports)
 
     @property
     def actionable(self) -> bool:
@@ -130,7 +131,15 @@ def build_report(services, last_processed: str | None = None,
     opt = services.optimal()
     held = {h["symbol"] for h in services.portfolio_summary().get("holdings", [])}
     notes: list[str] = []
-    if sugg["capital"] <= 0:
+    # what's owed comes off the cash the orders are sized and funded from
+    owed = float(sugg.get("cash_owed") or 0.0)
+    less = f", less ${owed:,.2f} owed," if owed >= 0.005 else ""
+    if sugg["capital"] <= 0 and less:
+        notes.append(f"Buys recorded beyond the ledger's cash left ${owed:,.2f} owed, as much "
+                     "as the strategy's holdings and cash are worth, so trades can't be sized: "
+                     "record the sale that paid for them, or enter the cash your brokerage "
+                     "shows.")
+    elif sugg["capital"] <= 0:
         notes.append("No holdings or cash are recorded, so trades can't be sized. "
                      "Enter your cash and positions in the app.")
     last_trade = services.ledger.last_trade_date()
@@ -159,12 +168,12 @@ def build_report(services, last_processed: str | None = None,
     if short >= 0.01 and (decision_day or urgent):
         budget = max(funding["cash"] + funding["sell_proceeds"], 0.0)
         if kind in ("rebalance", "urgent"):
-            notes.append(f"Buys trimmed by ${short:,.2f} to fit your cash plus this "
+            notes.append(f"Buys trimmed by ${short:,.2f} to fit your cash{less} plus this "
                          f"alert's sells (${budget:,.2f}): no order spends money you "
                          "don't have.")
         elif sugg.get("wanted_trade"):
             notes.append(f"The target calls for ${funding['buys_requested']:,.2f} of buys, "
-                         f"but your cash plus the sells worth placing cover only "
+                         f"but your cash{less} plus the sells worth placing cover only "
                          f"${budget:,.2f}, so there is nothing to place. Add cash to let "
                          "it rebalance.")
 
@@ -185,6 +194,7 @@ def build_report(services, last_processed: str | None = None,
         target_top=top,
         capital=float(sugg["capital"]),
         cash=float(sugg["cash"]),
+        cash_owed=owed,
         unmanaged=sugg["unmanaged"],
         asset_flips=_held_asset_flips(services, held),
         notes=notes,
@@ -207,6 +217,14 @@ def should_email(report: SignalReport, checkin: bool = True,
 
 def _usd(x: float) -> str:
     return f"${abs(x):,.2f}"
+
+
+def _capital(report: SignalReport) -> str:
+    """The strategy capital and the cash it counts: less what's owed, which
+    can take the capital below $0."""
+    owed = f", less {_usd(report.cash_owed)} owed" if report.cash_owed >= 0.005 else ""
+    sign = "-" if report.capital <= -0.005 else ""
+    return f"Strategy capital {sign}{_usd(report.capital)} (cash {_usd(report.cash)}{owed})."
 
 
 def _pct(x: float, digits: int = 1) -> str:
@@ -270,8 +288,7 @@ def render_text(report: SignalReport) -> str:
     if m:
         lines.append(f"Market regime: {m['regime'].upper()} (P(bear) = {m['p_bear']:.0%})"
                      + (f", changed from {m['previous_regime'].upper()}" if m["changed"] else ""))
-    lines.append(f"Data through {report.session}. Strategy capital {_usd(report.capital)} "
-                 f"(cash {_usd(report.cash)}).")
+    lines.append(f"Data through {report.session}. {_capital(report)}")
     lines.append("")
     if report.trades:
         lines.append("ORDERS (place sells first; their proceeds fund the buys):")
@@ -371,7 +388,7 @@ def render_html(report: SignalReport) -> str:
         parts.append('<h3 style="font-size:15px;margin:18px 0 4px">Target portfolio</h3>'
                      f'<table style="font-size:13px">{rows}</table>')
     parts.append(f'<p style="color:{MUTED};font-size:12px;margin-top:18px">'
-                 f'Strategy capital {_usd(report.capital)} (cash {_usd(report.cash)}).<br>'
+                 f'{esc(_capital(report))}<br>'
                  + "<br>".join(esc(n) for n in report.notes)
                  + "<br>Not investment advice.</p></div>")
     return "".join(parts)

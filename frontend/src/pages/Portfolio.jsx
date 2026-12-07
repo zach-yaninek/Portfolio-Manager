@@ -176,7 +176,9 @@ export default function Portfolio({ onCashSaved }) {
     <>
       <h1 className="big">{fmtUsd(data.total_value)}</h1>
       <div className="sub">
-        total value · {fmtUsd(data.cash)} cash · realized P&L {fmtUsd(data.realized.total)}{" "}
+        total value · {fmtUsd(data.cash)} cash
+        {data.cash_owed > 0.005 && <> less {fmtUsd(data.cash_owed)} owed</>}
+        {" "}· realized P&L {fmtUsd(data.realized.total)}{" "}
         ({fmtUsd(data.realized.short_term)} short-term / {fmtUsd(data.realized.long_term)} long-term)
       </div>
 

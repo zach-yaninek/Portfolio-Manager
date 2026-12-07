@@ -14,6 +14,8 @@ from core.config import StrategyConfig
 
 class FakeLedger:
     def __init__(self):
+        self.cash = 500.0           # what suggestions() below sized its orders from
+        self.cash_owed = 0.0
         self.settings: dict[str, str] = {}
         self.snapshots: list[tuple] = []
         self.last_trade: str | None = None
@@ -41,6 +43,15 @@ class FakeLedger:
 
     def trades_version(self):
         return 0
+
+    def cash_version(self):
+        return 0
+
+    def cash_set_version(self):
+        return 0
+
+    def cash_position(self):
+        return self.cash, self.cash_owed
 
     def record_snapshot(self, date, total_value, cash=0.0):
         self.snapshots.append((date, total_value, cash))
@@ -76,6 +87,7 @@ class FakeServices:
         self.refresh_error: Exception | None = None
         self.advance_on_refresh = False
         self.missing: list[str] = []       # symbols without a final close
+        self.disputed: list[str] = []      # symbols whose refreshed history is refused
         self.ready = True                  # model vintages fitted
         self.refits = 0
 
@@ -103,8 +115,19 @@ class FakeServices:
     def cash(self):
         return self.ledger.cash
 
+    def net_cash(self, cash=None):
+        """The cash less what's owed, as Services.net_cash: what orders are
+        sized from (the ledger's, real or fake)."""
+        if cash is not None:
+            return float(cash)
+        held, owed = self.ledger.cash_position()
+        return held - owed
+
     def missing_closes(self, session):
         return list(self.missing)
+
+    def disputed_closes(self, symbols, session):
+        return sorted(set(symbols) & set(self.disputed))
 
     def refused_histories(self):
         return {}

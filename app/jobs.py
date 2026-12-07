@@ -14,9 +14,13 @@ Unattended-operation rules:
   catch-up job runs every 20 minutes (and once at startup): if a completed
   session hasn't been processed, it is processed now — an alert missed at
   night arrives when the lid opens in the morning. One whose orders' deadline
-  has passed by then (the end of the window it names; an urgent alert's, the
-  close: alert_deadline) is never sent, and decides nothing: the next close
-  does.
+  (the end of the window it names; an urgent alert's, the close:
+  alert_deadline) has passed by the time it would go out — checked on the
+  running job clock immediately before SMTP — is never sent, and decides
+  nothing: the next close does. Nor is one the ledger has overtaken by then
+  (the delivery check, also immediately before SMTP: trades recorded since
+  its orders were computed, or a cash change that leaves their buys
+  unfunded).
 - **Loud failures, quiet retries.** A failed run records ``last_error`` and
   emails at most once a day; an email that fails to send is kept and retried.
 
@@ -104,8 +108,10 @@ def alert_deadline(alert_session: str, kind: str | None) -> datetime:
     orders: the end of the window a rebalance's email advises (window_end) —
     one arriving later would tell you to trade in a window that has passed —
     or, for an urgent alert's marketable orders ("near the open", placed any
-    time the market is open), the close (execution_deadline). An alert built
-    after it decides nothing (_run_daily): the next close decides again."""
+    time the market is open), the close (execution_deadline). Checked on the
+    running job clock immediately before SMTP (_deliver). An alert built
+    after it, or whose first email finds it passed then, decides nothing
+    (_run_daily): the next close decides again."""
     return execution_deadline(alert_session) if kind == "urgent" else window_end(alert_session)
 
 
@@ -185,6 +191,42 @@ def _shown_in_time(state: dict, session: str) -> list[list]:
     return []
 
 
+def _too_late_note(session: str, late: bool) -> str:
+    """What a report says of orders that came too late to place, and — if
+    they decided nothing (``late``) — that the next close decides again."""
+    nxt = next_trading_day(date.fromisoformat(session))
+    return (f"These orders were for {nxt:%a %b %-d}, and came too late to place"
+            + (": the next close decides again." if late else "."))
+
+
+def _not_sent(state: dict, saved: dict, status: str, prior: dict, decided: str | None,
+              late: bool) -> None:
+    """A new alert, issued in time, whose first email didn't go: immediately
+    before SMTP (_deliver) its deadline had passed ("expired": the email's
+    rendering, a ledger read or the Mac asleep since the run issued it), or
+    the delivery check withdrew it (WITHDRAWN: the ledger moved while it was
+    built). Its orders reached neither you nor, in their window, the page
+    (saved as the run ends): like orders built too late, they decided
+    nothing — the next close decides in their context (``prior``), the
+    period still due (``decided``: the last one decided before this run).
+    ``late``: their deadline has passed by now (always so if it expired):
+    they came too late to place as well. ``saved`` is its report, as the
+    state keeps it."""
+    state["undecided"] = prior
+    if decided is None:
+        state.pop("last_decision_period", None)
+    else:
+        state["last_decision_period"] = decided
+    if status in WITHDRAWN:
+        saved["notes"].append(f"These orders were withdrawn before their email went "
+                              f"out: {_NOT_SENT[status]}. The next close decides again.")
+    else:
+        saved["notes"].append(_too_late_note(saved["session"], True))
+    if late:
+        state["last_alert"]["late"] = True
+        state["shown_in_time"] = {"session": saved["session"], "orders": []}
+
+
 def _priority(message: dict) -> int:
     """Retry-queue precedence: a trade alert, then a problem report, then a
     check-in or regime note."""
@@ -220,7 +262,7 @@ def _takes_slot(message: dict, queued: dict) -> bool:
     return _waits_on_you(message) or not _waits_on_you(queued)
 
 
-def _deliver(state: dict, message: dict, now: datetime) -> bool:
+def _deliver(state: dict, message: dict, clock, services: Services | None = None) -> bool:
     """Send a message dict. On failure it is queued for retry with its
     *original* queued_at and deadline, unless a more important message is
     already waiting (one slot: a trade alert is never displaced by a problem
@@ -228,17 +270,32 @@ def _deliver(state: dict, message: dict, now: datetime) -> bool:
     one it displaces is never sent, and its signal says so ("dropped").
     On success it is logged and — only for a trade alert delivered by its
     orders' deadline (alert_deadline: for a rebalance, the end of the window
-    its email names) — arms auto-record."""
+    its email names) — arms auto-record.
+
+    A trade alert is checked last before SMTP, first send and retry alike:
+    against the ledger (``services``: the delivery check, _obsolete) — one
+    whose orders were acted on, or whose buys the cash no longer covers, is
+    withdrawn, never sent, queued or armed — and then against its deadline,
+    on ``clock``: the running job clock (_job_clock), never a time sampled
+    earlier (the email's rendering, a ledger read or the Mac asleep since
+    the run sampled the time count). What a delivery records (last_email,
+    the once-a-day clocks, a hold's notice, arming) is when it went out."""
     queued = state.get("pending_email")
+    if services is not None and (stale := _obsolete(services, state, message)):
+        # the ledger moved since its orders were computed — a fill recorded
+        # while the report was built or rendered, or while it waited in the
+        # retry queue; a cash change that leaves their buys unfunded
+        _withdraw(state, message, *stale)
+        return False
     deadline = message.get("deadline")
-    if _priority(message) == 3 and deadline and now > datetime.fromisoformat(deadline):
-        # e.g. the Mac slept through the refresh: these orders are stale now
+    if _priority(message) == 3 and deadline and clock() > datetime.fromisoformat(deadline):
+        # e.g. the Mac slept through the refresh, or mid-run: these orders are stale now
         log.warning("not sending %r: its orders expired at %s", message["subject"], deadline)
         if queued is message:
             state.pop("pending_email", None)
+            _drop_its_batch(state, message)     # as the retry drops one it finds expired
         _mark_email(state, message, "expired")
         return False
-    clock = _job_clock(now)
     try:
         notify.send_email(message["subject"], message["text"], message.get("html"))
     except Exception as exc:  # network/SMTP trouble: retry later
@@ -355,16 +412,16 @@ def _changed_since(services: Services, state: dict, item: dict) -> bool:
 
 
 def _acted_on(services: Services, state: dict, message: dict) -> str | None:
-    """Why a trade alert waiting in the retry queue isn't to be sent any
-    more, if it isn't: you recorded its orders (Record as executed for its
-    alert), or trades were recorded since they were computed (_changed_since:
-    its ledger version says, as for auto-record, _fate — a fill entered or
-    imported, a sync that adjusted shares; one queued before versions, the
-    first email versions' without fills too, by when they were recorded).
-    The same orders, placed, could repeat what you did. The Execution page
-    still shows them, and says they weren't sent. A cash edit withdraws
-    nothing: no trade moved (an alert already sent isn't taken back for one
-    either)."""
+    """Why a trade alert isn't to be sent (any more), by its holdings
+    snapshot, if it isn't: you recorded its orders (Record as executed for
+    its alert), or trades were recorded since they were computed
+    (_changed_since: its ledger version says, as for auto-record, _fate — a
+    fill entered or imported, a sync that adjusted shares; one queued before
+    versions, the first email versions' without fills too, by when they were
+    recorded). The same orders, placed, could repeat what you did. The
+    Execution page still shows them, and says they weren't sent. A cash edit
+    moves no trade: whether their buys still fit the cash is _unfunded's to
+    say (an alert already sent isn't taken back for either)."""
     fills = message.get("fills")
     if not fills and (_priority(message) != 3 or not message.get("session")):
         return None                        # not a trade alert: a check-in still goes
@@ -374,6 +431,90 @@ def _acted_on(services: Services, state: dict, message: dict) -> str | None:
     if _changed_since(services, state, message):
         return "trades were recorded since its orders were computed"
     return None
+
+
+def _buying_power(services: Services) -> float:
+    """The cash orders are sized and funded from, as Services.suggestions
+    reads it: the cash less what's owed (Services.net_cash) — what a trade
+    alert's funding snapshot records (fills["cash"]) and its delivery check
+    reads again (_unfunded)."""
+    return float(services.net_cash())
+
+
+# half a cent an order: each order's dollars are rounded to the cent (fund_buys
+# rounds a scaled buy down, a funded one to the nearest), so buys that spend
+# all the cash may read a hair over it
+_FUNDING_SLACK = 0.005
+
+
+def _unfunded(services: Services, message: dict) -> str | None:
+    """Why a trade alert's buys can't be funded any more, by its funding
+    snapshot, if they can't: the cash was written since its orders were
+    sized (fills["cash_version"], the cash revision they were sized at:
+    unchanged, they're funded as computed), isn't the cash they were sized
+    from (fills["cash"]: the cash less what's owed), and their buys now need
+    more than it plus the proceeds of their sells that will execute — the
+    rule that sized them (fund_buys). A deposit, or a drop their sells still
+    cover, leaves them fundable: they go as computed (the next decision
+    sizes from the cash then). One queued before the snapshot is checked
+    against the cash now; the first email versions' carries no orders: for
+    it, a cash edit withdraws nothing."""
+    fills = message.get("fills")
+    if not fills:
+        return None
+    trades = fills.get("trades") or []
+    need = sum(float(t["dollars"]) for t in trades if t["side"] == "buy")
+    if need <= 0:
+        return None
+    revision = fills.get("cash_version")
+    if revision is not None and services.ledger.cash_version() == revision:
+        return None                           # no write of the cash since
+    cash, sized = _buying_power(services), fills.get("cash")
+    if sized is not None and abs(cash - float(sized)) <= _FUNDING_SLACK:
+        return None                           # the cash they were sized from
+    proceeds = sum(abs(float(t["dollars"])) for t in trades if t["side"] == "sell"
+                   and (t.get("pdt") or {}).get("allowed", True))
+    if need <= max(cash + proceeds, 0.0) + _FUNDING_SLACK * len(trades):
+        return None
+    return (f"its buys (${need:,.2f}) need more than the cash now (${cash:,.2f})"
+            + (f" plus its sells (${proceeds:,.2f})" if proceeds else ""))
+
+
+# what a trade alert withdrawn unsent reads (_obsolete), by what made its
+# orders obsolete: the holdings they were computed on, or their funding
+WITHDRAWN = ("withdrawn", "unfunded")
+# ...and what its signal's notes say of it, withdrawn before its first send
+_NOT_SENT = {"withdrawn": "trades were recorded after they were computed, and they could "
+                          "repeat them",
+             "unfunded": "the cash changed after they were computed, and no longer covers "
+                         "their buys"}
+
+
+def _obsolete(services: Services, state: dict, message: dict) -> tuple[str, str] | None:
+    """The delivery check: why a trade alert's orders aren't to be emailed
+    (any more), if they aren't, as (the status its signal takes, why).
+    _deliver asks it last before SMTP, first send and retry alike; the
+    retry queue, the page and `pfm status` ask it too. "withdrawn": you
+    acted on them, or trades were recorded since they were computed
+    (_acted_on: the holdings snapshot, its ledger version); "unfunded": the
+    cash changed since, and no longer covers their buys (_unfunded: the
+    funding snapshot). Anything else isn't a trade alert's: it goes."""
+    if why := _acted_on(services, state, message):
+        return "withdrawn", why
+    if why := _unfunded(services, message):
+        return "unfunded", why
+    return None
+
+
+def _withdraw(state: dict, message: dict, status: str, why: str) -> None:
+    """Withdraw a trade alert unsent and unarmed (_obsolete says why): out
+    of the retry queue if it waits there, its signal marked, and a batch the
+    first email versions armed for it dropped with it (_drop_its_batch)."""
+    log.warning("not sending %r: %s", message["subject"], why)
+    if state.get("pending_email") is message:
+        state.pop("pending_email")
+    _mark_email(state, message, status)
+    _drop_its_batch(state, message)
 
 
 def _arm_fills(state: dict, fills: dict) -> None:
@@ -510,12 +651,13 @@ def _retry_deadline(message: dict) -> datetime:
 def _dropped_why(services: Services, state: dict, message: dict) -> str | None:
     """Why the next run drops a trade alert waiting in the retry queue
     unsent, if it will, as _flush_pending_email decides it: "withdrawn" —
-    trades were recorded since it was computed (_acted_on: said first, as
-    the run does, so one past its deadline reads withdrawn once you act on
-    it before that run) — or "expired": its orders' deadline has passed.
-    Neither is booked nor checked by auto-record."""
-    if _acted_on(services, state, message):
-        return "withdrawn"
+    trades were recorded since it was computed — or "unfunded": the cash no
+    longer covers its buys (_obsolete: said first, as the run does, so one
+    past its deadline reads withdrawn once you act on it before that run);
+    or "expired": its orders' deadline has passed. None is booked nor
+    checked by auto-record."""
+    if stale := _obsolete(services, state, message):
+        return stale[0]
     if _priority(message) == 3 and _now() > _retry_deadline(message):
         return "expired"
     return None
@@ -523,10 +665,11 @@ def _dropped_why(services: Services, state: dict, message: dict) -> str | None:
 
 def email_now(services: Services, state: dict, key: str) -> str | None:
     """The email outcome of the saved signal at ``key``, as the page says it
-    now: one still queued is withdrawn once you acted on its orders, or
-    expired once their deadline passed — the next run drops it unsent
-    (_dropped_why: a trade alert only); one no longer in the retry queue was
-    dropped from it (_deliver: older code left it said to be queued). Older
+    now: one still queued is withdrawn once you acted on its orders,
+    unfunded once the cash no longer covers its buys, or expired once their
+    deadline passed — the next run drops it unsent (_dropped_why: a trade
+    alert only); one no longer in the retry queue was dropped from it
+    (_deliver: older code left it said to be queued). Older
     code's records read as _saved_status says; the last alert's orders put
     back by a recompute, as the alert (_put_back)."""
     if key == "last_report_meta" and _put_back(state):
@@ -541,14 +684,18 @@ def email_now(services: Services, state: dict, key: str) -> str | None:
 
 
 def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
-                   now: datetime, kind: str, session: str | None = None,
+                   clock, kind: str, session: str | None = None,
                    fills: dict | None = None, report_id: str | None = None,
                    holds: list[str] | None = None,
-                   waits_for_you: bool = False) -> str | None:
+                   waits_for_you: bool = False,
+                   services: Services | None = None) -> str | None:
     """Send now or queue for retry. Returns the subject when sent. Unconfigured
-    email is not an error (and arms nothing: no alert reached anyone)."""
-    if not notify.configured():
+    email is not an error (and arms nothing: no alert reached anyone).
+    ``clock`` is the running job clock, and a trade alert is checked against
+    the ledger (``services``) and its deadline last before SMTP (_deliver)."""
+    if not notify.configured():         # (may ask the keychain: _deliver reads the clock after)
         return None
+    now = clock()
     deadline = (alert_deadline(session, kind) if fills and session
                 else now + NON_TRADE_EMAIL_TTL)
     message = {"subject": subject, "text": text, "html": html, "kind": kind,
@@ -556,31 +703,32 @@ def _send_or_queue(state: dict, subject: str, text: str, html: str | None,
                "fills": fills, "report_id": report_id, "holds": holds}
     if waits_for_you:     # a hold's reminder: it keeps its own once-a-day clock
         message["waits_for_you"] = True
-    return subject if _deliver(state, message, now) else None
+    return subject if _deliver(state, message, clock, services) else None
 
 
-def _flush_pending_email(services: Services, state: dict, now: datetime,
+def _flush_pending_email(services: Services, state: dict, clock,
                          may_send: bool) -> None:
     """Retry the email waiting in the queue — a trade alert only while its
-    orders are still yours to place (_acted_on), and until their deadline
-    (alert_deadline: one queued by older code says the close)."""
+    orders are still yours to place, and fundable (_obsolete), and until
+    their deadline (alert_deadline: one queued by older code says the
+    close), on the running job clock: both checked here, and by _deliver
+    again immediately before SMTP."""
     pending = state.get("pending_email")
     if not pending:
         return
-    if why := _acted_on(services, state, pending):
-        # you acted on these orders: withdrawn, unsent and unarmed — first,
-        # so one found late says so (as the page has since you recorded),
-        # not that it expired. The decision it carried stands: its orders
-        # were on the page in time, and you may have placed them. Like any
-        # alert that didn't reach you in time, auto-record neither books
-        # nor checks it: nothing waits for what you recorded, as with it off
-        log.warning("not sending %r: %s", pending["subject"], why)
-        state.pop("pending_email")
-        _mark_email(state, pending, "withdrawn")
-        _drop_its_batch(state, pending)
+    if stale := _obsolete(services, state, pending):
+        # you acted on these orders, or their buys no longer fit the cash:
+        # withdrawn, unsent and unarmed, paused or not — first, so one found
+        # late says so (as the page has since), not that it expired. The
+        # decision it carried stands: its orders were on the page in time,
+        # and you may have placed them (a cash change can be the trace of
+        # one). Like any alert that didn't reach you in time, auto-record
+        # neither books nor checks it: nothing waits for what you recorded,
+        # as with it off
+        _withdraw(state, pending, *stale)
         return
     deadline = _retry_deadline(pending)       # orders: worked out afresh
-    if now > deadline:
+    if clock() > deadline:
         # still decided: its orders were on the page in time (the run that
         # built it judged that), and you may have placed them
         log.warning("dropping expired pending email: %s", pending["subject"])
@@ -590,7 +738,7 @@ def _flush_pending_email(services: Services, state: dict, now: datetime,
         return
     if may_send and notify.configured():  # honour send=False and paused alerts
         pending["deadline"] = _iso(deadline)
-        _deliver(state, pending, now)
+        _deliver(state, pending, clock, services)
 
 
 def _its_batch(state: dict, message: dict) -> str | None:
@@ -650,16 +798,18 @@ def _email_clock(waits_for_you: bool) -> str:
     return "last_hold_reminder_at" if waits_for_you else "last_error_email_at"
 
 
-def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
+def _record_failure(state: dict, what: str, exc: Exception, clock,
                     may_send: bool, holds: list[str] | None = None,
                     waits_for_you: bool = False) -> None:
     """Record what stops the job and email it at most once a day (by the
-    calendar, from 6 am; the first failure report at once). ``now`` is when
-    it was found — the running job clock, not the job's start: a job that
-    ran past midnight (a Mac asleep mid-job, a long refit) reports it as the
-    new day's. With ``waits_for_you`` it is no failure but a stop only you
-    can end (orders on hold): no retry clears it, and it says so — on its
-    own daily clock."""
+    calendar, from 6 am; the first failure report at once). ``clock`` is the
+    running job clock, not the job's start: the failure counts when it is
+    found (now), so a job that ran past midnight (a Mac asleep mid-job, a
+    long refit) reports it as the new day's — and its report's once-a-day
+    clock starts when the report goes out (_deliver). With ``waits_for_you``
+    it is no failure but a stop only you can end (orders on hold): no retry
+    clears it, and it says so — on its own daily clock."""
+    now = clock()       # when it was found
     if waits_for_you:
         error = str(exc)
         state["last_error"] = {"at": _iso(now), "what": what, "error": error,
@@ -675,8 +825,7 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
         text = (f"The portfolio manager's {what} failed at {_iso(now)}:\n\n{error}\n\n"
                 "It will keep retrying automatically. Logs: data/logs/. "
                 "Run `pfm status` for details.")
-    clock = _email_clock(waits_for_you)
-    last = state.get(clock)
+    last = state.get(_email_clock(waits_for_you))
     # once a day by the calendar, from the first run after 6 am: 20 hours
     # apart, each would come earlier than the last — at night, two on one
     # date. The first failure report goes at once ("loud failures")
@@ -685,7 +834,7 @@ def _record_failure(state: dict, what: str, exc: Exception, now: datetime,
     # a report about holds goes with them: settled, it is never sent. Its
     # clock starts when it goes out (_deliver)
     if may_send and due:
-        _send_or_queue(state, subject, text, None, now, "error", holds=holds,
+        _send_or_queue(state, subject, text, None, clock, "error", holds=holds,
                        waits_for_you=waits_for_you)
 
 
@@ -700,20 +849,24 @@ def _the_next_morning(expected: date, now: datetime) -> bool:
     return now - datetime.combine(expected, time(16, 0), tzinfo=ET) > STALE_CLOSE_ALERT
 
 
-def _closing_data_overdue(state: dict, expected: date, now: datetime, may_send: bool,
+def _closing_data_overdue(state: dict, expected: date, clock, may_send: bool,
                           detail: str, what: str = "closing-price download") -> None:
     """Keep retrying quietly; once the session is still blocked the next
-    morning, record it as a failure (emailed at most once a day)."""
-    if _the_next_morning(expected, now):
-        _record_failure(state, what, RuntimeError(detail), now, may_send)
+    morning (on the running job clock), record it as a failure (emailed at
+    most once a day)."""
+    if _the_next_morning(expected, clock()):
+        _record_failure(state, what, RuntimeError(detail), clock, may_send)
 
 
 def _snapshot(services: Services, session: str) -> None:
+    """The session's value for the equity curve, and the cash it counted:
+    less what's owed (portfolio_summary), below $0 while anything is."""
     try:
         summary = services.portfolio_summary()
         if summary["total_value"] > 0:
-            services.ledger.record_snapshot(session, float(summary["total_value"]),
-                                            float(summary["cash"]))
+            services.ledger.record_snapshot(
+                session, float(summary["total_value"]),
+                float(summary["cash"]) - float(summary.get("cash_owed") or 0.0))
     except Exception:  # a snapshot must never break alerting
         log.exception("snapshot failed")
 
@@ -727,8 +880,8 @@ def _auto_record_fills(services: Services, state: dict, session: str) -> list[di
 
     Armed only when the alert email went out before its deadline
     (alert_deadline: for a rebalance, the end of the window it names; see
-    _deliver; never for one withdrawn or expired unsent from the retry
-    queue). Batches are booked oldest first: one waiting for a missing
+    _deliver; never for one withdrawn — first send or retry — or expired
+    unsent). Batches are booked oldest first: one waiting for a missing
     fill-session close keeps a newer alert's fills queued behind it — they
     were traded after it, and each is planned against the ledger the
     earlier ones leave. Returns what happened to each batch it settled or
@@ -824,31 +977,79 @@ def _mark(raw: str | None) -> dict | None:
 FILL_ROUNDING = 0.005
 
 
+# the cash revision of an alert that carries none (older code saved it) or the
+# state no longer holds: before any (Ledger.cash_set_version is 0 or more)
+UNKNOWN_CASH_VERSION = -1
+
+
+def alert_cash_version(state: dict, alert: str) -> int:
+    """The cash revision (Ledger.cash_version) an alert's orders were
+    computed at, as the run saved it with them (the last alert, or its armed
+    batch). An alert older code saved carries none, and older code counted
+    no set of the cash: a balance it saved after that alert (your
+    brokerage's, its fills in it) can't be told from one saved before it, so
+    the alert reads as computed before any revision (UNKNOWN_CASH_VERSION):
+    any balance may have been set after it — the conservative reading, as a
+    cash booking is at stake. So does any alert the state no longer holds."""
+    issued = state.get("last_alert") or {}
+    kept = [issued] if (issued.get("report") or {}).get("session") == alert else []
+    kept += [b for b in [state.get("pending_fills"), *state.get("queued_fills", [])]
+             if b and b.get("alert_session") == alert]
+    return next((k["cash_version"] for k in kept if k.get("cash_version") is not None),
+                UNKNOWN_CASH_VERSION)
+
+
 def record_as_executed(ledger, rows, *, alert: str | None = None,
-                       cash_delta: float | None = None,
-                       expected_version: int | None = None) -> list[int]:
+                       cash_delta: float | None = None, cash: float | None = None,
+                       expected_version: int | None = None,
+                       expected_cash_version: int | None = None,
+                       alert_cash_version: int | None = None) -> list[int]:
     """Record as executed: the fills booked, and cash moved, in one
     transaction — refused (LedgerChanged) if the ledger changed since
-    ``expected_version``, the version the page's form was filled against.
+    ``expected_version``, the version the page's form was filled against,
+    or (CashChanged) if the cash was written since ``expected_cash_version``,
+    the cash revision it was filled against.
     Cash never goes below $0: what a buy costs beyond it is owed until cash
     comes in (Ledger.cash_owed), so legs recorded in any order come out right
     — past rounding: an alert's fills, at prices shown to the cent, may put
     the cash off by half a cent a share (FILL_ROUNDING), so its marker counts
     the shares its records moved cash for, and the alert's legs in any order
-    count. Nothing carries to the next alert.
+    count. The rounding is said of what the alert's records leave together:
+    a shortfall within it isn't owed but is kept for the alert
+    (Ledger.carried_shortfall), and its next record that moves cash starts
+    from it — so its legs leave the same cash in one go or several, in any
+    order (a sale recorded after its buy pays what the buy cost beyond the
+    cash; another buy can take it past the rounding, owing all of it).
+    Nothing carries to the next alert: its records neither pay this one's
+    shortfall nor round with this one's shares.
+
+    Moving the cash by the fills' net is right only for a balance that
+    can't include them yet: one your brokerage's cash was set after the
+    alert was computed (``alert_cash_version``: a cash edit, a hold settled,
+    a sync with cash, an earlier record with your brokerage's cash) may — as
+    may any, for an alert with no revision kept (UNKNOWN_CASH_VERSION: older
+    code saved it, or the state no longer holds it) — so such a record is
+    refused (CashReconciled). It takes your brokerage's
+    cash now instead (``cash``: set with the fills, settling what's owed and
+    any shortfall kept), or moves none (neither given).
 
     For an alert's orders it writes the marker that settles them for
     auto-record (recorded_key) in the same transaction: the ledger versions
     its records went from and to, chained across records for one alert, so
     whatever else changed the ledger since the alert — before a record,
     between two, or after — shows (_recorded); so does a record that moved
-    no cash (``cash_delta`` None; "gap" says the most telling, _GAPS). The
+    no cash (neither ``cash_delta`` nor ``cash``; "gap" says the most
+    telling, _GAPS) — until a record with your brokerage's cash, which holds
+    whatever earlier ones moved none of. The
     marker says which versions it covers, so a record for an alert sent
     without ``expected_version`` is checked against the version read here (a
     write landing in between refuses it). A record that adds to a marker
     older code wrote (a date) can't vouch for the cash: that code's records
     say neither what else changed the ledger nor what cash they left (a buy
     it recorded beyond the cash lost the difference)."""
+    if cash is not None and cash_delta is not None:
+        raise ValueError("record the fills with the cash your brokerage shows, or move "
+                         "the cash by their net, not both")
     shares = sum(row[2] for row in rows) if cash_delta is not None else 0
     base, settings, expected = expected_version, None, None
     if alert:
@@ -861,17 +1062,24 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
             since, gap = (None, "older") if prior else (base, False)
         else:
             since = last["since"]
-            gap = _worse(last["gap"], base != last["through"] and "otherwise")
+            # your brokerage's cash now holds what earlier records moved none of
+            gap = False if cash is not None and last["gap"] == "no cash" else last["gap"]
+            gap = _worse(gap, base != last["through"] and "otherwise")
             shares += last.get("shares", 0)
-        gap = _worse(gap, cash_delta is None and "no cash")
+        gap = _worse(gap, cash_delta is None and cash is None and "no cash")
         settings = {key: json.dumps({"at": rows[0][4] if rows else None, "since": since,
                                      "gap": gap, "through": base + len(rows),
                                      "shares": shares})}
         expected = {key: prior}
-    return ledger.record_trades(rows, source="suggestion", cash_delta=cash_delta,
+    return ledger.record_trades(rows, source="suggestion", cash_delta=cash_delta, cash=cash,
                                 expected_version=base, settings=settings,
                                 expected_settings=expected,
-                                rounding=FILL_ROUNDING * shares)
+                                rounding=FILL_ROUNDING * shares,
+                                expected_cash_version=expected_cash_version,
+                                cash_not_set_since=(alert_cash_version
+                                                    if alert and cash_delta is not None
+                                                    else None),
+                                carry=alert)
 
 
 def _recorded(services: Services, batch: dict) -> bool | None:
@@ -990,10 +1198,11 @@ def _goes_with_a_settled_hold(state: dict, still: list[dict]) -> bool:
 
 def queued_email(services: Services, state: dict, still: list[dict]) -> str | None:
     """What the email waiting in the retry queue is now, as the page and
-    `pfm status` say it: "retrying"; "withdrawn" or "expired" — orders you
-    acted on since, or past their deadline (_dropped_why) — which, like one
-    going with a hold settled since (``still`` are the open ones: None), the
-    next run drops unsent; or None, nothing queued."""
+    `pfm status` say it: "retrying"; "withdrawn", "unfunded" or "expired" —
+    orders you acted on since, whose buys the cash no longer covers, or past
+    their deadline (_dropped_why) — which, like one going with a hold
+    settled since (``still`` are the open ones: None), the next run drops
+    unsent; or None, nothing queued."""
     pending = state.get("pending_email")
     if not pending or _goes_with_a_settled_hold(state, still):
         return None
@@ -1023,10 +1232,12 @@ def _unsettled(services: Services, state: dict) -> list[dict]:
     return still
 
 
-def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
+def _tell_to_reconcile(state: dict, clock, may_send: bool) -> None:
     """One email per hold saying why orders stopped and what restarts them,
     until it is delivered: one queued is left to go (a queued one that
-    expires or is displaced is sent again by a later run)."""
+    expires or is displaced is sent again by a later run). Each is marked
+    notified when it went out, on the running job clock: the one before it
+    may have taken a while."""
     if not may_send:
         return
     pending = state.get("pending_email") or {}
@@ -1046,7 +1257,7 @@ def _tell_to_reconcile(state: dict, now: datetime, may_send: bool) -> None:
                 "2. Then enter the cash your brokerage shows and press \"Nothing more to "
                 "record\" (also if you didn't trade).\n"
                 "Or sync with your brokerage, including your cash balance: that does both.")
-        if _send_or_queue(state, subject, text, None, now, "reconcile", holds=[h["id"]]):
+        if _send_or_queue(state, subject, text, None, clock, "reconcile", holds=[h["id"]]):
             h["notified"] = True
 
 
@@ -1060,7 +1271,7 @@ def _waiting_for_you(state: dict, held: list[dict], expected: date, may_send: bo
     day for every open hold (from the retry queue too) is that day's
     reminder, and none is tried while a notice waits in the queue: it would
     take the notice's place there."""
-    _tell_to_reconcile(state, clock(), may_send)
+    _tell_to_reconcile(state, clock, may_send)
     ids = [h["id"] for h in held]
     pending = state.get("pending_email") or {}
     notice_queued = pending.get("kind") == "reconcile" and bool(
@@ -1070,7 +1281,7 @@ def _waiting_for_you(state: dict, held: list[dict], expected: date, may_send: bo
                      for h in held)
     before = state.get("last_error")
     _record_failure(state, "orders on hold",
-                    RuntimeError(on_hold([h["alert_session"] for h in held])), now,
+                    RuntimeError(on_hold([h["alert_session"] for h in held])), clock,
                     may_send and _the_next_morning(expected, now) and not notice_queued
                     and not told_today, holds=ids, waits_for_you=True)
     if before and not before.get("waits_for_you"):
@@ -1177,8 +1388,15 @@ def _fate(services: Services, state: dict, batch: dict,
       down, booking nothing
     - ("unknown", why) or ("unpriced", why): it can't book them, and new
       orders are held until you settle the alert
-    - ("waiting", why): a fill-session close is missing; it waits (a while)
+    - ("waiting", why): a fill-session close of a leg it books is missing or
+      disputed; it waits (a while)
     - ("book", (day, prices, sells, buys)): it books these legs
+
+    Each leg it books is priced from its own fill-session close, checked as
+    a decision's are (Services.missing_closes), whatever new orders need: a
+    final close, and not one the provider disputes — a symbol whose
+    refreshed history is refused keeps its cached rows as they were, the
+    close the provider corrected since included (disputed_closes).
     """
     if (why := _accounted_for(services, batch)) is not None:
         return "accounted", why
@@ -1197,14 +1415,20 @@ def _fate(services: Services, state: dict, batch: dict,
              and (t.get("pdt") or {}).get("allowed", True)
              and float(held.get(t["symbol"], 0.0)) > 1e-9]
     buys = [t for t in batch["trades"] if t["side"] == "buy"]
-    unpriced = sorted(t["symbol"] for t in sells + buys
-                      if not float(px.get(t["symbol"], float("nan"))) > 0)
+    legs = [t["symbol"] for t in sells + buys]
+    # only the legs it books: an unrelated symbol's refusal is new orders' concern
+    disputed = set(services.disputed_closes(legs, pd.Timestamp(session)))
+    unpriced = sorted(s for s in legs
+                      if s in disputed or not float(px.get(s, float("nan"))) > 0)
     if unpriced:
         # a gap in the fill session's closes is usually filled by a later
-        # refresh: keep the batch rather than book half of it — for a while
+        # refresh, a dispute ended by one (or by rebuilding the cache, as its
+        # note says): keep the batch rather than book half of it, or book at
+        # a close the provider has corrected — for a while
+        why = _refusal_detail(services, unpriced)
         if pd.Timestamp(session) - fill_day <= AUTO_RECORD_PATIENCE:
-            return "waiting", f"no final {day} close yet for {', '.join(unpriced)}"
-        return "unpriced", f"no final {day} close for {', '.join(unpriced)}"
+            return "waiting", f"no final {day} close yet for {', '.join(unpriced)}{why}"
+        return "unpriced", f"no final {day} close for {', '.join(unpriced)}{why}"
     return "book", (day, px, sells, buys)
 
 
@@ -1228,10 +1452,12 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     adjusted shares — leaves them unknown, and the caller holds new orders
     until you settle them. Books only sells the alert allowed (a
     PDT-blocked sell was never placed), then buys budgeted against cash plus
-    those proceeds at fill prices — never an unfunded buy — and all of them or
-    none: a missing fill-session close makes the batch wait (for a while)
-    rather than book half a rebalance. Robinhood imports later replace these
-    provisional 'auto' rows.
+    those proceeds at fill prices — the cash less what's owed, which the
+    sells pay first (Ledger.cash_position) — never an unfunded buy — and all
+    of them or none: a fill-session close missing, or disputed (_fate), makes
+    the batch wait (for a while) rather than book half a rebalance, or at a
+    close the provider has corrected since. Robinhood imports later replace
+    these provisional 'auto' rows.
     """
     alert = pending["alert_session"]
     version = pending.get("ledger_version")
@@ -1269,7 +1495,7 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     for _attempt in range(3):
         # plan against the ledger as it is now...
         held = services.ledger.positions().set_index("symbol")["quantity"]
-        cash = services.cash()
+        cash, owed = services.ledger.cash_position()
         rows, delta = [], 0.0
         for t in sells:
             price = float(px[t["symbol"]])
@@ -1279,18 +1505,20 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
                 continue
             rows.append((t["symbol"], "sell", qty, price, day))
             delta += qty * price
+        # what's owed comes off the cash: the sells pay it before any buy
         funded, funding = fund_buys([{**b, "price": float(px[b["symbol"]])} for b in buys],
-                                    cash + delta, services.cfg.min_trade_dollars)
+                                    cash - owed + delta, services.cfg.min_trade_dollars)
         for b in funded:
             rows.append((b["symbol"], "buy", b["dollars"] / b["price"], b["price"], day))
             delta -= b["dollars"]
         # ...and book it all in one transaction that first re-checks the ledger:
         # a fill entered by hand meanwhile makes it stand down (not book twice);
-        # cash edited meanwhile makes it re-plan the buys it can afford
+        # cash edited (or what's owed settled) meanwhile makes it re-plan the
+        # buys it can afford
         try:
             services.ledger.record_trades(
                 rows, source="auto", cash_delta=delta, expected_version=seen,
-                expected_cash=cash, expected_settings=watched,
+                expected_cash=cash, expected_owed=owed, expected_settings=watched,
                 settings={_booked_key(alert): json.dumps(
                     {"version": seen + len(rows), "count": len(rows), "day": day})})
             break
@@ -1313,6 +1541,8 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     info = {"alert_session": alert, "fill_session": day, "count": len(rows)}
     if funding["scale"] < 0.9999:
         info["buys_scaled"] = funding["scale"]
+        if owed >= 0.005:       # what was owed came off the cash the buys had
+            info["owed"] = round(owed, 2)
     state["last_auto_record"] = info
     log.info("auto-recorded %d fills from the %s alert", len(rows), alert)
     return info
@@ -1322,7 +1552,8 @@ def _auto_record_note(info: dict) -> str | None:
     """What the report says about an auto-record batch, if anything."""
     alert = info["alert_session"]
     if info.get("count"):
-        scaled = (f" (buys trimmed to {info['buys_scaled']:.1%} to fit the cash and sell "
+        less = f", less the ${info['owed']:,.2f} owed," if info.get("owed") else ""
+        scaled = (f" (buys trimmed to {info['buys_scaled']:.1%} to fit the cash{less} and sell "
                   "proceeds at those prices)" if info.get("buys_scaled") else "")
         return (f"Auto-recorded {info['count']} trades from the {alert} alert at "
                 f"{info['fill_session']} closing prices{scaled}. If you traded differently, "
@@ -1542,7 +1773,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         _unsettled(services, state)
     _note_computed(state)       # before a recompute replaces the report they came with
     _older_records(state)       # ...and before the retry queue's outcome lands on them
-    _flush_pending_email(services, state, now, may_send)
+    _flush_pending_email(services, state, clock, may_send)
     expected = latest_completed_session(now)
     expected_iso = expected.isoformat()
     last = state.get("last_processed_session")
@@ -1566,9 +1797,10 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         # --no-email) is a preview: it must not use up that session's alert
         preview = not send and not recompute
         # what the alerts already sent are owed comes first, on its own
-        # inputs: a due batch needs only its fill session's closes (_fate), a
-        # hold only you — neither waits for what new orders need (the newest
-        # close, every decision symbol's, the models), which is checked, and
+        # inputs: a due batch needs only its legs' own fill-session closes,
+        # checked as a decision's are — final, undisputed (_fate) — a hold
+        # only you; neither waits for what new orders need (the newest close,
+        # every decision symbol's, the models), which is checked, and
         # reported as ever, below. A preview books nothing and holds nothing
         owed = None if preview else _settle(services, state, session, expected, clock,
                                             may_send)
@@ -1576,7 +1808,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         if session < expected_iso and not recompute:
             # the expected close isn't final yet (or the market didn't open):
             # never decide on an older or partial bar — retry later
-            _closing_data_overdue(state, expected, clock(), may_send,
+            _closing_data_overdue(state, expected, clock, may_send,
                                   f"no final {services.cfg.market_symbol} close for "
                                   f"{expected_iso}"
                                   + _refusal_detail(services, [services.cfg.market_symbol]))
@@ -1585,7 +1817,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             return {"status": "no_new_bar", "expected": expected_iso, "latest": session}
         missing = services.missing_closes(session_ts)
         if missing:
-            _closing_data_overdue(state, expected, clock(), may_send,
+            _closing_data_overdue(state, expected, clock, may_send,
                                   f"no final close for {', '.join(missing)} on {session}"
                                   + _refusal_detail(services, missing))
             return {"status": "incomplete_closes", "session": session, "missing": missing}
@@ -1596,7 +1828,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
             missing_models = [s for s in services.eligible_symbols()
                               if s not in set(services.model_symbols())]
             _closing_data_overdue(
-                state, expected, clock(), may_send,
+                state, expected, clock, may_send,
                 "the decision is on hold until these regime models are fitted: "
                 + (", ".join(missing_models) or services.cfg.market_symbol), what="model refit")
             return {"status": "models_not_ready", "session": session,
@@ -1611,7 +1843,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 # them: the decision waits for auto-record to book them (or to
                 # give up and leave them to you)
                 _closing_data_overdue(
-                    state, expected, clock(), may_send,
+                    state, expected, clock, may_send,
                     f"the decision waits for auto-record to book the "
                     f"{owed['alert_session']} alert's fills ({owed['waiting']})",
                     what="auto-record")
@@ -1619,7 +1851,10 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         attention: list[str] = []
         # what "recorded since this alert" is measured from: read before the
         # report is computed, so a trade entered meanwhile counts as after it
+        # — and "your cash written since" (the delivery check, _unfunded; a
+        # balance set since, alert_cash_version), likewise
         version = services.ledger.trades_version()
+        cash_version = services.ledger.cash_version()
         if recompute and state.get("last_context"):
             # recomputing a processed session: reuse the context it was first
             # decided in, or a decision day would turn into "quiet"
@@ -1661,14 +1896,15 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 _serve_holds(services, state, expected, clock, may_send)
             except Exception:
                 log.exception("couldn't serve the holds")
-        _record_failure(state, "daily update", exc, clock(), may_send)
+        _record_failure(state, "daily update", exc, clock, may_send)
         return {"status": "error", "error": str(exc)}
 
-    # when its alert goes out (or would): its orders' deadline is judged then,
-    # as _deliver judges it. Built after it — the close came in, or the Mac
-    # woke, after their window had passed — they go nowhere and, like a
-    # session the Mac slept through, it decided nothing (a recompute decides
-    # as the run it repeats did; a preview shows what the run would)
+    # when its alert is issued: its orders' deadline is judged then — and
+    # again by _deliver, on the live clock immediately before SMTP, if it is
+    # emailed (below). Built after it — the close came in, or the Mac woke,
+    # after their window had passed — they go nowhere and, like a session the
+    # Mac slept through, it decided nothing (a recompute decides as the run
+    # it repeats did; a preview shows what the run would)
     issued_at = clock()
     expired = report.actionable and issued_at > alert_deadline(report.session, report.kind)
     unissued = expired and not recompute
@@ -1682,13 +1918,11 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         # too late to place — said with the orders (`pfm daily --show`), and
         # if they decided nothing, that the next close decides (a recompute
         # decides nothing new: so only if the run it repeats came too late)
-        nxt = next_trading_day(date.fromisoformat(report.session))
-        report.notes.append(f"These orders were for {nxt:%a %b %-d}, and came too late to "
-                            "place" + (": the next close decides again." if late else "."))
+        report.notes.append(_too_late_note(report.session, late))
     if preview:  # leaves no trace (run_daily also restores the retry timing)
         return {"status": "preview", "session": report.session, "kind": report.kind,
                 "emailed": None, "report": report.to_dict()}
-    emailed = None
+    emailed = withdrawn = None
     saved = report.to_dict()
     issued = state.get("last_alert") or {}
     issued_email = _saved_status(state, "last_alert")
@@ -1711,6 +1945,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 break
         else:
             email = "recomputed" if report.actionable else None
+    decided = state.get("last_decision_period")     # (put back if its email doesn't go)
     state["last_processed_session"] = report.session
     state["last_context"] = prior
     if unissued:
@@ -1730,7 +1965,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
         # a newer alert — a quiet report the next evening doesn't erase them,
         # and a recompute never replaces the orders an email already carried
         state["last_alert"] = {"report": saved, "ledger_version": version, "email": email,
-                               "id": report_id,
+                               "id": report_id, "cash_version": cash_version,
                                # too late to place: not offered to record,
                                # email or not (paused) — the page never offered
                                # them in their window, however many recomputes
@@ -1745,15 +1980,30 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     if may_send and not recompute and (news or should_email(
             report, prefs["email_checkin"], prefs["email_regime_changes"])):
         subject, text, html = render_email(report)
+        # what its delivery is checked against, last before SMTP (_obsolete):
+        # the holdings its orders were computed on (the ledger version), and
+        # the cash they were sized from — its revision, and the cash less
+        # what's owed (the funding snapshot)
         fills = ({"alert_session": report.session, "trades": report.trades,
-                  "ledger_version": version,
+                  "ledger_version": version, "cash_version": cash_version,
+                  "cash": report.cash - report.cash_owed,
                   "confirmations": services.ledger.holdings_confirmations()}
                  if report.actionable else None)
-        emailed = _send_or_queue(state, subject, text, html, issued_at, report.kind,
-                                 report.session, fills, report_id)
+        emailed = _send_or_queue(state, subject, text, html, clock, report.kind,
+                                 report.session, fills, report_id, services=services)
         queued = (state.get("pending_email") or {}).get("report_id") == report_id
         if not emailed and queued:
             _mark_email(state, state["pending_email"], "queued")
+        status = state["last_alert"].get("email") if report.actionable else None
+        if not expired and status in ("expired", *WITHDRAWN):
+            # its first email didn't go: immediately before SMTP its deadline
+            # had passed (it took a while to render, say), or the ledger had
+            # moved since it was built. The page gets its orders only as this
+            # run ends: like orders built too late, they decided nothing
+            withdrawn = status if status in WITHDRAWN else None
+            _not_sent(state, saved, status, prior, decided,
+                      late=status == "expired"
+                      or clock() > alert_deadline(report.session, report.kind))
         if emailed:
             told = attention
             _carried(state, attention)                  # what needed you went with it
@@ -1772,7 +2022,9 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     _snapshot(services, report.session)
     log.info("processed %s: %s (emailed=%s)", report.session, report.kind, bool(emailed))
     return {"status": "processed", "session": report.session, "kind": report.kind,
-            "emailed": emailed}
+            "emailed": emailed,
+            # its email withdrawn last before SMTP: why nothing went out
+            **({"withdrawn": withdrawn} if withdrawn else {})}
 
 
 def weekly_refit(services: Services, refit_all: bool = False) -> list[str]:
@@ -1864,7 +2116,7 @@ def run_weekly_refit(services: Services, *, force: bool = False,
         except Exception as exc:
             log.exception("weekly refit failed")
             may_send = send and alert_prefs(services)["email_enabled"]
-            _record_failure(state, "model refit", exc, clock(), may_send)
+            _record_failure(state, "model refit", exc, clock, may_send)
             save_state(state)
             return {"status": "error", "error": str(exc)}
         state["last_refit_at"] = _iso(now)

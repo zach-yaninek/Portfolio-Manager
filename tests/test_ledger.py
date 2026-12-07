@@ -436,6 +436,57 @@ def test_a_shortfall_within_the_rounding_a_record_states_isnt_owed():
     led.close()
 
 
+def test_a_shortfall_within_rounding_is_kept_for_the_records_that_left_it():
+    """Review 6210881422 (P2): records that say whose they are (``carry``:
+    an alert's) keep a shortfall within their rounding for their next record
+    that moves cash, instead of dropping it — not owed meanwhile, and no one
+    else's to pay. Past the rounding it is all owed, as before; setting the
+    cash (by hand, a sync with cash) settles it; records naming no one drop
+    it, as before. A ledger that never kept one gets no new setting."""
+    led = Ledger(":memory:")
+    led.record_trade("TLT", "buy", 100, 85.0, "2026-10-01")
+    led.set_cash(99_960.0)
+    buy = ("SPY", "buy", 10_000, 10.0, "2026-11-10")
+    sale = ("TLT", "sell", 12.5, 80.0, "2026-11-10")
+    led.record_trades([buy], cash_delta=-100_000.0, rounding=50.0, carry="A")
+    assert (led.cash, led.cash_owed, led.carried_shortfall("A")) == pytest.approx((0, 0, 40))
+    assert led.carried_shortfall("B") == 0.0
+    led.record_trades([("TLT", "sell", 1, 80.0, "2026-11-10")], cash_delta=80.0, carry="B")
+    assert led.cash == pytest.approx(80.0) and led.carried_shortfall("A") == pytest.approx(40)
+    led.record_trades([sale], cash_delta=1_000.0, rounding=50.06, carry="A")
+    assert led.cash == pytest.approx(1_040.0) and led.carried_shortfall("A") == 0.0
+    # past the rounding, the kept shortfall is owed with the rest
+    led.set_cash(99_960.0)
+    led.record_trades([buy], cash_delta=-100_000.0, rounding=50.0, carry="C")
+    led.record_trades([("SPY", "buy", 4, 10.0, "2026-11-10")], cash_delta=-40.0,
+                      rounding=50.02, carry="C")
+    assert (led.cash, led.cash_owed, led.carried_shortfall("C")) == pytest.approx((0, 80, 0))
+    # setting the cash, or a sync with cash, settles it; a record moving no cash keeps it
+    for settle in (lambda: led.set_cash(0.0),
+                   lambda: led.sync_positions(
+                       led.positions().set_index("symbol")["quantity"].to_dict(),
+                       {"TLT": 80.0, "SPY": 10.0}, "2026-11-10", cash=0.0)):
+        led.set_cash(99_960.0)
+        led.record_trades([buy], cash_delta=-100_000.0, rounding=50.0, carry="D")
+        led.record_trades([("SPY", "buy", 1, 10.0, "2026-11-10")], carry="D")   # no cash
+        assert led.carried_shortfall("D") == pytest.approx(40)
+        settle()
+        assert led.carried_shortfall("D") == 0.0 and led.get_setting("cash_carried") == "{}"
+    # naming no one, a record drops it, as before
+    led.set_cash(99_960.0)
+    led.record_trades([buy], cash_delta=-100_000.0, rounding=50.0)
+    led.record_trades([sale], cash_delta=1_000.0, rounding=50.06)
+    assert led.cash == pytest.approx(1_000.0) and led.get_setting("cash_carried") == "{}"
+    led.close()
+    fresh = Ledger(":memory:")
+    fresh.set_cash(100.0)
+    fresh.record_trades([("SPY", "buy", 1, 50.0, "2026-11-10")], cash_delta=-50.0, carry="A")
+    assert fresh.get_setting("cash_carried") is None
+    fresh.set_setting("cash_carried", "not json")            # unreadable: nothing kept
+    assert fresh.carried_shortfall("A") == 0.0
+    fresh.close()
+
+
 def test_a_stale_version_books_nothing():
     from core.portfolio.ledger import LedgerChanged
     led = Ledger(":memory:")
