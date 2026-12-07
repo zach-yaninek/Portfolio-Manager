@@ -173,6 +173,11 @@ def cmd_refit(_args) -> None:
 
 # a trade alert in the retry queue the next run drops unsent, as the page says it
 _DROPPED = {"withdrawn": "withdrawn unsent: trades were recorded since it was computed",
+            # ...one older code queued without noting when its orders were computed
+            "withdrawn_since_close": "withdrawn unsent: trades were recorded after its "
+                                     "session closed, and the earlier version of this app "
+                                     "that queued it didn't note when its orders were "
+                                     "computed",
             "unfunded": "withdrawn unsent: the cash changed since it was computed, and no "
                         "longer covers its buys",
             "expired": "expired unsent: its orders expired before it could go out"}
@@ -180,6 +185,7 @@ _DROPPED = {"withdrawn": "withdrawn unsent: trades were recorded since it was co
 
 def cmd_status(_args) -> None:
     from app import notify
+    from app.jobs import WITHDRAWN
     from app.state import load_state
 
     state = load_state()
@@ -222,7 +228,7 @@ def cmd_status(_args) -> None:
         # the page says it: once out of the retry queue, nothing else does
         gone = (state.get("last_report_meta") or {}).get("email")
         print(f"latest signal    {report['kind']} for {report['session']}"
-              + (f" (its email {_DROPPED[gone]})" if gone in ("withdrawn", "unfunded") else ""))
+              + (f" (its email {_DROPPED[gone]})" if gone in WITHDRAWN else ""))
     if now["holds"]:   # no failure: only you can end it
         from app.jobs import on_hold
         print(f"WAITING FOR YOU  {on_hold([h['alert_session'] for h in now['holds']])}")

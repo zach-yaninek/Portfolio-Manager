@@ -2877,9 +2877,11 @@ def test_a_trade_alert_older_code_queued_is_withdrawn_once_you_trade(outbox, mon
     pfm = _pfm(monkeypatch, capsys, svc, up=up)
     out = pfm("2026-11-10 10:00", "status")
     withdrawn = change == "a fill entered"
+    # nothing says when its orders were computed: it says so (check of 3fb74c6)
     assert (f"pending email    {subject} " + (
-        "(withdrawn unsent: trades were recorded since it was computed)" if withdrawn
-        else "(retrying)")) in out
+        "(withdrawn unsent: trades were recorded after its session closed, and the earlier "
+        "version of this app that queued it didn't note when its orders were computed)"
+        if withdrawn else "(retrying)")) in out
     jobs.run_daily(svc, now=et("2026-11-10 10:05"))                 # SMTP is up
     assert outbox == ([] if withdrawn else [subject]) and "pending_email" not in load_state()
     svc.ledger.close()

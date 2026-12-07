@@ -243,9 +243,16 @@ const EMAIL_NOTE = {
   expired: " — its alert email couldn't be sent before the orders expired.",
   withdrawn: " — its alert email was withdrawn unsent: trades were recorded since it was " +
     "computed, and the same orders could repeat them.",
+  // one an earlier version queued without noting when its orders were computed
+  withdrawn_since_close: " — its alert email was withdrawn unsent: trades were recorded " +
+    "after its session closed, and the earlier version of the app that queued it didn't " +
+    "note when its orders were computed, so the same orders could repeat them.",
   unfunded: " — its alert email was withdrawn unsent: your cash changed since it was " +
     "computed, and no longer covers its buys.",
   recomputed: " — recomputed after the alert: these orders were not emailed.",
+  // an earlier version's email log says an alert for this session went out, not with what
+  unconfirmed: " — an alert email for this session went out, but an earlier version of " +
+    "the app didn't record which orders it carried.",
   none: " — no alert email went out for it.",
 };
 
@@ -289,11 +296,13 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
           // an alert whose email expired or was withdrawn unsent (trades since, or
           // buys the cash no longer covers), or too late to place (never on the
           // page in its window; alerts paused: no email),
-          // was never yours to execute,
+          // was never yours to execute — nor, as far as anything says, one an
+          // earlier version's email may not have carried (unconfirmed),
           // orders auto-record will book are left to it, and a brokerage sync
           // after their session closed already shows what you hold
           next[t.symbol] = { on: !alert.recorded && !alert.synced_after && !alert.late &&
-                                 !["expired", "withdrawn", "unfunded"].includes(alert.email) &&
+                                 !["expired", "withdrawn", "withdrawn_since_close", "unfunded",
+                                   "unconfirmed"].includes(alert.email) &&
                                  !alert.auto_record && t.pdt?.allowed !== false,
                              quantity: t.quantity, price: t.price };
         });

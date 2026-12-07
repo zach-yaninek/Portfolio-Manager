@@ -836,10 +836,15 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   ledger versions, when the trade was recorded says, auto-record's own bookings
   aside, set against when the report it came with was built — the latest, while it
   has the email's session, kind and orders (the first email versions' carries no
-  fills: its text lists them) — or with no such report, when it was queued if it
-  carries its fills (older code queued it as it computed them), else when its
-  session closed: computed after that, its orders may not cover a trade recorded
-  since) — it is withdrawn. Its funding snapshot, the cash its orders were sized
+  fills: its text lists them), noted on it while it is (913c8b1 noted one without
+  fills by session and kind alone, so its note may be another report's time: it is
+  ignored) — or with no such report, when it was queued if it carries its fills
+  (older code queued it as it computed them), else when its session closed:
+  computed after that, its orders may not cover a trade recorded since, and as
+  nothing says it was recorded after them, its withdrawal says just that — trades
+  were recorded after its session closed, and the earlier version that queued it
+  didn't note when its orders were computed) — it is withdrawn. Its funding
+  snapshot, the cash its orders were sized
   from: the cash revision it was computed at (unchanged, so is their funding) and
   the cash less what's owed it was sized from. Once the cash was written since and
   its buys need more than the cash now (less what's owed) plus the proceeds of its
@@ -853,7 +858,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   cash edit withdraws nothing. Withdrawn either way it is unsent and never armed,
   paused or not, and the page and `pfm status` say so, and why, at once (for a
   signal older code saved without an email status, the page reads the retry
-  queue). Withdrawn from the retry queue, its decision stands: its orders were on
+  queue — but if older code's own Recompute replaced the report that email came
+  with by other orders, no signal on the page carries it, and only `pfm status`
+  says it was withdrawn, or expired). Withdrawn from the retry queue, its decision
+  stands: its orders were on
   the page in time, and you may have placed them (a cash drop can be the trace of
   one). Withdrawn on its first send — a fill recorded, or the cash changed, while
   the report was built or its email rendered — its orders reached neither you nor
@@ -879,11 +887,31 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   the page, or to the previous report's, are the same delivery: a retry that lands
   later updates both). Older code saved neither a last alert nor an email status:
   its latest report counts as the alert, kept as above, while an email in the
-  retry queue carries its orders, or if the email log says an alert for its session
-  and kind went out once it was built (older code stamped both with the job's
-  start; a send-free recompute after it wasn't emailed) — unless auto-record is
-  armed with other orders for that session. Orders put back that older code saved
-  as not emailed read as the alert's email.
+  retry queue carries its orders (a recompute here that finds that email's orders
+  again is its too, queued), or if the last trade alert the email log says went
+  out for its session and kind carried them. This version logs the orders each
+  trade alert carried; for one older code sent, a batch it armed for that session
+  says — on delivery, with the email's orders, from 7f23859 on (with a ledger
+  version: the same orders say sent, other orders not) — and a batch without a
+  version only by holding other orders (not sent): the first email versions armed
+  every report's orders, emailed or not, 1fd8331 the email's. Nothing saying
+  either way, orders whose email went out in the job that built them read as sent
+  (older code stamped both with the job's start — but the first email versions'
+  Recompute retried the queue first, in its own job, so orders it found then read
+  as that email's, whatever it carried), and orders built before or after it as
+  "an alert email for this session went out", not saying with which orders
+  (unconfirmed: not kept as the alert, nor pre-selected). So an alert 1fd8331
+  emailed whose orders its Recompute found again reads unconfirmed, and a
+  recompute here that finds others replaces them on the page, while auto-record
+  books the emailed ones. A "sent" older code marked by session and kind alone (no
+  report id) isn't, once that email is known to have carried other orders. Orders
+  put back that older code saved as not emailed read as the alert's email. An
+  alert older code emailed after the window its orders name reads too late to
+  place, and the batch it armed with them goes: this version arms none such. And
+  once an email the first email versions queued goes out, a batch of theirs for
+  its session holding other orders (their Recompute's, while it waited) goes too:
+  auto-record books what reached you, or — that email carrying no fills to arm
+  with — nothing.
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).
@@ -904,7 +932,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   whatever date that change carries (`Ledger.trades_version`; the version decides,
   not the date — a sync dated today is a day after an alert it released; for a batch
   armed before versions, when the change was recorded, set against when the report
-  it came with was built, as for its queued email above): it stands
+  it came with was built, as for its queued email above — nothing saying when, its
+  session's close, and the hold then says that the earlier version that armed it
+  didn't note when its orders were computed; the Execution page reads an alert
+  saved before versions the same way, so it doesn't say auto-record will book
+  orders the run will hold): it stands
   down, and unless the change settles the alert (below), new orders wait for you.
   It books only sells the alert allowed, then buys budgeted against cash (less what's
   owed: those sells pay it first) plus those

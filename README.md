@@ -54,8 +54,9 @@ After that:
   change that leaves its buys more than your cash plus its sells (a deposit doesn't:
   it goes as computed) — even once stale, if the next run hasn't dropped it yet.
   Either way it's never sent, the Execution page still shows its orders, none
-  pre-selected, and it and `pfm status` say which at once. One withdrawn on its first
-  try decided nothing: the next close decides again.
+  pre-selected, and it and `pfm status` say which at once (for one an earlier version
+  of the app queued and then recomputed with other orders, only `pfm status` does).
+  One withdrawn on its first try decided nothing: the next close decides again.
 - Trade the next session. Trade sizes in alerts come from the holdings the app has on
   record, so keep them current — pick whichever is least effort:
   - **Do nothing (opt-in):** tick *assume I trade each alert* (Execution → Alerts). The

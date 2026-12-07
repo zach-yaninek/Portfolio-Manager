@@ -40,6 +40,7 @@ from app.jobs import (
     make_scheduler,
     open_holds,
     record_as_executed,
+    recorded_since_computed,
     resolved_key,
     run_daily,
     run_weekly_refit,
@@ -556,8 +557,8 @@ def latest_signal():
     meta = state.get("last_report_meta") or {
         "ledger_version": state.get("last_report_ledger_version")}  # older state files
     report = {**report, "email": email_now(services, state, "last_report_meta"),
-              "recorded": _recorded_since(report["session"], meta.get("ledger_version"),
-                                          current)}
+              "recorded": _recorded_since(state, report["session"], meta.get("ledger_version"),
+                                          current, report.get("trades"))}
     alert = state.get("last_alert")
     armed = armed_alerts(state)
     auto_on = services.ledger.get_setting("auto_record_fills", "0") == "1"
@@ -576,8 +577,9 @@ def latest_signal():
         synced_after = synced is not None and synced >= execution_deadline(session)
         alert_cash = alert_cash_version(state, session)   # the cash revision it was computed at
         report["alert"] = {**alert["report"], "email": email_now(services, state, "last_alert"),
-                           "recorded": _recorded_since(session, alert.get("ledger_version"),
-                                                       current),
+                           "recorded": _recorded_since(state, session,
+                                                       alert.get("ledger_version"), current,
+                                                       alert["report"]["trades"]),
                            # the session its orders were for: the fills' date
                            "execution_date": next_trading_day(
                                date.fromisoformat(session)).isoformat(),
@@ -607,13 +609,18 @@ def latest_signal():
     return report
 
 
-def _recorded_since(session: str, version: int | None, current: int) -> bool:
+def _recorded_since(state: dict, session: str, version: int | None, current: int,
+                    trades) -> bool:
     """Anything recorded since the signal was computed (its ledger version
     says; a sync dated today is a day after the session of an alert it
-    released). A signal saved before versions: any trade dated after it."""
+    released). A signal saved before versions: any trade dated after its
+    session (auto-record's bookings included), or recorded since its orders
+    were computed, as auto-record's run reads it (recorded_since_computed:
+    the page mustn't say auto-record books orders the run holds)."""
     if version is not None:
         return current != version
-    return bool(services.ledger.has_trades_after(session))
+    return bool(services.ledger.has_trades_after(session)) or recorded_since_computed(
+        services, state, session, trades or [])
 
 
 @app.post("/api/jobs/daily")
