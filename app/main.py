@@ -33,10 +33,12 @@ from app.jobs import (
     alert_prefs,
     armed_alerts,
     armed_with,
+    cash_set_after,
     catch_up,
     email_now,
     execution_deadline,
     held_back,
+    held_for_cash,
     make_scheduler,
     open_holds,
     record_as_executed,
@@ -171,6 +173,10 @@ class ExecutedIn(BaseModel):
     # legs recorded were made, the rest weren't) — if nothing else changed
     # the ledger since the alert, moving no cash (jobs._recorded)
     alert_session: str | None = None
+    # ...and the cash revision its orders were computed at, as the page
+    # loaded it (/api/signals/latest): for an alert the state no longer
+    # holds (a newer one replaced it while the page was open)
+    alert_cash_version: int | None = None
 
 
 class ConfirmIn(BaseModel):
@@ -325,19 +331,18 @@ def suggestions(cash: float | None = Query(None, ge=0)):
     return services.suggestions(cash)
 
 
-_CASH_SET_AFTER = ("nothing was recorded: your cash was set after this alert was computed, "
-                   "so it may already include these fills: reload the page and record them "
-                   "with the cash your brokerage shows now, or as shares only (your cash as "
-                   "it is)")
+_CASH_SET_AFTER = ("nothing was recorded: your cash was set after this alert's trading day "
+                   "opened, so it may already include these fills: record them with the cash "
+                   "your brokerage shows now, or as shares only (your cash as it is)")
 # ...or may have been: no cash revision is kept for the alert — an earlier
-# version of the app saved it, or the state no longer holds it
-# (jobs.alert_cash_version)
+# version of the app saved it, or the state no longer holds it and the page
+# didn't say (jobs.alert_cash_version) — or no time for the set
 _CASH_MAYBE_SET_AFTER = ("nothing was recorded: your cash may have been set after this alert "
-                         "was computed — the app has no record of which came first (an "
-                         "earlier version of it saved the alert, or the alert is no longer "
-                         "the one on the page) — so it may already include these fills: "
-                         "reload the page and record them with the cash your brokerage shows "
-                         "now, or as shares only (your cash as it is)")
+                         "was computed, once its fills could be made — the app has no record "
+                         "of which came first (an earlier version of it saved the alert or "
+                         "set your cash) — so it may already include these fills: record "
+                         "them with the cash your brokerage shows now, or as shares only "
+                         "(your cash as it is)")
 
 
 @app.post("/api/trades/executed")
@@ -355,9 +360,12 @@ def record_executed(body: ExecutedIn):
     delta = (sum(t.quantity * t.price * (1 if t.side == "sell" else -1) for t in ordered)
              if body.adjust_cash and body.cash is None else None)
     # the cash revision the alert's orders were computed at: your cash set
-    # after it may already include them
+    # after it, once they could be made, may already include them — as the
+    # state keeps it, else as the page loaded it (a newer alert replaced it)
     alert_cash = (alert_cash_version(load_state(), body.alert_session)
                   if body.alert_session else None)
+    if alert_cash == UNKNOWN_CASH_VERSION and body.alert_cash_version is not None:
+        alert_cash = body.alert_cash_version
     try:  # all or nothing, cash moved (and the alert marked) in the same transaction
         ids = record_as_executed(
             services.ledger, [(t.symbol, t.side, t.quantity, t.price, when) for t in ordered],
@@ -549,7 +557,6 @@ def latest_signal():
     # and the cash revision likewise (a cash edit, a sync or a hold settled)
     current = services.ledger.trades_version()
     cash_version = services.ledger.cash_version()
-    cash_set = services.ledger.cash_set_version()
     ledger_cash = services.cash()
     state = load_state()
     report = state.get("last_report")
@@ -577,6 +584,12 @@ def latest_signal():
         synced = services.ledger.holdings_synced_at()
         synced_after = synced is not None and synced >= execution_deadline(session)
         alert_cash = alert_cash_version(state, session)   # the cash revision it was computed at
+        # auto-record will book these at that session's closes (armed with
+        # these orders: older code could arm others) — unless your cash was
+        # set once they could be made (held_for_cash)
+        auto_record = bool(auto_on and session in armed and not synced_after
+                           and armed_with(state, session, alert["report"]["trades"]))
+        for_cash = held_for_cash(services.ledger, session, alert_cash)
         report["alert"] = {**alert["report"], "email": email_now(services, state, "last_alert"),
                            "recorded": _recorded_since(state, session,
                                                        alert.get("ledger_version"), current,
@@ -584,23 +597,27 @@ def latest_signal():
                            # the session its orders were for: the fills' date
                            "execution_date": next_trading_day(
                                date.fromisoformat(session)).isoformat(),
-                           # auto-record will book these at that session's closes
-                           # (armed with these orders: older code could arm others)
-                           "auto_record": (auto_on and session in armed and not synced_after
-                                           and armed_with(state, session,
-                                                          alert["report"]["trades"])),
+                           "auto_record": auto_record and not for_cash,
+                           # ...or holds them instead: your cash set once they
+                           # could be made may already include them (the run
+                           # holds new orders until they're settled)
+                           "auto_record_held": auto_record and for_cash,
+                           # the cash revision they were computed at: the page
+                           # sends it back with their fills (record_executed)
+                           "cash_version": alert_cash,
                            "synced_after": synced_after,
                            # never on the page in their window (built, or put
                            # there by a recompute, after it — or the run held up
                            # past it before its email could go): too late to
                            # place, email or not
                            "late": alert_late(alert),
-                           # your brokerage's cash set since it was computed may
-                           # already include its fills: they're recorded with
-                           # the cash it shows now, or as shares only — as for
-                           # an alert older code saved: it didn't note when
-                           # (cash_set_unknown)
-                           "cash_set_after": cash_set > alert_cash,
+                           # your brokerage's cash set since it was computed,
+                           # once its fills could be made, may already include
+                           # them: they're recorded with the cash it shows now,
+                           # or as shares only — as for an alert older code
+                           # saved: it didn't note when (cash_set_unknown)
+                           "cash_set_after": cash_set_after(services.ledger, session,
+                                                            alert_cash),
                            "cash_set_unknown": alert_cash == UNKNOWN_CASH_VERSION}
     # what a fill form is filled against (Record as executed sends them back),
     # and the cash it shows beside them

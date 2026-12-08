@@ -219,12 +219,14 @@ def test_a_balance_saved_before_the_alert_still_takes_its_fills_net(monkeypatch)
 
 def test_a_sync_with_cash_after_the_alert_is_a_saved_balance_too(monkeypatch):
     """A brokerage sync with cash sets your brokerage's balance like the
-    header's box does: after the alert, its fills recorded as executed
-    don't move it (a sync that evening can't show them, but nothing says
-    when it was made relative to them: your brokerage's cash now says)."""
+    header's box does: made once the alert's trades could be made, its
+    fills recorded as executed don't move it (its share counts may not show
+    them: the dialog starts from the ledger's). One made that evening, as a
+    check, can't include them: its fills move it by their net (check of
+    1379039, revision F4: test_review8_cash_set_when)."""
     svc, client = _monday_alert(monkeypatch)
-    svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-09", cash=500.0,
-                              at=et("2026-11-09 18:00"))
+    svc.ledger.sync_positions({"TLT": 20}, {"TLT": 80.0}, "2026-11-10", cash=500.0,
+                              at=et("2026-11-10 11:00"))
     res = _submit(client, _form(client), FILLS)
     assert (res.status_code, svc.ledger.cash) == (409, 500.0), res.text
     assert SET_AFTER in res.json()["detail"]
@@ -374,8 +376,11 @@ def test_a_record_with_your_brokerage_cash_vouches_for_it():
     shows: the cash is set, not moved — it settles what's owed and counts no
     rounding — so the record vouches for the cash ("no cash" is no gap), and
     so does the chain: what an earlier record of the alert moved no cash
-    for is in that balance. What else changed the ledger since the alert
-    still shows ("otherwise")."""
+    for is in that balance, and so is whatever else changed the ledger
+    before it (check of 1379039, revision F3: it said "otherwise", and the
+    run held "so the cash may be off" about the balance just entered). The
+    chain starts over from it, vouched for ("cash"); what changes the ledger
+    after it still shows ("otherwise")."""
     from core.portfolio import Ledger
     ledger = Ledger(":memory:")
 
@@ -389,8 +394,8 @@ def test_a_record_with_your_brokerage_cash_vouches_for_it():
     jobs.record_as_executed(ledger, [("TLT", "sell", 15, 80.0, "2026-11-10")],
                             alert="2026-11-09", cash=520.0)
     assert (ledger.cash, ledger.cash_owed) == (520.0, 0.0)
-    assert marker("2026-11-09") == {"at": "2026-11-10", "since": 1, "gap": False,
-                                    "through": 3, "shares": 1}
+    assert marker("2026-11-09") == {"at": "2026-11-10", "since": 2, "gap": False,
+                                    "through": 3, "shares": 0, "cash": True}
     jobs.record_as_executed(ledger, [("TLT", "sell", 1, 80.0, "2026-11-17")],
                             alert="2026-11-16")                  # shares only first...
     assert marker("2026-11-16")["gap"] == "no cash"
@@ -400,5 +405,11 @@ def test_a_record_with_your_brokerage_cash_vouches_for_it():
     ledger.record_trade("AAPL", "buy", 1, 200.0, "2026-11-18")   # entered otherwise
     jobs.record_as_executed(ledger, [("TLT", "sell", 1, 80.0, "2026-11-18")],
                             alert="2026-11-16", cash=600.0)
-    assert marker("2026-11-16")["gap"] == "otherwise"            # still says it
+    assert marker("2026-11-16") == {"at": "2026-11-18", "since": 6, "gap": False,
+                                    "through": 7, "shares": 0, "cash": True}
+    ledger.record_trade("AAPL", "buy", 1, 200.0, "2026-11-18")   # ...and after it
+    jobs.record_as_executed(ledger, [("TLT", "sell", 1, 80.0, "2026-11-18")],
+                            alert="2026-11-16", cash_delta=80.0)
+    assert marker("2026-11-16") == {"at": "2026-11-18", "since": 6, "gap": "otherwise",
+                                    "through": 9, "shares": 1, "cash": True}
     ledger.close()

@@ -285,8 +285,11 @@ def test_a_legs_close_fetched_before_it_was_final_isnt_a_fill_price(
 
 
 def _batch(svc, trades=TRADES):
+    """A batch as the run arms it: the ledger version, cash revision and
+    brokerage snapshots its orders were computed at."""
     return {"alert_session": "2026-11-09", "trades": trades,
             "ledger_version": svc.ledger.trades_version(),
+            "cash_version": svc.ledger.cash_version(),
             "confirmations": svc.ledger.holdings_confirmations()}
 
 

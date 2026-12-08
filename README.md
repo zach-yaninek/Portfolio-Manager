@@ -76,26 +76,31 @@ After that:
     refused), you entered other fills since the alert (on the
     Portfolio page, or imported: they move no cash), an earlier version of the app
     recorded part of it and this one the rest, a sync before that close changed your
-    share counts (you could still trade after it), or a buy you recorded cost more
-    than the cash and the sale that pays for it isn't recorded yet — no new orders go
-    out until you settle that alert on the Execution page: you're emailed once, then
-    reminded each morning, and settling asks for the cash your brokerage shows. A sync
-    before that close that changes no share count (a check that evening) holds nothing:
-    the app still books the trades, so if you then don't make them, sync again after
-    that close.
+    share counts (you could still trade after it), your cash was set once that day's
+    trading opened (typed in, a hold settled, or a sync, even one that changed no share
+    count: its cash may include trades, and booking them by their net would count
+    them twice), or a buy you recorded cost more than the cash and the sale that pays
+    for it isn't recorded yet — no new orders go out until you settle that alert on
+    the Execution page: you're emailed once, then reminded each morning, and settling
+    asks for the cash your brokerage shows. A balance set before that day's trading
+    opens (a deposit, or a sync as a check that evening) holds nothing: the app still
+    books the trades, so if you then don't make them, sync again after that close.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
     automatically, in one go or leg by leg in any order, with the same result: cash
     stops at $0, and what a buy costs beyond it is owed until its sale is recorded —
     within rounding in the alert's fill prices it isn't owed, but the alert's sale
     still pays it; the header shows what's owed meanwhile, and the portfolio's value
-    and new orders count it as cash you don't have). If your cash was set after the
-    alert (typed in, a sync with cash, or a hold settled), it may already include those
-    fills: the page then asks for the cash your brokerage shows now and saves it with
-    them, or records the shares only — it never adds their net to that balance. So it
-    does for the orders an earlier version of the app saved, once you update: that
-    version didn't note when your cash was set. A page left open while your cash
-    changed elsewhere records nothing: reload it and check. Record the sale before the
+    and new orders count it as cash you don't have). If your cash was set once the
+    alert's trading day opened (typed in, a sync with cash, or a hold settled), it may
+    already include those fills: the page then asks for the cash your brokerage shows
+    now and saves it with them, or records the shares only — it never adds their net
+    to that balance, and with *assume I trade each alert* on, it says auto-record
+    won't book them either. So it does for the orders an earlier version of the app
+    saved, once you update: that version didn't note when your cash was set. A page
+    left open while your cash changed elsewhere records nothing: reload it and check.
+    One left open while a newer alert replaced its orders still records them; if it
+    can't, it says so, and you enter those fills on the Portfolio page. Record the sale before the
     next run: with *assume I trade each alert* on, that run, checking an alert it books
     (one that reached you in time) and finding a buy still owed for, holds new orders until
     you settle that alert as above (recording the sale after it pays what's owed, but

@@ -1000,9 +1000,15 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   the next morning, it is reported as a problem; once nothing waits for it — auto-record
   switched off, or the alert's fills recorded or synced since — the page and `pfm
   status` stop saying so, and the next run decides). If it isn't
-  booked (its close never came, or stayed disputed, it couldn't be booked, or the ledger changed in a
+  booked (its close never came, or stayed disputed, it couldn't be booked, the ledger changed in a
   way that doesn't say which of its trades were made — an unrelated fill, an
-  import, a pre-close sync that adjusted shares), its trades are unknown, so no new
+  import, a pre-close sync that adjusted shares — or your brokerage's cash was set
+  once they could be made, from the open of the session they were for: typed in, a
+  hold settled, or a sync, even one that adjusted no share — the dialog starts from
+  the ledger's share counts, so its cash may include trades they don't show, and
+  booking them by their net would count them twice; a balance set before that open,
+  a deposit or a sync as a check that evening, can't include them, and they're
+  booked from it), its trades are unknown, so no new
   orders go out until you settle that alert, positions and cash: "Nothing more to
   record" for that hold, with the cash your brokerage shows (set in the same
   transaction), once the ledger shows what you did — the fills you made entered
@@ -1055,10 +1061,13 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   left in the cash isn't: a later buy that spends all your brokerage cash owes it,
   as it would cash the ledger never booked (a dividend). The header says what's
   owed meanwhile (not a shortfall kept within rounding), and setting the cash (by
-  hand, the same amount typed again included; settling a hold; or a sync with cash)
-  settles it, and any shortfall kept for an alert with it — a balance set after the
-  alert was computed may already include its other legs, so those are then recorded
-  with the cash your brokerage shows, or as shares only (Record as executed, below).
+  hand; settling a hold; or a sync with cash) settles it, and any shortfall kept for
+  an alert with it. The header saves the amount it shows again only while something
+  is owed, so typing that amount again settles what's owed, but not a shortfall
+  kept within rounding (it isn't owed): the alert's next record still starts from
+  it. A balance set after the alert's trading day opened may already include its
+  other legs, so those are then recorded with the cash your brokerage shows, or as
+  shares only (Record as executed, below).
   A shortfall the version before this one dropped as rounding stays dropped: it kept
   nothing to carry. Until then what's owed is cash you don't have — the stored cash and what's owed are one
   signed balance's two halves, which the ledger moves as one: the portfolio's value
@@ -1119,19 +1128,37 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   settled, a sync with cash, fills recorded with their cash, auto-record's
   bookings), so a form filled against an older revision books nothing, whatever
   the amount. The ledger also keeps which revision last *set* your brokerage's
-  balance (`cash_set_version`), and each alert keeps the revision it was computed
-  at: once your cash was set after the alert (it may already include its fills),
-  its fills are never added to that balance by their net — the page asks for the
-  cash your brokerage shows now, saved with them in the same transaction (it
-  settles what's owed, and any shortfall kept for the alert), or records the shares
-  only, the cash as it is. An alert older code saved carries no revision, and older
-  code counted no set of the cash: a balance it saved after the alert (its fills in
-  it) can't be told from one saved before, so — a cash booking at stake — any balance
-  may have been set after that alert, and its fills are never added by their net
+  balance (`cash_set_version`), and when (`cash_set_at`: on the ledger's clock, a
+  sync at its snapshot's time), and each alert keeps the revision it was computed
+  at. Once your cash was set after the alert, from the open of the session its
+  orders were for (when its fills could first be made: a balance set before then —
+  a deposit typed that evening, a sync as a check — can't include them, and takes
+  their net), it may already include its fills, so they're never added to that
+  balance by their net: the page asks for the cash your brokerage shows now, saved
+  with them in the same transaction (it settles what's owed, and any shortfall kept
+  for the alert), or records the shares only, the cash as it is; and auto-record
+  holds them instead of booking them, saying so beside them (above). A sync made
+  then counts, even one that adjusted no share: the dialog starts from the ledger's
+  share counts. An alert older code saved carries no revision, and older code
+  counted no set of the cash: a balance it saved after the alert (its fills in it)
+  can't be told from one saved before, so — a cash booking at stake — any balance
+  may have been set after that alert, unless this version noted it was set before
+  the alert's fills could be made, and its fills are never added by their net
   either: the page says why, and asks for the cash your brokerage shows, or records
-  the shares only. The same goes for an alert the state no longer holds (an older
-  page, the API). A record with your brokerage's cash vouches for the
-  cash in the alert's marker, earlier records that moved none included. A fill dated before
+  the shares only (a batch older code armed is booked as that code booked it from a
+  balance whose set wasn't timed either: nothing says the set came after it; this
+  version's batches carry their revision, and a set older code made after one, its
+  time unknown, holds it). The page sends the revision of the alert it shows with
+  its fills, so a page left open while a newer alert replaced that one records them
+  as it would have before; without it (an older page, the API), the same goes for
+  an alert the state no longer holds as for one older code saved. A refused record
+  says why on the page; if a newer alert's orders replaced the form's meanwhile,
+  none is pre-selected, and the page points to the Portfolio page for the fills
+  you made. A record with your brokerage's cash vouches for everything before it in
+  the alert's marker: earlier records that moved none, fills entered otherwise
+  (the Portfolio page, an import, a sync), and what older code recorded. The marker
+  starts over from it (`cash`), so auto-record stands down for the alert; what
+  changes the ledger after it still shows. A fill dated before
   trades already recorded is placed by replaying FIFO over the whole history, so
   lots and realized P&L come out as if it had been entered on time (one dated the
   same day as the latest trade simply appends, unless that day's trades carry later

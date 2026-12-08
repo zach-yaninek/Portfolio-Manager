@@ -21,6 +21,8 @@ ET = ZoneInfo("America/New_York")
 # Yahoo's daily bar is final shortly after the 16:00 close; give it a margin.
 CLOSE_PROCESSING_TIME = time(16, 35)
 REGULAR_CLOSE, EARLY_CLOSE = time(16, 0), time(13, 0)
+# every session opens at 9:30 ET (early closes end early; none opens late)
+SESSION_OPEN = time(9, 30)
 
 
 def _easter(year: int) -> date:

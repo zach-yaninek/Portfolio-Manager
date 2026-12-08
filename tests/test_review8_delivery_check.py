@@ -239,8 +239,11 @@ def test_a_queued_buy_goes_only_while_the_cash_funds_it(outbox, monkeypatch, cas
     execute) by more than the smallest order the app sends ($10: check of
     1379039, D1 — a cent short no longer withdraws it). A few dollars short,
     the same cash typed again, or a deposit leaves it fundable: it goes,
-    armed, and auto-record books it at the close (the buy it funds)."""
+    armed, and auto-record books it at the close (the buy it funds). The
+    edit is made that evening (check of 1379039: a balance set once the
+    trades could be made may include them, and holds them instead)."""
     svc, client = _queued_buy(monkeypatch, outbox)
+    svc.ledger.clock = lambda: et("2026-11-09 18:00")
     assert client.put("/api/settings", json={"cash": cash}).status_code == 200
     jobs.run_daily(svc, now=et("2026-11-10 09:00"))
     st = load_state()

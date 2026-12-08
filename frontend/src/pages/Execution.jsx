@@ -277,8 +277,11 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   const filledFor = useRef(undefined);   // the alert the fill edits are for
 
   // keep: after a record refused for the cash alone, the edits stay (the
-  // fills you made are the same) while the cash and what it says reload
-  const load = useCallback((keep = false) => {
+  // fills you made are the same) while the cash and what it says reload.
+  // refused: after any refused record — if other orders replaced the ones
+  // the form was for (a newer alert, a recompute), none is pre-selected:
+  // nothing you reviewed. Resolves to whether they were replaced.
+  const load = useCallback((keep = false, refused = false) =>
     get("/api/signals/latest")
       .then((report) => {
         setSignal(report);
@@ -289,7 +292,8 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
         // ...for the same alert and orders (a recompute may replace them)
         const key = alert ? JSON.stringify([alert.session, (alert.trades ?? []).map(
           (t) => [t.symbol, t.side, t.quantity, t.price])]) : null;
-        if (keep === true && filledFor.current === key) return;
+        const replaced = filledFor.current !== undefined && filledFor.current !== key;
+        if (keep === true && !replaced) return false;
         filledFor.current = key;
         const next = {};
         (alert?.trades ?? []).forEach((t) => {
@@ -300,7 +304,8 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
           // earlier version's email may not have carried (unconfirmed),
           // orders auto-record will book are left to it, and a brokerage sync
           // after their session closed already shows what you hold
-          next[t.symbol] = { on: !alert.recorded && !alert.synced_after && !alert.late &&
+          next[t.symbol] = { on: !(refused && replaced) && !alert.recorded &&
+                                 !alert.synced_after && !alert.late &&
                                  !["expired", "withdrawn", "withdrawn_since_close", "unfunded",
                                    "unconfirmed"].includes(alert.email) &&
                                  !alert.auto_record && t.pdt?.allowed !== false,
@@ -310,11 +315,13 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
         // fills are dated the session the orders were for (editable): an
         // import of that day's real fills then replaces them, never doubles
         setExecDate(alert?.execution_date ?? "");
+        return refused && replaced;
       })
-      .catch((e) => setError(e.message));
-    get("/api/suggestions").then(setPreview).catch(() => setPreview(null));
-  }, []);
-  useEffect(load, [load]);
+      .catch((e) => { setError(e.message); return false; })
+      .finally(() => {
+        get("/api/suggestions").then(setPreview).catch(() => setPreview(null));
+      }), []);
+  useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
     get(`/api/tactic?spread_bps=${spread}&urgent=${urgent}`).then(setTactic).catch(() => {});
@@ -348,26 +355,47 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
         // tab) books nothing either
         expected_cash_version: signal?.cash_version ?? null,
         // whose orders these are: that alert's trades are then settled
-        alert_session: signal?.alert?.session ?? null });
+        alert_session: signal?.alert?.session ?? null,
+        // ...and the cash revision they were computed at: a newer alert may
+        // replace it on the server while this page is open
+        alert_cash_version: signal?.alert?.cash_version ?? null });
       // remounts the page with the recorded state; cash stops at $0, and
       // what buys cost beyond it is owed until a sale recorded here pays it
       onCashChange?.(res.cash, res.cash_owed);
     } catch (err) {
       // nothing was booked (all or nothing): keep the edits so the row can be fixed
+      const was = signal?.alert?.session;
       const stale = err.message.includes("recorded since");
-      const cash = err.message.includes("cash was changed since") ||
-        err.message.includes("set after this alert");
+      const changed = err.message.includes("cash was changed since");
+      // your cash set after the alert (or maybe: no record says when) may
+      // already include these fills: the page asks for your brokerage's
+      const setAfter = err.message.includes("set after this alert");
       setRecorded(stale
         ? "Fills were recorded since this page loaded — nothing was booked. " +
           "Check the ledger (reloaded below) before recording again."
-        : cash
+        : changed
           ? "Your cash was changed since this page loaded (another tab, a sync or the " +
             "scheduled job) — nothing was booked. Check it, reloaded above, before " +
             "recording again."
-          : err.message);
-      if (stale) load();
-      if (cash) {
-        load(true);
+          : setAfter
+            ? "Nothing was booked: your cash may already include these fills (it was " +
+              "set after this alert's trading day opened, or no record says when). " +
+              "Enter the cash your brokerage shows now and record them with it, or " +
+              "record the shares only."
+            : err.message);
+      if (stale || changed || setAfter) {
+        const replaced = await load(changed || setAfter, true);
+        if (replaced) {
+          // a newer alert (or a recompute) replaced the orders this form was
+          // for: they can't be recorded here any more, and the new ones
+          // aren't pre-selected under "recording again"
+          setRecorded(`The ${was} alert's orders were replaced on this page since it ` +
+            "loaded — nothing was booked, and nothing below is selected. To record the " +
+            `fills you made for the ${was} alert, enter them on the Portfolio page, then ` +
+            "set your cash to what your brokerage shows.");
+        }
+      }
+      if (changed || setAfter) {
         // the header's box too, without reloading the page (your edits stay)
         get("/api/settings").then((s) => onCashLoaded?.(s.cash, s.cash_owed)).catch(() => {});
       }
@@ -457,6 +485,14 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
               then leaves them to you).
             </div>
           )}
+          {!alert.recorded && alert.auto_record_held && (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              Auto-record won't book these: your cash was set after the{" "}
+              {alert.execution_date} open, so it may already include them, and booking them
+              would add their net to it again. Record the ones you made here — otherwise the
+              next run holds new orders until you settle them.
+            </div>
+          )}
           {reconciled && (
             <div className="sub" style={{ marginBottom: 8 }}>
               {alert.cash_set_unknown
@@ -465,9 +501,9 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
                 ? <>An earlier version of the app saved this alert, and didn't note when your
                   cash was set ({fmtUsd(signal.ledger_cash)} in the ledger): it may already
                   include these fills, so recording them won't add their net to it.</>
-                : <>Your cash was set after this alert ({fmtUsd(signal.ledger_cash)} in the
-                  ledger), so it may already include these fills: recording them won't add
-                  their net to it.</>}
+                : <>Your cash was set after this alert's trading day opened
+                  ({fmtUsd(signal.ledger_cash)} in the ledger), so it may already include
+                  these fills: recording them won't add their net to it.</>}
               {" "}Enter the cash your brokerage shows now — it's saved with the fills — or
               record the shares only and keep your cash as it is.
             </div>

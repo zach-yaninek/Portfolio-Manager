@@ -3124,8 +3124,11 @@ def test_recorded_then_first_run_after_the_window_stays_withdrawn(outbox, monkey
 def test_queued_orders_still_go_when_no_trade_was_recorded(outbox, monkeypatch, change):
     """...whereas a cash edit, or a sync that adjusted no share, moved no
     trade: the orders still go once SMTP is back (as an alert already sent
-    isn't taken back for one), are armed, and booked at the close."""
+    isn't taken back for one), are armed, and booked at the close. Both made
+    that evening (check of 1379039: a balance set once the trades could be
+    made may include them, and holds them instead)."""
     svc, client = _queued_during_an_outage(monkeypatch, outbox)
+    svc.ledger.clock = lambda: et("2026-11-09 18:00")
     if change == "cash edited":
         assert client.put("/api/settings", json={"cash": 450.0}).status_code == 200
     else:
@@ -3425,25 +3428,35 @@ def test_a_buy_still_owed_for_at_the_close_waits_for_your_cash(outbox, monkeypat
     svc.ledger.close()
 
 
+@pytest.mark.parametrize("how", ["by their net", "with your brokerage's cash"])
 def test_a_sync_before_the_close_then_the_alerts_records_holds_for_what_it_is(
-        outbox, monkeypatch):
+        outbox, monkeypatch, how):
     """A sync with cash that evening adjusted a share count (you could still
-    trade after it), then both legs were recorded as executed: held, as
-    before — saying the ledger changed otherwise too, and (check of the fix)
-    that a sync before the trades could be made can't vouch for them, not
-    only that a Portfolio-page fill moves no cash."""
+    trade after it), then both legs were recorded as executed by their net
+    (the sync was made before they could be, so the page takes it: check of
+    1379039, revision F4): held, as before — saying the ledger changed
+    otherwise too, and (check of the fix) that a sync before the trades
+    could be made can't vouch for them, not only that a Portfolio-page fill
+    moves no cash. Recorded with the cash your brokerage shows now, that
+    balance holds all before it, the sync included: the run stands down
+    (revision F3: it held, "so the cash may be off", about that balance)."""
     svc = _real_ledger_services(auto=True)
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     svc.ledger.sync_positions({"TLT": 20.05}, {"TLT": 80.0}, "2026-11-09", cash=496.0,
                               at=et("2026-11-09 18:00"))
     client = _client(monkeypatch, svc)
-    # the sync set your cash after the alert: its fills are recorded with
-    # the cash your brokerage shows now (review 6210881422)
-    assert _record_from_the_page(client, [("TLT", "sell", 15, 80.0),
-                                          ("SPY", "buy", 1.7, 700.0)],
-                                 cash=506.0).status_code == 200
+    fills = [("TLT", "sell", 15, 80.0), ("SPY", "buy", 1.7, 700.0)]
+    res = _record_from_the_page(client, fills, **(
+        {} if how == "by their net" else {"cash": 506.0}))
+    assert (res.status_code, svc.ledger.cash) == (200, pytest.approx(506.0)), res.text
     svc.pos = 6
-    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    if how != "by their net":
+        assert res["status"] == "processed"
+        assert load_state()["last_auto_record"]["skipped"] == "fills were recorded by hand"
+        svc.ledger.close()
+        return
+    assert res["status"] == "awaiting_reconciliation"
     (hold,) = load_state()["needs_reconciliation"]["holds"]
     assert hold["reason"] == jobs._RECORDED_AMID and "otherwise" in hold["reason"]
     assert "a brokerage sync before" in hold["reason"]
@@ -4320,7 +4333,12 @@ def test_an_alert_queued_by_older_code_with_its_close_expires_at_its_window(outb
 def test_a_sync_after_the_window_but_before_the_close_doesnt_settle_the_alert(outbox, sync):
     """The deadline that moved is the alert's (sending, arming): its orders
     can still be placed until the close, so a complete brokerage sync at
-    15:45 says nothing of trades made by 16:00."""
+    15:45 says nothing of trades made by 16:00: it doesn't settle the
+    alert. Its cash, set once they could be made, may include some made
+    before it (its share counts may not show them: the dialog starts from
+    the ledger's), so it holds them, whether or not it adjusted a share
+    (check of 1379039, revision F1: in sync, auto-record booked them by
+    their net on top of it)."""
     svc = _bull_then_bear_ledger()
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))                    # in time, armed
     holdings = {"TLT": 20} if sync == "in sync" else {"TLT": 20.05}
@@ -4328,10 +4346,9 @@ def test_a_sync_after_the_window_but_before_the_close_doesnt_settle_the_alert(ou
                               at=et("2026-11-10 15:45"))
     svc.pos = 6
     res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
-    if sync == "in sync":       # it says nothing: auto-record still books them
-        assert res["status"] == "processed" and _auto_days(svc) == ["2026-11-10"]
-    else:                       # shares changed before the close: unknown, held
-        assert res["status"] == "awaiting_reconciliation"
+    assert res["status"] == "awaiting_reconciliation" and _auto_days(svc) == []
+    (hold,) = load_state()["needs_reconciliation"]["holds"]
+    assert hold["reason"] == (jobs._CASH_SET_SINCE if sync == "in sync" else jobs._UNKNOWN)
     svc.ledger.close()
 
 

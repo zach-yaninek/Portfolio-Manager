@@ -46,7 +46,13 @@ from app import notify
 from app.services import Services
 from app.signals import build_report, render_email, should_email
 from app.state import job_lock, load_state, save_state
-from core.calendar import ET, latest_completed_session, next_trading_day, session_close
+from core.calendar import (
+    ET,
+    SESSION_OPEN,
+    latest_completed_session,
+    next_trading_day,
+    session_close,
+)
 from core.execution import fund_buys
 from core.execution.tactics import window_close
 from core.portfolio.ledger import CashChanged, LedgerChanged
@@ -1330,6 +1336,41 @@ def alert_cash_version(state: dict, alert: str) -> int:
                 UNKNOWN_CASH_VERSION)
 
 
+def fills_from(alert: str) -> datetime:
+    """When an alert's orders could first be filled: the open of the
+    session its email says to trade in (9:30 ET, the next trading day).
+    Your brokerage's cash set before then can't include their fills."""
+    day = next_trading_day(date.fromisoformat(alert))
+    return datetime.combine(day, SESSION_OPEN, tzinfo=ET)
+
+
+def cash_set_after(ledger, alert: str, version: int | None) -> bool:
+    """Whether your brokerage's cash was set (a cash edit, a hold settled, a
+    sync with cash, fills recorded with it) after an alert's orders were
+    computed — at cash revision ``version`` (None or UNKNOWN_CASH_VERSION:
+    no revision kept, so any set may have been) — at a time it could
+    include their fills: from the open of the session they were for
+    (fills_from). A balance set before then can't: a deposit typed that
+    evening, or a sync as a check. A set whose time isn't known (older
+    code's: it noted none) may have been after."""
+    if ledger.cash_set_version() <= (UNKNOWN_CASH_VERSION if version is None else version):
+        return False
+    at = ledger.cash_set_at()
+    return at is None or at >= fills_from(alert)
+
+
+def held_for_cash(ledger, alert: str, version: int | None) -> bool:
+    """Whether auto-record holds an alert's batch for your brokerage's cash
+    set after it (cash_set_after), rather than book its fills by their net
+    on top of a balance that may already include them. A batch older code
+    armed (no cash revision: ``version`` None or UNKNOWN_CASH_VERSION),
+    with no time noted for the set either, is booked as that code booked
+    it: nothing says the set came after it."""
+    if version in (None, UNKNOWN_CASH_VERSION) and ledger.cash_set_at() is None:
+        return False
+    return cash_set_after(ledger, alert, version)
+
+
 def record_as_executed(ledger, rows, *, alert: str | None = None,
                        cash_delta: float | None = None, cash: float | None = None,
                        expected_version: int | None = None,
@@ -1359,7 +1400,9 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
     alert was computed (``alert_cash_version``: a cash edit, a hold settled,
     a sync with cash, an earlier record with your brokerage's cash) may — as
     may any, for an alert with no revision kept (UNKNOWN_CASH_VERSION: older
-    code saved it, or the state no longer holds it) — so such a record is
+    code saved it, or the state no longer holds it and the page didn't
+    say) — once its fills could be made (cash_set_after: a set before the
+    session they were for opened can't include them), so such a record is
     refused (CashReconciled). It takes your brokerage's
     cash now instead (``cash``: set with the fills, settling what's owed and
     any shortfall kept), or moves none (neither given).
@@ -1371,7 +1414,9 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
     between two, or after — shows (_recorded); so does a record that moved
     no cash (neither ``cash_delta`` nor ``cash``; "gap" says the most
     telling, _GAPS) — until a record with your brokerage's cash, which holds
-    whatever earlier ones moved none of. The
+    everything before it (earlier records, whatever moved no cash, older
+    code's records): the marker then says so ("cash"), and starts over
+    from it. The
     marker says which versions it covers, so a record for an alert sent
     without ``expected_version`` is checked against the version read here (a
     write landing in between refuses it). A record that adds to a marker
@@ -1389,27 +1434,32 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
         key = recorded_key(alert)
         prior = ledger.get_setting(key)
         last = _mark(prior)
+        vouched = False
         if last is None:        # a chain of its own, or one older code started
             since, gap = (None, "older") if prior else (base, False)
         else:
-            since = last["since"]
-            # your brokerage's cash now holds what earlier records moved none of
-            gap = False if cash is not None and last["gap"] == "no cash" else last["gap"]
+            since, gap, vouched = last["since"], last["gap"], bool(last.get("cash"))
             gap = _worse(gap, base != last["through"] and "otherwise")
             shares += last.get("shares", 0)
+        if cash is not None:
+            # your brokerage's cash, these fills in it, holds everything before
+            # it: the chain starts over from this record, vouched for
+            since, gap, shares, vouched = base, False, 0, True
         gap = _worse(gap, cash_delta is None and cash is None and "no cash")
-        settings = {key: json.dumps({"at": rows[0][4] if rows else None, "since": since,
-                                     "gap": gap, "through": base + len(rows),
-                                     "shares": shares})}
+        mark = {"at": rows[0][4] if rows else None, "since": since, "gap": gap,
+                "through": base + len(rows), "shares": shares}
+        if vouched:
+            mark["cash"] = True
+        settings = {key: json.dumps(mark)}
         expected = {key: prior}
+    since_set = alert_cash_version if alert and cash_delta is not None else None
     return ledger.record_trades(rows, source="suggestion", cash_delta=cash_delta, cash=cash,
                                 expected_version=base, settings=settings,
                                 expected_settings=expected,
                                 rounding=FILL_ROUNDING * shares,
                                 expected_cash_version=expected_cash_version,
-                                cash_not_set_since=(alert_cash_version
-                                                    if alert and cash_delta is not None
-                                                    else None),
+                                cash_not_set_since=since_set,
+                                fills_from=fills_from(alert) if since_set is not None else None,
                                 carry=alert)
 
 
@@ -1435,7 +1485,8 @@ def _recorded(services: Services, batch: dict) -> bool | None:
     mark, version = _mark(raw), batch.get("ledger_version")
     if mark is None or version is None:     # older code's marker or batch: at its word
         return True
-    return (mark["since"] == version and not mark["gap"]
+    # (a record with your brokerage's cash vouches for all before it: "cash")
+    return ((mark.get("cash") or mark["since"] == version) and not mark["gap"]
             and mark["through"] == services.ledger.trades_version())
 
 
@@ -1666,6 +1717,11 @@ _RECORDED_AMID = ("its fills were recorded, but the ledger was changed otherwise
 _RECORDED_OLDER = ("its fills were recorded partly by an earlier version of this app, whose "
                    "records can't vouch for the cash, so the cash may be off")
 _RECORDED_NO_CASH = "its fills were recorded without moving cash, so the cash may be off"
+# ...and of one your brokerage's cash was set since, once its trades could be
+# made (held_for_cash): booking them by their net could count them twice
+_CASH_SET_SINCE = ("your cash was set after its trading day opened (typed in, a hold "
+                   "settled or a brokerage sync), so it may already include its trades: "
+                   "booking them would add their net to it again")
 
 
 def _recorded_short(owed: float) -> str:
@@ -1688,7 +1744,8 @@ def _unknown_why(services: Services, batch: dict, since: str = "computed") -> st
     mark = _mark(services.ledger.get_setting(recorded_key(batch["alert_session"])))
     version = batch.get("ledger_version")
     if mark is not None and version is not None:   # else at its word: only what's owed is off
-        if (mark["gap"] == "otherwise" or mark["since"] not in (None, version)
+        if (mark["gap"] == "otherwise"
+                or not (mark.get("cash") or mark["since"] in (None, version))
                 or mark["through"] != services.ledger.trades_version()):
             return _RECORDED_AMID
         if mark["gap"] == "older":
@@ -1741,6 +1798,9 @@ def _fate(services: Services, state: dict, batch: dict,
     # anything recorded since the alert was computed, whatever its date
     if since := _changed_since(services, state, batch):
         return "unknown", _unknown_why(services, batch, since)
+    # your brokerage's cash set once its trades could be made: it may hold them
+    if held_for_cash(services.ledger, batch["alert_session"], batch.get("cash_version")):
+        return "unknown", _CASH_SET_SINCE
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(batch["alert_session"])))
     day = fill_day.date().isoformat()
     closes = services.close_prices()

@@ -393,6 +393,7 @@ class Ledger:
                       expected_owed: float | None = None,
                       expected_cash_version: int | None = None,
                       cash_not_set_since: int | None = None,
+                      fills_from: datetime | None = None,
                       carry: str | None = None) -> list[int]:
         """Record several trades, in the given order, as one transaction: all
         of them or — if any is rejected, e.g. an oversell — none.
@@ -420,7 +421,9 @@ class Ledger:
         filled against it is stale); and ``cash_not_set_since``
         (CashReconciled) if your brokerage's cash was set after that revision
         (cash_set_version) — a balance that may already include the fills a
-        move would add. Trades
+        move would add — unless it was set before ``fills_from``, when those
+        fills could first be made (cash_set_at: a set whose time isn't known
+        may have been after). Trades
         dated before existing ones are placed by replaying FIFO over the whole
         history (a historical oversell is refused). ``settings`` are written in
         the same transaction (what booked these, for recovery after a crash).
@@ -435,7 +438,7 @@ class Ledger:
         try:
             self._expect(expected_version, expected_cash, expected_settings,
                          owed=expected_owed, cash_version=expected_cash_version,
-                         not_set_since=cash_not_set_since)
+                         not_set_since=cash_not_set_since, fills_from=fills_from)
             ids = self._insert_rows(rows, source)
             if cash_delta is not None:
                 self._move_cash(float(cash_delta), float(rounding), carry)
@@ -482,15 +485,20 @@ class Ledger:
         self._write_carried(carried)
         self._bump_cash_version(set_=False)
 
-    def _write_cash(self, value: float) -> None:
+    def _write_cash(self, value: float, at: datetime | None = None) -> None:
         """Inside the caller's write transaction: set the cash — your
         brokerage's, which settles anything owed, and any shortfall kept for
-        an alert's records. A set of the cash (cash_set_version)."""
+        an alert's records. A set of the cash (cash_set_version), stamped
+        with when it was made (cash_set_at): ``at``, a snapshot's own time,
+        else now on the ledger's clock."""
         self._write_setting("cash", repr(float(value)))
         if self.cash_owed:
             self._write_setting("cash_owed", repr(0.0))
         self._write_carried({})
         self._bump_cash_version(set_=True)
+        when = (at or self.clock()).astimezone(UTC).isoformat(timespec="seconds")
+        self._write_setting("cash_set_at", json.dumps(
+            {"version": self.cash_set_version(), "at": when}))
 
     def _carried(self) -> dict[str, float]:
         """The shortfalls kept within rounding, by whose records left them
@@ -523,13 +531,15 @@ class Ledger:
     def _expect(self, version: int | None, cash: float | None,
                 settings: dict[str, str | None] | None, *, owed: float | None = None,
                 cash_version: int | None = None,
-                not_set_since: int | None = None) -> None:
+                not_set_since: int | None = None,
+                fills_from: datetime | None = None) -> None:
         """Inside the caller's write transaction: refuse (LedgerChanged) if
         the trades changed since ``version``, or any of ``settings`` (None:
         unset); (CashChanged) if cash moved since ``cash``, what's owed since
         ``owed``, or the cash was written at all since revision
         ``cash_version``; or (CashReconciled) if your brokerage's cash was set
-        after revision ``not_set_since``."""
+        after revision ``not_set_since`` — and, given ``fills_from``, not
+        known to have been set before then."""
         if version is not None and self.trades_version() != version:
             raise LedgerChanged(
                 "trades were recorded since this was computed; reload and check "
@@ -545,7 +555,9 @@ class Ledger:
             raise CashChanged(
                 "the cash was changed since this was read (another tab, a sync or the "
                 "scheduled job); reload and check before recording again")
-        if not_set_since is not None and self.cash_set_version() > not_set_since:
+        if (not_set_since is not None and self.cash_set_version() > not_set_since
+                and not (fills_from is not None and (at := self.cash_set_at()) is not None
+                         and at < fills_from)):
             raise CashReconciled(
                 "your brokerage's cash was set since this was computed, so it may already "
                 "include what this would add")
@@ -677,6 +689,20 @@ class Ledger:
         since revisions are counted). A balance set after an alert was
         computed may already include its fills."""
         return int(self.get_setting("cash_set_version", "0") or 0)
+
+    @_serialized
+    def cash_set_at(self) -> datetime | None:
+        """When your brokerage's cash was last set (UTC): a balance set
+        before an alert's fills could be made can't include them. None if
+        that isn't known: never set, or last set by older code, which noted
+        no time (a stamp left by an earlier set is that set's)."""
+        try:
+            stamp = json.loads(self.get_setting("cash_set_at") or "null")
+            if isinstance(stamp, dict) and stamp.get("version") == self.cash_set_version():
+                return datetime.fromisoformat(stamp["at"])
+        except (ValueError, TypeError, KeyError):
+            pass
+        return None
 
     def _apply_fifo(self, trade_id, symbol, side, quantity, price, executed_at) -> None:
         if side == "sell":
@@ -842,10 +868,11 @@ class Ledger:
             self._insert_rows([(m["symbol"], m["side"], m["quantity"], m["price"], executed_at)
                                for m in made], "sync")
             if cash is not None:   # positions and cash: a complete snapshot
-                self._write_cash(cash)
+                when = at or datetime.now(UTC)
+                self._write_cash(cash, at=when)
                 self._count_confirmation()
-                self._write_setting("holdings_synced_at", (at or datetime.now(UTC))
-                                    .astimezone(UTC).isoformat(timespec="seconds"))
+                self._write_setting("holdings_synced_at",
+                                    when.astimezone(UTC).isoformat(timespec="seconds"))
         except Exception:
             self._conn.rollback()
             raise

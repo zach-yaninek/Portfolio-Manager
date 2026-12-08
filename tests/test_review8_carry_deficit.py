@@ -224,17 +224,21 @@ def test_your_brokerage_cash_settles_a_shortfall_kept_for_the_alert(emails, monk
     kept for the alert with it. That balance was set after the alert, so it
     may already include the sale (comment 4816961878, integrated with this
     one): the sale isn't added to it by its net — that record is refused —
-    but recorded with the cash your brokerage shows now."""
+    but recorded with the cash your brokerage shows now. Typed in the
+    header, it's another amount than the header shows ($25): the header
+    doesn't save the amount it shows again unless something is owed, and a
+    shortfall kept within rounding isn't (check of 1379039, closes-docs F3:
+    the same amount typed again sends nothing)."""
     svc, client = _emailed(monkeypatch)
     assert _record_from_the_page(client, [BUY]).status_code == 200
     assert svc.ledger.carried_shortfall(MONDAY) == pytest.approx(40.0)
     if how == "typed in the header":
-        assert client.put("/api/settings", json={"cash": 0.0}).status_code == 200
+        assert client.put("/api/settings", json={"cash": 25.0}).status_code == 200
     else:
         svc.ledger.sync_positions({"TLT": 20, "SPY": 10_000}, {"TLT": 80.0, "SPY": 10.0},
-                                  TUESDAY, cash=0.0)
+                                  TUESDAY, cash=25.0)
     assert (svc.ledger.cash, svc.ledger.cash_owed, svc.ledger.carried_shortfall(MONDAY)) == (
-        0.0, 0.0, 0.0)
+        25.0, 0.0, 0.0)
     res = _record_from_the_page(client, [SALE])
     assert res.status_code == 409 and "set after this alert" in res.json()["detail"]
     res = _record_from_the_page(client, [SALE], cash=1_000.0)
