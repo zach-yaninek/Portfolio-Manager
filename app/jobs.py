@@ -2123,7 +2123,9 @@ def auto_record_log(services: Services, state: dict, held: dict | None) -> list[
     were recorded, or synced after their close, since waits no more — the
     next run stands down for it; one auto-record can't book any more (a fill
     entered since, a buy recorded beyond the cash) says the next run holds
-    new orders instead (will_hold)."""
+    new orders instead (will_hold); one still waiting says what for as the
+    closes stand now, as held_back does — a refresh since (a page load) may
+    have brought a close, or lifted a refusal: the next run books them."""
     done = state.get("last_auto_records") or (
         [state["last_auto_record"]] if state.get("last_auto_record") else [])
     pending = state.get("pending_fills")
@@ -2136,8 +2138,11 @@ def auto_record_log(services: Services, state: dict, held: dict | None) -> list[
             return outcome
         if _accounted_for(services, pending) is not None:
             return None
-        if (held or {}).get("alert_session") == alert and held["status"] == "would_hold":
-            return {"alert_session": alert, "will_hold": held["reason"]}
+        if (held or {}).get("alert_session") == alert:
+            if held["status"] == "would_hold":
+                return {"alert_session": alert, "will_hold": held["reason"]}
+            if held["status"] == "awaiting_fills":
+                return dict(outcome, waiting=held["waiting"])
         return outcome
     return [o for o in map(now, done) if o is not None]
 

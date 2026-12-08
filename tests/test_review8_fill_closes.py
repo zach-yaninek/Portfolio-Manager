@@ -246,6 +246,44 @@ def test_the_page_says_what_the_batch_waits_for_then_that_the_run_will_hold(
     svc.ledger.close()
 
 
+@pytest.mark.parametrize("gate", ["reads TLT", "doesn't read TLT"])
+def test_what_the_page_says_the_batch_waits_for_is_as_the_closes_stand_now(
+        outbox, monkeypatch, tmp_path, gate):
+    """Check of 1379039 (closes-docs F2): the run left the batch waiting for
+    TLT's disputed close, saying why — its cached prices are kept until a
+    full download comes back complete. A page load's refresh then took the
+    provider's history: the refusal lifted, TLT's corrected $81 close
+    cached. The page said, in one view, that the scheduled run books them
+    (held_back) and that the refusal still held (the auto-record line, as
+    the run left it), until the next run. The line now says what that run
+    will do, as held_back does; then the run books them at $81. Whether or
+    not the new-order gate reads TLT (a symbol a refit dropped after the
+    alert)."""
+    svc, provider = _on_a_price_cache(monkeypatch, tmp_path)
+    _corrected_by_the_run(svc, provider)
+    if gate == "doesn't read TLT":
+        monkeypatch.setattr(svc, "eligible_symbols", lambda: ["SPY"])
+        monkeypatch.setattr(svc, "model_symbols", lambda: ["SPY"])
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    client = _client(monkeypatch, svc)
+
+    def shown():
+        status = client.get("/api/alerts/status").json()
+        return ([(r["alert_session"], r.get("waiting"), r.get("will_hold"))
+                 for r in status["auto_record_log"]],
+                (status["held_back"] or {}).get("waiting"))
+    assert shown() == ([("2026-11-09", WAITS, None)], WAITS)
+    provider["complete"] = True
+    svc.refresh_prices()                                               # a page load
+    assert svc.refused_histories() == {}
+    assert svc.close_prices().loc[TUESDAY, "TLT"] == 81.0
+    books = "the scheduled run books them, then sizes the orders"
+    assert shown() == ([("2026-11-09", books, None)], books)
+    assert jobs.run_daily(svc, now=et("2026-11-10 17:45"))["status"] == "processed"
+    assert _auto_fills(svc) == {"TLT": ("sell", 81.0), "SPY": ("buy", 700.0)}
+    svc.ledger.close()
+
+
 def test_an_unrelated_symbols_refusal_doesnt_hold_up_the_batch(outbox, monkeypatch, tmp_path):
     """Only the legs auto-record books are checked: a refusal for a symbol
     no leg trades (GLD, which new orders need) holds new orders, not the

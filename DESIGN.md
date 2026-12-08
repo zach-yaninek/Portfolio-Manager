@@ -701,7 +701,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   each morning's reminder (they need no prices, even when the refresh fails
   outright), before the run checks what new orders need — and reports an outage as
   ever, on its own clock: `pfm status` and the page keep showing it beside the hold
-  until a run outlives it.
+  until a run outlives it. What they say a batch left waiting waits for is as the
+  closes stand now, as `pfm daily --show` decides it: once a refresh since (a page
+  load) brought its close, or took the history whose refusal disputed it, they say
+  the scheduled run books it.
 - **Live inference runs the backtest's models.** The regime paths the optimizer
   conditions on are the walk-forward *vintages* the backtest validated: per series,
   one jump model per year, fitted on data before that Jan 1 and labelling its year
