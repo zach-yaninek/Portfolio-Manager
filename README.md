@@ -57,7 +57,8 @@ After that:
   it goes as computed) — even once stale, if the next run hasn't dropped it yet.
   Either way it's never sent, the Execution page still shows its orders, none
   pre-selected, and it and `pfm status` say which at once (for one an earlier version
-  of the app queued and then recomputed with other orders, only `pfm status` does).
+  of the app queued and then recomputed with other orders, the page shows the
+  recompute's orders instead, and only `pfm status` says what became of the email).
   One withdrawn on its first try, or on any try because your cash doesn't fund it,
   decided nothing: the next close decides again, from the cash then (one withdrawn from
   the retry queue because trades were recorded keeps its decision: they may be its

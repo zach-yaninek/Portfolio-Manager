@@ -844,11 +844,14 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   recorded since they were computed, whatever date it carries (its ledger version
   says: a fill entered or imported, a sync that adjusted shares; for one queued before
   ledger versions, when the trade was recorded says, auto-record's own bookings
-  aside, set against when the report it came with was built — the latest, while it
-  has the email's session, kind and orders (the first email versions' carries no
-  fills: its text lists them), noted on it while it is (913c8b1 noted one without
-  fills by session and kind alone, so its note may be another report's time: it is
-  ignored) — or with no such report, when it was queued if it carries its fills
+  aside, set against when the report it came with was built — the latest, or the
+  last alert's (a newer report can replace the latest), while it has the email's
+  session, kind and orders (the first email versions' carries no fills: its text
+  lists them), noted on it while it is (on one without fills, under a key of this
+  version's own: 913c8b1 noted such an email by session and kind alone, so its note
+  may be another report's time, and the notes 3fb74c6 and 1379039 took by its orders
+  can't be told from it — all are ignored; those two kept that report as the last
+  alert, which still says) — or with no such report, when it was queued if it carries its fills
   (older code queued it as it computed them), else when its session closed:
   computed after that, its orders may not cover a trade recorded since, and as
   nothing says it was recorded after them, its withdrawal says just that — trades
@@ -915,11 +918,20 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   Recompute retried the queue first, in its own job, so orders it found then read
   as that email's, whatever it carried), and orders built before or after it as
   "an alert email for this session went out", not saying with which orders
-  (unconfirmed: not kept as the alert, nor pre-selected). So an alert 1fd8331
-  emailed whose orders its Recompute found again reads unconfirmed, and a
-  recompute here that finds others replaces them on the page, while auto-record
-  books the emailed ones. A "sent" older code marked by session and kind alone (no
-  report id) isn't, once that email is known to have carried other orders. Orders
+  (unconfirmed: kept as the alert all the same — auto-record may book them, and the
+  page is where they're recorded from — like a sent one through a recompute here
+  that finds others, but never pre-selected). So an alert 1fd8331 emailed whose
+  orders its Recompute found again reads unconfirmed, and stays on the page beside
+  the note that auto-record books them. A "sent" older code marked without a report
+  id — by session and kind alone: fcb279c's, 913c8b1's on a report saved without a
+  meta, 3fb74c6's and 1379039's last alert taken from such a report — is only as
+  sure as that: it reads as the log and the batch say, as one saved without a
+  status does (not sent once that email is known to have carried other orders;
+  unconfirmed if it went out on a later tick than the orders were built), and as
+  sent only if they say nothing (so an alert fcb279c emailed whose orders its
+  Recompute found again reads unconfirmed once no batch with a ledger version says
+  otherwise). Each of these readings is made once, on the first run after the
+  upgrade, and kept. Orders
   put back that older code saved as not emailed read as the alert's email. A
   report older code saved that becomes the alert keeps the status it took as
   the signal's too, so the two read alike once the batch that said it goes.
@@ -931,10 +943,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   the close) read too late to place, and the batch it armed with them goes,
   kept as the alert or not: this version arms none such; one emailed in time
   stays armed, whenever a recompute stamped it since. And
-  once an email the first email versions queued goes out, a batch of theirs for
-  its session holding other orders (their Recompute's, while it waited) goes too:
-  auto-record books what reached you, or — that email carrying no fills to arm
-  with — nothing.
+  once an email the first email versions queued goes out from here, a batch of
+  theirs for its session holding other orders (their Recompute's, while it waited)
+  gives way to the orders the email lists — its text gives each one's dollars,
+  shares, price and weights: auto-record books what reached you. Once any email
+  older code queued goes out from here and neither saved signal carries its orders
+  (older code's Recompute replaced the report while it waited), those orders —
+  its fills', or its text's — are the alert on the page, sent. An email older code
+  sent itself leaves no such trace: nothing says which orders it carried, so the
+  batch it left (the first email versions': their Recompute's) is booked, and the
+  page shows that Recompute's orders as unconfirmed, beside the note that
+  auto-record books them.
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).
@@ -950,7 +969,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   expire, is neither booked nor checked. A batch the first
   email versions armed is theirs: they armed every alert when they computed it,
   emailed or not, and it is booked or checked as they would have, unless the retry
-  queue drops its alert unsent — above). It doesn't book over
+  queue drops its alert unsent, its alert went out after the window its orders
+  name, or the email they queued goes out from here carrying other orders than the
+  batch holds (their Recompute's: the email's take its place) — above). It doesn't book over
   any change made after the alert was computed,
   whatever date that change carries (`Ledger.trades_version`; the version decides,
   not the date — a sync dated today is a day after an alert it released; for a batch
@@ -1131,8 +1152,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   newer alert replaces them; the page says whether their email went out (the outcome
   is stored with the signal: sent, queued, dropped (displaced from the retry
   queue), expired, withdrawn (you acted on its orders: trades recorded since they
-  were computed), unfunded (its buys need more than the cash, less what's owed, plus
-  its sells), or recomputed
+  were computed), withdrawn_since_close (for one an earlier version queued without
+  a usable note of when its orders were computed: trades recorded after its session
+  closed), unfunded (its buys need more than the cash, less what's owed, plus
+  its sells), unconfirmed (older code's record: an alert email for its session went
+  out, these orders or others), or recomputed
   and not emailed — withdrawn and unfunded on its first send too; a queued trade
   alert reads withdrawn as soon as you act on its orders, unfunded as soon as the
   cash doesn't cover its buys, expired once they're past their deadline, a

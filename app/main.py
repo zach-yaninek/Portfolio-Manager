@@ -462,7 +462,8 @@ def alerts_status():
         "last_email": state.get("last_email"),
         "pending_email": bool(now["pending_email"]),
         # ...and what the email in the retry queue is: retrying, or withdrawn
-        # (unfunded: its buys) or expired (the next run drops it unsent)
+        # (withdrawn_since_close: one older code queued; unfunded: its buys)
+        # or expired (the next run drops it unsent)
         "queued_email": now["queued_email"],
         "last_error": now["last_error"],
         "last_refit_at": state.get("last_refit_at"),

@@ -266,7 +266,10 @@ def test_an_alert_older_code_emailed_reads_as_sent(outbox, monkeypatch, shape):
 def test_orders_older_code_recomputed_after_its_email_dont_read_as_sent(outbox, monkeypatch):
     """Their email went out before they were built: not known to carry
     them (the check of 3fb74c6: an alert for the session went out — with
-    these orders, if the recompute found the same ones; nothing says)."""
+    these orders, if the recompute found the same ones; nothing says). They
+    are the alert all the same, never pre-selected: off the page, auto-record
+    booked them unsaid, and there was nothing to record from (the check of
+    bc245b5)."""
     svc, _ = _services(auto=False)
     _emailed_by_older_code(svc, "bbab40b")
     _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
@@ -276,7 +279,8 @@ def test_orders_older_code_recomputed_after_its_email_dont_read_as_sent(outbox, 
     assert (page["email"], _orders(page["trades"])) == ("unconfirmed", MORE)
     jobs.run_daily(svc, now=et("2026-11-09 18:40"))
     _pin(monkeypatch, "2026-11-09 18:45")
-    assert _page(client).get("alert") is None
+    alert = _page(client)["alert"]
+    assert (alert["email"], _orders(alert["trades"])) == ("unconfirmed", MORE)
     svc.ledger.close()
 
 
@@ -305,13 +309,15 @@ def test_orders_older_code_recomputed_dont_read_as_its_queued_email(
     assert outbox == [REBALANCE_TUE]                  # Monday's orders went out
     _pin(monkeypatch, "2026-11-10 09:05")
     page = _page(client)
-    assert page["email"] is None and page["alert"]["email"] is None
-    # auto-record books what the email carried (1fd8331's fills, armed on
-    # delivery), or — the first email versions' carrying none — nothing: not
-    # the recompute's orders they armed (the check of 3fb74c6)
-    batch = load_state().get("pending_fills")
-    assert _orders((batch or {}).get("trades")) == (MONDAY if shape == "1fd8331" else [])
-    assert not page["alert"]["auto_record"]
+    assert page["email"] is None                  # the recompute's: never emailed
+    # the orders the email carried are the alert once it goes, and auto-record
+    # books them: 1fd8331's fills, armed on delivery, or the orders the first
+    # email versions' text lists — not the recompute's orders they armed (the
+    # checks of 3fb74c6 and bc245b5)
+    alert = page["alert"]
+    assert (alert["email"], _orders(alert["trades"]), alert["auto_record"]) == (
+        "sent", MONDAY, True)
+    assert _orders(load_state()["pending_fills"]["trades"]) == MONDAY
     svc.ledger.close()
 
 
@@ -574,7 +580,9 @@ def test_orders_older_code_recomputed_while_its_email_was_queued_arent_said_to_b
     the session went out after the $1,800 were built, and the batch holds
     them: they read as what it carried, and went on the page as the alert,
     pre-selected to record. Nothing says which orders it carried: the page
-    says that, and keeps them off the alert."""
+    says that — and, as the check of bc245b5 asked, keeps them as the alert
+    all the same, never pre-selected (auto-record books their batch: off the
+    page, it did so unsaid)."""
     svc, _ = _services(auto=auto)
     _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
     _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
@@ -586,7 +594,8 @@ def test_orders_older_code_recomputed_while_its_email_was_queued_arent_said_to_b
     jobs.run_daily(svc, now=et("2026-11-09 18:40"))                # the next tick
     _pin(monkeypatch, "2026-11-09 18:45")
     page = _page(client)
-    assert page["email"] == "unconfirmed" and page.get("alert") is None
+    assert page["email"] == page["alert"]["email"] == "unconfirmed"
+    assert page["alert"]["auto_record"] is auto
     svc.ledger.close()
 
 
@@ -597,7 +606,9 @@ def test_orders_older_code_recomputed_arent_the_queued_email_this_version_sends(
     delivery — after the $1,800 were built — so they read as what it
     carried, and went on the page as the alert. It logs the orders the email
     carried: not these. And the batch the first email versions armed with the
-    $1,800 goes: no email carried them, so auto-record doesn't book them."""
+    $1,800 goes: no email carried them, so auto-record doesn't book them —
+    the orders the email carried do, and they're the alert (the check of
+    bc245b5: nothing took their place)."""
     svc, rec = _services(auto=True)
     _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
     _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
@@ -607,17 +618,17 @@ def test_orders_older_code_recomputed_arent_the_queued_email_this_version_sends(
     st = load_state()
     assert [(s, side, round(d)) for s, side, d in st["last_alert_email"]["orders"]] == [
         ("SPY", "buy", 1200), ("TLT", "sell", 1200)]
-    assert "pending_fills" not in st
+    assert _orders(st["pending_fills"]["trades"]) == MONDAY
     client = _client(monkeypatch, svc)
     jobs.run_daily(svc, now=et("2026-11-10 09:20"))
     _pin(monkeypatch, "2026-11-10 09:25")
     page = _page(client)
-    assert page["email"] is None and page.get("alert") is None
-    before = _held(svc)
+    assert page["email"] is None
+    assert (_orders(page["alert"]["trades"]), page["alert"]["email"]) == (MONDAY, "sent")
     svc.advance_on_refresh = True
     rec["t"] = et("2026-11-10 16:40")
     jobs.run_daily(svc, now=et("2026-11-10 16:40"))
-    assert _held(svc) == before and "last_auto_record" not in load_state()
+    assert _held(svc) == pytest.approx(BOOKED)
     svc.ledger.close()
 
 
@@ -630,7 +641,8 @@ def test_orders_older_code_recomputed_arent_the_email_once_its_batch_is_gone(
     emailed only while that batch was there — once Tuesday's run booked or
     dropped it (stopping short of a report: a decision symbol's close
     missing), they read as what the email carried, and went on the page as
-    the alert. The email log keeps the orders it carried."""
+    the alert. The email log keeps the orders it carried — and those are the
+    alert (the check of bc245b5)."""
     svc, rec = _services(auto=auto)
     _queued_by_older_code(svc, monkeypatch, outbox, "1fd8331")
     _older_recompute("1fd8331", "2026-11-09 18:00", 1.5)
@@ -647,7 +659,8 @@ def test_orders_older_code_recomputed_arent_the_email_once_its_batch_is_gone(
     client = _client(monkeypatch, svc)
     _pin(monkeypatch, "2026-11-10 17:50")
     page = _page(client)
-    assert page["email"] is None and page.get("alert") is None
+    assert page["email"] is None
+    assert (_orders(page["alert"]["trades"]), page["alert"]["email"]) == (MONDAY, "sent")
     svc.ledger.close()
 
 
@@ -659,8 +672,8 @@ def test_a_recompute_that_finds_older_codes_queued_orders_reads_as_their_email(
     found the $1,200 again said "recomputed: these orders were not emailed"
     while their email was being retried — and once it went out, auto-record
     still booked the $1,800 no email carried. They're its orders: queued, as
-    the email is (sent once it goes); and the batch goes with the email that
-    didn't carry it."""
+    the email is (sent once it goes); and the batch the email didn't carry
+    gives way to the orders it did (the check of bc245b5)."""
     svc, _ = _services(auto=True)
     _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
     _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
@@ -676,7 +689,7 @@ def test_a_recompute_that_finds_older_codes_queued_orders_reads_as_their_email(
     _pin(monkeypatch, "2026-11-09 19:05")
     page = _page(client)
     assert page["email"] == page["alert"]["email"] == "sent"
-    assert "pending_fills" not in load_state()
+    assert _orders(load_state()["pending_fills"]["trades"]) == MONDAY
     svc.ledger.close()
 
 
@@ -689,8 +702,9 @@ def test_older_codes_alert_that_came_too_late_isnt_booked(outbox, monkeypatch, s
     book it, and Tuesday's close did. This version arms no alert that came
     too late, nor keeps one older code armed — nor one it emailed on a later
     tick (SMTP down at 15:45), whose record reads only that an alert email
-    for the session went out (unconfirmed, not adopted): its orders came too
-    late all the same (check of bc245b5)."""
+    for the session went out (unconfirmed: on the page all the same, never
+    pre-selected): its orders came too late all the same (check of
+    bc245b5)."""
     svc, rec = _services(auto=True)
     assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["emailed"] == REBALANCE_TUE
     st = load_state()
@@ -705,12 +719,9 @@ def test_older_codes_alert_that_came_too_late_isnt_booked(outbox, monkeypatch, s
     jobs.run_daily(svc, now=et("2026-11-10 15:50"))                # a tick: adopted
     client = _client(monkeypatch, svc)
     _pin(monkeypatch, "2026-11-10 15:55")
-    page = _page(client)
-    if sent == "by the run that built it":
-        alert = page["alert"]
-        assert (alert["email"], alert["late"], alert["auto_record"]) == ("sent", True, False)
-    else:
-        assert page["email"] == "unconfirmed" and page.get("alert") is None
+    alert = _page(client)["alert"]
+    assert (alert["email"], alert["late"], alert["auto_record"]) == (
+        "sent" if sent == "by the run that built it" else "unconfirmed", True, False)
     assert "pending_fills" not in load_state()
     before = _held(svc)
     svc.advance_on_refresh = True
@@ -956,4 +967,177 @@ def test_an_older_alert_stays_offered_after_the_next_close(outbox, monkeypatch, 
     _pin(monkeypatch, "2026-11-10 16:45")
     alert = _page(client)["alert"]
     assert (alert["session"], alert["recorded"]) == (S, False)
+    svc.ledger.close()
+
+
+# ------------------------------------------------ the check of bc245b5, continued
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["auto-record off", "auto-record on"])
+@pytest.mark.parametrize("shape", ["bbab40b", "1fd8331"])
+def test_an_alert_older_code_sent_on_a_retry_stays_on_the_page(outbox, monkeypatch, shape, auto):
+    """Check of bc245b5 (P3): older code queued Monday's alert while SMTP
+    was down, and its retry sent it at 17:00, logged with that tick's start,
+    not the 16:40 its orders were built at. Nothing says whether it carried
+    them: their batch has no ledger version, so it can't say ("unconfirmed").
+    bc245b5 left the record off the page: no Orders section to record from,
+    and no word that auto-record would book them. A recompute here that
+    found other orders then took the alert's place, pre-selected, while
+    Tuesday's close booked Monday's. Orders an alert email for the session
+    may have carried are the alert, kept through recomputes and never
+    pre-selected."""
+    svc, rec = _services(auto=auto)
+    _queued_by_older_code(svc, monkeypatch, outbox, shape)
+    _sent_by_older_codes_retry("2026-11-09 17:00")
+    rec["t"] = et("2026-11-09 17:20")
+    jobs.run_daily(svc, now=et("2026-11-09 17:20"))                # a tick after the upgrade
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-09 17:25")
+    alert = _page(client)["alert"]
+    assert (_orders(alert["trades"]), alert["email"], alert["auto_record"]) == (
+        MONDAY, "unconfirmed", auto)
+    _optimizer_finds(svc, 1.5)
+    _recompute(client, monkeypatch, "2026-11-09 17:40")             # cash added
+    page = _page(client)
+    assert (_orders(page["trades"]), page["email"]) == (MORE, "recomputed")
+    assert (_orders(page["alert"]["trades"]), page["alert"]["email"]) == (MONDAY, "unconfirmed")
+    if auto:
+        svc.advance_on_refresh = True
+        rec["t"] = et("2026-11-10 16:40")
+        jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+        assert _held(svc) == pytest.approx(BOOKED)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("marked_by", ["913c8b1", "3fb74c6"])
+def test_a_sent_mark_older_code_put_on_its_recompute_reads_unconfirmed(
+        outbox, monkeypatch, marked_by):
+    """Check of bc245b5 (P3): the first email versions queued Monday's alert
+    ($1,200), and their send-free Recompute, after you added cash, saved
+    $1,800 and re-armed auto-record with them. 913c8b1's tick sent the
+    queued email and, matching by session and kind alone, marked the $1,800
+    "sent"; 3fb74c6's next tick took them as the alert, "sent", the same
+    way. Their batch agrees with the $1,800 and has no ledger version, so
+    nothing contradicted the mark: they read as the orders the email
+    carried. A mark made without a report id is only as sure as the log
+    makes it: the email went out after the $1,800 were built, on a later
+    tick, so nothing says which orders it carried."""
+    svc, rec = _services(auto=False)
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
+    _sent_by_older_codes_tick("2026-11-09 18:20")
+    st = load_state()
+    if marked_by == "913c8b1":
+        st["last_report_meta"] = {"email": "sent"}
+    else:
+        st["last_alert"] = {"report": st["last_report"], "ledger_version": None,
+                            "email": "sent", "id": None}
+    state_mod.save_state(st)
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-09 18:30")
+    page = _page(client)
+    assert page["email"] == "unconfirmed"
+    if marked_by == "3fb74c6":
+        assert page["alert"]["email"] == "unconfirmed"
+    rec["t"] = et("2026-11-09 18:40")
+    jobs.run_daily(svc, now=et("2026-11-09 18:40"))
+    _pin(monkeypatch, "2026-11-09 18:45")
+    page = _page(client)
+    assert (page["email"], page["alert"]["email"], _orders(page["alert"]["trades"])) == (
+        "unconfirmed", "unconfirmed", MORE)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["auto-record off", "auto-record on"])
+def test_the_orders_a_first_version_email_carried_are_offered_and_armed_once_it_goes(
+        outbox, monkeypatch, auto):
+    """Check of bc245b5 (P2): the first email versions queued Monday's alert
+    ($1,200) while SMTP was down. Their send-free Recompute, after you added
+    cash, saved $1,800 and re-armed auto-record with them. This version sent
+    the email on Tuesday at 09:00 and dropped the batch no email carried. But
+    nothing took its place: the orders the email told you to place were
+    never offered to record, nor booked, nor held for (Tuesday's close
+    passed in silence). The orders its text lists are the alert, "sent",
+    and auto-record is armed with them: it books what reached you."""
+    svc, rec = _services(auto=auto)
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    emailed = [(t["symbol"], round(t["quantity"], 4), round(t["price"], 2),
+                round(t["target_weight"], 3)) for t in load_state()["last_report"]["trades"]]
+    _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
+    rec["t"] = et("2026-11-10 09:00")
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))                # delivers the queued email
+    assert outbox == [REBALANCE_TUE]
+    assert _orders(load_state()["pending_fills"]["trades"]) == MONDAY
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 09:05")
+    page = _page(client)
+    assert (_orders(page["trades"]), page["email"]) == (MORE, None)
+    alert = page["alert"]
+    assert (_orders(alert["trades"]), alert["email"], alert["recorded"], alert["late"],
+            alert["auto_record"]) == (MONDAY, "sent", False, False, auto)
+    assert [(t["symbol"], t["quantity"], t["price"], t["target_weight"])
+            for t in alert["trades"]] == emailed            # as its text lists them
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    before = _held(svc)
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert _held(svc) == (pytest.approx(BOOKED) if auto else before)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["auto-record off", "auto-record on"])
+def test_the_orders_an_older_queued_email_carried_are_the_alert_once_it_goes(
+        outbox, monkeypatch, auto):
+    """Check of bc245b5 (P2), the same for 1fd8331's queued email (with its
+    fills): this version sent it and armed auto-record with them, but the
+    record of the orders it carried was gone, replaced by 1fd8331's
+    Recompute ($1,800): with auto-record off there was nothing on the page
+    to record them from. The email's orders are the alert, "sent"."""
+    svc, rec = _services(auto=auto)
+    _queued_by_older_code(svc, monkeypatch, outbox, "1fd8331")
+    _older_recompute("1fd8331", "2026-11-09 18:00", 1.5)
+    rec["t"] = et("2026-11-10 09:00")
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))
+    assert outbox == [REBALANCE_TUE]
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 09:05")
+    page = _page(client)
+    assert (_orders(page["trades"]), page["email"]) == (MORE, None)
+    alert = page["alert"]
+    assert (_orders(alert["trades"]), alert["email"], alert["recorded"], alert["auto_record"]) == (
+        MONDAY, "sent", False, auto)
+    svc.ledger.close()
+
+
+def test_a_note_later_code_took_by_a_queued_alerts_text_still_says_when_it_was_computed(
+        outbox, monkeypatch):
+    """Check of bc245b5 (P3): a fill was entered on Monday at 16:20. That was
+    after the close, but before the first email versions' 16:40 run computed
+    Monday's alert, which SMTP being down left queued. 1379039's tick noted
+    on it when its orders were computed, matched by the orders its text
+    lists, and took its report as the alert ("queued"). Its Recompute, after
+    you added cash, then saved $1,800. bc245b5 ignored every such note, not
+    only 913c8b1's (which matched by session and kind alone). With the
+    report replaced, it fell back to the session's close and withdrew the
+    alert ("trades were recorded after its session closed"), dropping its
+    batch. The alert 1379039 kept carries the orders the email lists, and
+    says when they were computed: the email goes."""
+    svc, rec = _services(auto=True)
+    rec["t"] = et("2026-11-09 16:20")
+    svc.ledger.record_trade("UUP", "buy", 1.0, 28.0, S, source="manual")
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    st = load_state()                                   # 1379039's 17:00 tick, SMTP down
+    report = st["last_report"]
+    st["pending_email"]["computed_at"] = report["generated_at"]
+    st["last_alert"] = {"report": report, "ledger_version": None, "email": "queued", "id": None}
+    state_mod.save_state(st)
+    _older_recompute("1379039", "2026-11-09 17:10", 1.5)          # its Recompute: the report
+    st = load_state()
+    st["last_report_meta"] = {"ledger_version": None, "email": "recomputed", "id": "r2"}
+    state_mod.save_state(st)
+    rec["t"] = et("2026-11-09 17:30")
+    jobs.run_daily(svc, now=et("2026-11-09 17:30"))
+    assert outbox == [REBALANCE_TUE]
+    st = load_state()
+    assert st["last_alert"]["email"] == "sent" and st["pending_fills"]["alert_session"] == S
     svc.ledger.close()

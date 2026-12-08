@@ -142,6 +142,33 @@ def _text_orders(text: str | None) -> list[tuple] | None:
                   for side, symbol, amount in _ORDER_LINE.findall(text or "")) or None
 
 
+# ...and the whole line: the shares and price it names, the weights now and
+# after, and a PDT block
+_ORDER_DETAIL = re.compile(
+    r"^ +\d+\. +(BUY|SELL) +(\S+) +\$([\d,]+\.\d\d) +\(~([\d.]+) sh @ \$([\d,]+\.\d\d)\)"
+    r" +([\d.]+)% -> ([\d.]+)%(?: +BLOCKED: (.*))?$", re.MULTILINE)
+
+
+def _text_trades(text: str | None) -> list[dict]:
+    """The orders an email's text lists, as a report keeps them (a sell's
+    dollars negative; weights to the tenth of a percent the text gives).
+    The first email versions queued theirs without fills: once their
+    recompute replaced the report, the text is all that says what the email
+    carried."""
+    trades = []
+    for side, symbol, dollars, shares, price, now, target, blocked in _ORDER_DETAIL.findall(
+            text or ""):
+        amount = float(dollars.replace(",", ""))
+        trades.append({"symbol": symbol, "side": side.lower(),
+                       "dollars": -amount if side == "SELL" else amount,
+                       "quantity": float(shares), "price": float(price.replace(",", "")),
+                       "current_weight": float(now) / 100, "target_weight": float(target) / 100,
+                       "pdt": ({"allowed": False, "is_day_trade": True, "reason": blocked}
+                               if blocked else {"allowed": True, "is_day_trade": False,
+                                                "reason": ""})})
+    return trades
+
+
 def _carried_orders(message: dict) -> list[tuple] | None:
     """The orders a trade alert's email carries (_order_set): its fills', or
     — the first email versions queued it without them — the ones its text
@@ -393,7 +420,9 @@ def _deliver(state: dict, message: dict, clock, services: Services | None = None
             fills["computed_at"] = _iso(at)    # older code's: its batch keeps the note
         _arm_fills(state, fills)
     elif _priority(message) == 3 and not fills:
-        _drop_uncarried(state, message)
+        _arm_carried(state, message)
+    if _priority(message) == 3 and not message.get("report_id"):
+        _email_as_alert(state, message)
     return True
 
 
@@ -412,22 +441,64 @@ def _keep_batches(state: dict, batches: list[dict]) -> None:
             state["queued_fills"] = batches[1:]
 
 
-def _drop_uncarried(state: dict, message: dict) -> None:
+def _arm_carried(state: dict, message: dict) -> None:
     """A trade alert the first email versions queued without fills went
     out: they armed auto-record with the orders they computed last, email or
     not — so if a send-free recompute of theirs found others while it waited
-    (cash added), with orders no email carried. Those go: auto-record books
-    what reached you, or (this one carrying no fills to arm with) nothing."""
+    (cash added), with orders no email carried. Those go, and the orders the
+    email carried take their place (its text lists them: _text_trades):
+    auto-record books what reached you. (A text that can't be read whole
+    arms nothing.)"""
     listed = _text_orders(message.get("text"))
     session = message.get("session")
     kept = [b for b in _batches(state)
             if not (listed and b["alert_session"] == session
                     and b.get("ledger_version") is None
                     and _order_set(b["trades"]) != listed)]
-    if len(kept) < len(_batches(state)):
+    if len(kept) == len(_batches(state)):
+        return
+    _keep_batches(state, kept)
+    trades = _text_trades(message.get("text"))
+    if _order_set(trades) != listed:
         log.warning("dropping the auto-record batch older code armed for the %s alert: "
                     "its email carried other orders", session)
-        _keep_batches(state, kept)
+        return
+    log.warning("auto-record was armed for the %s alert with orders its email didn't carry "
+                "(an earlier version's recompute): armed with the ones it did", session)
+    batch = {"alert_session": session, "trades": trades}
+    if at := _computed_at(state, message):
+        batch["computed_at"] = _iso(at)
+    _arm_fills(state, batch)
+
+
+def _email_as_alert(state: dict, message: dict) -> None:
+    """A trade alert older code queued went out from here (no report id:
+    reports had none then), and neither saved signal carries its orders:
+    older code's recompute replaced its report while it waited, finding
+    others (cash added, say). The orders it carried are the alert on the
+    page, "sent" — kept until recorded or replaced by a newer alert, as this
+    version keeps its own: its fills' (1fd8331 on), or those its text lists
+    (the first email versions queued it without fills: _text_trades). It
+    went out in its window: they're offered in it (shown_in_time)."""
+    if (message.get("report_id") or _carries(state, "last_alert", message)
+            or _carries(state, "last_report_meta", message)):
+        return
+    session = message.get("session")
+    issued = (state.get("last_alert") or {}).get("report") or {}
+    if not session or issued.get("session", "") > session:
+        return                                   # a newer alert is on the page
+    fills = message.get("fills")
+    trades = fills["trades"] if fills else _text_trades(message.get("text"))
+    if not trades or (not fills and _order_set(trades) != _text_orders(message.get("text"))):
+        return
+    report = {"session": session, "kind": message.get("kind"), "trades": trades, "notes": []}
+    if at := _computed_at(state, message):
+        report["generated_at"] = _iso(at)
+    state["last_alert"] = {"report": report, "ledger_version": (fills or {}).get("ledger_version"),
+                           "email": "sent", "id": None, "judged": True, "late": False}
+    shown = state.get("shown_in_time") or {}
+    if shown.get("session") == session and _as_kept(trades) not in shown["orders"]:
+        shown["orders"].append(_as_kept(trades))
 
 
 def _last_alert_email(state: dict) -> dict:
@@ -599,6 +670,12 @@ def _unfunded(services: Services, message: dict) -> str | None:
 # queued without noting when they were computed, a trade recorded after their
 # session closed (_acted_on) — or their funding
 WITHDRAWN = ("withdrawn", "withdrawn_since_close", "unfunded")
+# The email outcomes of a saved signal whose orders an alert email carried,
+# carries once a retry goes, or (older code's record: _saved_status) may
+# have carried — an alert email for its session went out, these orders or
+# others. They're the alert on the page, and a recompute that finds others
+# leaves them there.
+ISSUED = ("sent", "queued", "unconfirmed")
 # ...why, in that case (ASCII: `pfm daily` prints it through json.dumps)
 _SINCE_CLOSE = ("trades were recorded after its session closed, and the earlier version of "
                 "this app that queued it didn't note when its orders were computed")
@@ -752,28 +829,50 @@ def _saved_status(state: dict, key: str) -> str | None:
     Recompute retried the queue first, in its own job: orders it found
     then read so too, whatever that email carried), else "unconfirmed" — an
     alert for the session went out, carrying these orders or others. A
-    "sent" older code marked by session and kind alone (fcb279c's, 913c8b1's
-    on a report saved without a meta: no report id) is not, once its email
-    is known to have carried other orders."""
+    "sent" older code marked without a report id — by session and kind
+    alone: fcb279c's, 913c8b1's on a report saved without a meta, 3fb74c6's
+    and 1379039's last alert taken from such a report — is only as sure as
+    that: what the log and the batch say of it, as of one saved with none,
+    or "sent" if they say nothing (no alert email logged for its session
+    and kind). This version's own records carry a report id, or were judged
+    here (_older_records)."""
     meta = state.get(key) or {}
     report = (state.get("last_report") if key == "last_report_meta" else meta.get("report")) or {}
     if meta.get("email") is not None:
-        if (meta["email"] == "sent" and not meta.get("id")
-                and _email_carried(state, report) is False):
-            return None
-        return meta["email"]
+        if meta["email"] != "sent" or meta.get("id") or meta.get("judged"):
+            return meta["email"]
+        if (carried := _email_carried(state, report)) is not None:
+            return "sent" if carried else None
+        sent = _alert_logged(state, report)
+        return _by_its_time(sent, report) if sent else "sent"
     pending = state.get("pending_email")
     if pending and _carries(state, key, pending):
         return "queued"          # (one a recompute here saved before this read it so)
     if "email" in meta:
         return None              # saved with none: no email went out for it
-    sent = _last_alert_email(state)
-    if not (report.get("generated_at") and sent.get("at")
-            and sent.get("session") == report.get("session")
-            and sent.get("kind") == report.get("kind")):
+    if not (sent := _alert_logged(state, report)):
         return None
     if (carried := _email_carried(state, report)) is not None:
         return "sent" if carried else None
+    return _by_its_time(sent, report)
+
+
+def _alert_logged(state: dict, report: dict) -> dict | None:
+    """The last trade alert email the log has, if it was for ``report``'s
+    session and kind (both stamped)."""
+    sent = _last_alert_email(state)
+    if (report.get("generated_at") and sent.get("at")
+            and sent.get("session") == report.get("session")
+            and sent.get("kind") == report.get("kind")):
+        return sent
+    return None
+
+
+def _by_its_time(sent: dict, report: dict) -> str:
+    """Whether an alert email older code logged for a report's session and
+    kind, nothing else saying which orders it carried, carried the
+    report's: "sent" if it went out in the job that built them (older code
+    stamped both with its job's start), else "unconfirmed"."""
     if datetime.fromisoformat(sent["at"]) == datetime.fromisoformat(report["generated_at"]):
         return "sent"
     return "unconfirmed"
@@ -782,12 +881,16 @@ def _saved_status(state: dict, key: str) -> str | None:
 def _older_records(state: dict) -> None:
     """Bring what older code saved of the latest alert into this version's
     shape, before a recompute replaces it or the retry queue's outcome lands
-    on it. Older code saved no last alert (bbab40b to 4fc071a): the latest
-    report, if its trade alert went out or still waits in the retry queue
-    (_saved_status), is that alert — kept as this version keeps its own, so
-    a recompute that finds other orders leaves its orders on the page — and
-    its signal's status is saved as the alert's: once the batch that said
-    it goes, they still read alike. Its orders put back by a recompute,
+    on it. A "sent" older code marked without a report id is judged once,
+    while the log and the batch say what they do (_saved_status), and kept
+    so (judged). Older code saved no last alert (bbab40b to 4fc071a): the
+    latest report, if its trade alert went out, may have — an alert email
+    for its session went out, carrying it or others ("unconfirmed": never
+    pre-selected) — or still waits in the retry queue, is that alert — kept
+    as this version keeps its own, so a recompute that finds other orders
+    leaves its orders on the page — and its signal's status is saved as the
+    alert's: once the batch that said it goes, they still read alike. Its
+    orders put back by a recompute,
     saved as not emailed by code before 214cc1f, take the alert's email and
     id (_put_back). And whether orders older code saved came too late to
     place is judged once, while its email log says when their email went
@@ -796,15 +899,19 @@ def _older_records(state: dict) -> None:
     arms none such — so the batch older code armed with them goes, the
     last alert's, or those of the latest report older code saved (no email
     status) though it isn't that alert."""
+    for key in ("last_alert", "last_report_meta"):
+        meta = state.get(key)
+        if meta and meta.get("email") == "sent" and not (meta.get("id") or meta.get("judged")):
+            meta.update(email=_saved_status(state, key), judged=True)
     report = state.get("last_report")
     if (not state.get("last_alert") and report and report.get("trades")
             and report.get("kind") in ("rebalance", "urgent")
-            and (email := _saved_status(state, "last_report_meta")) in ("sent", "queued")):
+            and (email := _saved_status(state, "last_report_meta")) in ISSUED):
         meta = state.get("last_report_meta") or {
             "ledger_version": state.get("last_report_ledger_version")}
         state["last_alert"] = {"report": report, "ledger_version": meta.get("ledger_version"),
-                               "email": email, "id": meta.get("id")}
-        state["last_report_meta"] = {**meta, "email": email}
+                               "email": email, "id": meta.get("id"), "judged": True}
+        state["last_report_meta"] = {**meta, "email": email, "judged": True}
     if _put_back(state):
         alert = state["last_alert"]
         state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"))
@@ -876,11 +983,13 @@ def _retry_deadline(message: dict) -> datetime:
 def _dropped_why(services: Services, state: dict, message: dict) -> str | None:
     """Why the next run drops a trade alert waiting in the retry queue
     unsent, if it will, as _flush_pending_email decides it: "withdrawn" —
-    trades were recorded since it was computed — or "unfunded": the cash no
-    longer covers its buys (_obsolete: said first, as the run does, so one
-    past its deadline reads withdrawn once you act on it before that run);
-    or "expired": its orders' deadline has passed. None is booked nor
-    checked by auto-record."""
+    trades were recorded since it was computed ("withdrawn_since_close":
+    since its session closed, for one older code queued without noting
+    when its orders were computed) — or "unfunded": the cash no longer
+    covers its buys (_obsolete: said first, as the run does, so one past
+    its deadline reads withdrawn once you act on it before that run); or
+    "expired": its orders' deadline has passed. None is booked nor checked
+    by auto-record."""
     if stale := _obsolete(services, state, message):
         return stale[0]
     if _priority(message) == 3 and _now() > _retry_deadline(message):
@@ -890,10 +999,12 @@ def _dropped_why(services: Services, state: dict, message: dict) -> str | None:
 
 def email_now(services: Services, state: dict, key: str) -> str | None:
     """The email outcome of the saved signal at ``key``, as the page says it
-    now: one still queued is withdrawn once you acted on its orders,
-    unfunded once the cash no longer covers its buys, or expired once their
-    deadline passed — the next run drops it unsent (_dropped_why: a trade
-    alert only); one no longer in the retry queue was dropped from it
+    now: one still queued is withdrawn once you acted on its orders
+    (withdrawn_since_close: one older code queued, once trades were
+    recorded after its session closed), unfunded once the cash no longer
+    covers its buys, or expired once their deadline passed — the next run
+    drops it unsent (_dropped_why: a trade alert only); one no longer in
+    the retry queue was dropped from it
     (_deliver: older code left it said to be queued). Older
     code's records read as _saved_status says; the last alert's orders put
     back by a recompute, as the alert (_put_back)."""
@@ -1418,11 +1529,12 @@ def _goes_with_a_settled_hold(state: dict, still: list[dict]) -> bool:
 
 def queued_email(services: Services, state: dict, still: list[dict]) -> str | None:
     """What the email waiting in the retry queue is now, as the page and
-    `pfm status` say it: "retrying"; "withdrawn", "unfunded" or "expired" —
-    orders you acted on since, whose buys the cash no longer covers, or past
-    their deadline (_dropped_why) — which, like one going with a hold
-    settled since (``still`` are the open ones: None), the next run drops
-    unsent; or None, nothing queued."""
+    `pfm status` say it: "retrying"; "withdrawn" (or "withdrawn_since_close"
+    for one older code queued), "unfunded" or "expired" — orders you acted
+    on since, whose buys the cash no longer covers, or past their deadline
+    (_dropped_why) — which, like one going with a hold settled since
+    (``still`` are the open ones: None), the next run drops unsent; or None,
+    nothing queued."""
     pending = state.get("pending_email")
     if not pending or _goes_with_a_settled_hold(state, still):
         return None
@@ -2227,7 +2339,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     state["last_report_meta"] = {"ledger_version": version, "email": email, "id": report_id}
     state.pop("last_report_ledger_version", None)        # superseded by the meta
     keep_issued = (recompute and (issued.get("report") or {}).get("session") == report.session
-                   and issued_email in ("sent", "queued"))
+                   and issued_email in ISSUED)
     if report.actionable and not keep_issued:
         # the orders stay on the Execution page until recorded or replaced by
         # a newer alert — a quiet report the next evening doesn't erase them,
