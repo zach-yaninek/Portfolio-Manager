@@ -89,7 +89,9 @@ After that:
     books the trades, so if you then don't make them, sync again after that close.
     One an earlier version of the app set after the alert, before you updated, holds
     them all the same: that version didn't note when it set it, so it may have been
-    after the open.
+    after the open — unless the alert came from one of the earliest versions, which
+    didn't note the balance its orders were sized from either: those trades are
+    booked as that version would have booked them.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
     automatically, in one go or leg by leg in any order, with the same result: cash

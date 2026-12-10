@@ -931,22 +931,18 @@ def _alert_logged(state: dict, report: dict) -> dict | None:
     return None
 
 
-# how long one job of older code took from the build its report was stamped
-# with to the send it logged — bbab40b to 7f23859 logged the job's start, as
-# the build; fcb279c on, when the email went out, after the price refresh, the
-# build and SMTP — well under the catch-up tick (CATCH_UP_MINUTES): a send
-# logged later was a later tick's
-_ONE_JOB = timedelta(minutes=5)
-
-
 def _by_its_time(sent: dict, report: dict) -> str:
     """Whether an alert email older code logged for a report's session and
     kind, nothing else saying which orders it carried, carried the
-    report's: "sent" if it went out in the job that built them — logged at,
-    or at most a few minutes after, their build (_ONE_JOB) — else
-    "unconfirmed"."""
-    gap = datetime.fromisoformat(sent["at"]) - datetime.fromisoformat(report["generated_at"])
-    return "sent" if timedelta(0) <= gap <= _ONE_JOB else "unconfirmed"
+    report's: "sent" if it went out in the job that built them — logged at
+    their build's own second: bbab40b to 7f23859 logged the job's start,
+    the time they stamped its report with — else "unconfirmed". fcb279c
+    on logged when the email went out, after the build, and a tick that
+    sent a queued email minutes after their Recompute logged it the same
+    way: nothing they kept tells which job a send logged later was."""
+    if datetime.fromisoformat(sent["at"]) == datetime.fromisoformat(report["generated_at"]):
+        return "sent"
+    return "unconfirmed"
 
 
 def _older_records(state: dict) -> None:
@@ -995,7 +991,12 @@ def _older_records(state: dict) -> None:
         state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"))
     alert = state.get("last_alert")
     older = report if report and "email" not in (state.get("last_report_meta") or {}) else None
-    for record in (alert if alert and not alert.get("id") else None,
+    # an alert with a report id that says whether it came too late — this
+    # version's (a recompute here past the window that found the orders
+    # older code emailed in time included: their batch stays), and older
+    # code's from 066d733 on — isn't judged again; one 57a45c1 to e59ec07
+    # saved has an id, and says nothing of it (7502033's, only if they did)
+    for record in (alert if alert and not (alert.get("id") and "late" in alert) else None,
                    {"report": older} if older else None):
         saved = (record or {}).get("report") or {}
         if not saved.get("trades"):
