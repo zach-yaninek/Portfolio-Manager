@@ -14,10 +14,11 @@ Runs against FakeServices over a real ledger (tests/test_jobs.py helpers),
 SMTP mocked by the ``outbox`` fixture.
 """
 
+import smtplib
 from datetime import datetime
 
 import pytest
-from fakes import TRADES, FakeServices
+from fakes import TRADES, FakeServices, smtp_classes
 from test_jobs import REBALANCE_TUE, _client, _failing_then, _pfm, _real_ledger_services, et
 
 import app.state as state_mod
@@ -257,6 +258,45 @@ def test_a_queued_buy_goes_only_while_the_cash_funds_it(outbox, monkeypatch, cas
     svc.ledger.close()
 
 
+@pytest.mark.parametrize("held, typed, goes", [(1024.43, 1014.43, True),
+                                               (1024.43, 1014.42, False)],
+                         ids=["$10 short", "a cent over $10 short"])
+def test_exactly_the_smallest_order_short_goes_whatever_the_amounts(outbox, monkeypatch,
+                                                                    held, typed, goes):
+    """Check of 1e1362b (D46-2): the allowance was compared in floats — a
+    $1,024.43 buy with the cash typed as $1,014.43, exactly $10 short, read
+    $1,014.43 + $10 = $1,024.4299999999998: withdrawn, where $500 typed as
+    $490 went. Compared in cents, exactly $10 short goes, whatever the
+    amounts; a cent more doesn't."""
+    svc = _real_ledger_services(auto=True)
+    svc.ledger.set_cash(held)
+    _sized_from_the_cash(svc)                                   # a buy of all the cash
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    assert jobs.run_daily(svc, now=et(MONDAY))["emailed"] is None
+    assert [t["dollars"] for t in load_state()["pending_email"]["fills"]["trades"]] == [held]
+    client = _client(monkeypatch, svc)
+    svc.ledger.clock = lambda: et("2026-11-09 18:00")
+    _ok(client.put("/api/settings", json={"cash": typed}))
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))
+    assert load_state()["last_alert"]["email"] == ("sent" if goes else "unfunded")
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("net, goes", [(2000.37 - 1010.37, True), (989.99, False)],
+                         ids=["$10 short", "a cent over $10 short"])
+def test_exactly_the_smallest_order_short_with_whats_owed_goes(net, goes):
+    """...(D46-2): the cash less what's owed — $2,000.37 held, $1,010.37
+    owed: $989.9999999999999 in floats — under a $1,000 buy sized from
+    $1,000, exactly $10 short."""
+    from types import SimpleNamespace
+    svc = SimpleNamespace(cfg=SimpleNamespace(min_trade_dollars=10.0),
+                          ledger=SimpleNamespace(cash_version=lambda: 7), net_cash=lambda: net)
+    message = {"subject": "s", "kind": "rebalance", "session": "2026-11-09",
+               "fills": {"alert_session": "2026-11-09", "cash_version": 3, "cash": 1000.0,
+                         "trades": [{"symbol": "SPY", "side": "buy", "dollars": 1000.0}]}}
+    assert (jobs._unfunded(svc, message) is None) == goes
+
+
 def test_a_cash_drop_the_sells_still_cover_withdraws_nothing(outbox, monkeypatch):
     """Sell TLT $1,200, buy SPY $1,200 from $500 cash: the cash set to $0
     still funds the buy from the sale. The orders go, as before."""
@@ -412,12 +452,15 @@ def test_a_queued_alert_the_cash_no_longer_funds_decides_nothing(outbox, monkeyp
     svc.ledger.close()
 
 
-def _real_smtp_path(monkeypatch, wall, slow_lookup: int, minutes: float):
-    """notify.send_email as it is (not mocked): it loads the email config —
-    the keychain lookup — then connects, logs in and hands the message
-    over. The ``slow_lookup``-th config load takes ``minutes`` (a locked
-    keychain's prompt, the Mac asleep mid-lookup); a message handed over is
-    logged at the time it is."""
+def _real_smtp_path(monkeypatch, wall, slow_lookup: int | None = None, minutes: float = 0,
+                    quit_reply=(221, b"2.0.0 Bye"), on_login=None):
+    """notify.send_email as it is (not mocked), over smtplib's own session
+    (its I/O faked: fakes.smtp_classes): it loads the email config — the
+    keychain lookup — then connects, logs in (``on_login()`` runs as the
+    server takes the login), hands the message over and ends the session
+    with QUIT, answered ``quit_reply``. The ``slow_lookup``-th config load
+    takes ``minutes`` (a locked keychain's prompt, the Mac asleep
+    mid-lookup); a message handed over is logged at the time it is."""
     cfg = notify.EmailConfig(host="smtp.example.invalid", port=587, user="me@example.invalid",
                              password="pw", recipients=("me@example.invalid",),
                              sender="me@example.invalid")
@@ -429,35 +472,14 @@ def _real_smtp_path(monkeypatch, wall, slow_lookup: int, minutes: float):
             wall["t"] += minutes * 60
         return cfg
 
-    class SMTP:
-        def __init__(self, *a, **kw):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def ehlo(self):
-            pass
-
-        def has_extn(self, name):
-            return True
-
-        def starttls(self, context=None):
-            pass
-
-        def login(self, user, password):
-            pass
-
-        def send_message(self, msg):
-            wall["smtp"].append((datetime.fromtimestamp(wall["t"], ET).isoformat(),
-                                 msg["Subject"]))
+    def handed_over(msg):
+        wall["smtp"].append((datetime.fromtimestamp(wall["t"], ET).isoformat(),
+                             msg["Subject"]))
+    smtp, _ = smtp_classes([], quit_reply=quit_reply, on_login=on_login, on_send=handed_over)
     monkeypatch.setattr(notify, "load_email_config", load)
     monkeypatch.setattr(notify, "configured", lambda: load() is not None)
     monkeypatch.setattr(notify, "send_email", REAL_SEND_EMAIL)
-    monkeypatch.setattr(notify.smtplib, "SMTP", SMTP)
+    monkeypatch.setattr(notify.smtplib, "SMTP", smtp)
     return loads
 
 
@@ -497,6 +519,74 @@ def test_an_alert_whose_smtp_session_runs_past_its_window_isnt_handed_over(
     svc.ledger.close()
 
 
+_QUIT_FAILS = pytest.mark.parametrize(
+    "quit_reply", [(421, b"4.4.2 timeout exceeded"),
+                   smtplib.SMTPServerDisconnected("Connection unexpectedly closed")],
+    ids=["QUIT answered 421", "the connection dropped"])
+
+
+@_QUIT_FAILS
+@pytest.mark.parametrize("path", ["first send", "retry"])
+def test_an_alert_stopped_in_the_smtp_session_is_stopped_whatever_quit_gets(
+        outbox, monkeypatch, path, quit_reply):
+    """Check of 1e1362b (D46-1): the Mac asleep through the SMTP login, the
+    last check in the session finds the alert's window passed — but the
+    session's `with` (smtplib's) sends QUIT as it ends, and raises when that
+    isn't answered 221: the server, having timed the idle session out
+    meanwhile, answers 421, and that error replaced the stop. The run took it
+    for a failed send: queued, its decision standing — the next tick dropped
+    it as expired, and the next close, the period decided, was quiet. What
+    the server answers QUIT changes nothing: it expired unsent, and a first
+    send decided nothing — the next close decides again, and its email
+    goes."""
+    from test_review8_deadline_clock import _queued_monday, _wall_clock
+    svc = _queued_monday(monkeypatch, outbox) if path == "retry" else (
+        _real_ledger_services(auto=True))
+    wall = _wall_clock(monkeypatch, et("2026-11-10 15:29"))
+
+    def asleep():
+        wall["t"] += 10 * 60
+    _real_smtp_path(monkeypatch, wall, quit_reply=quit_reply, on_login=asleep)
+    res = jobs.run_daily(svc, now=et("2026-11-10 15:29"))
+    st = load_state()
+    assert wall["smtp"] == [] and "pending_email" not in st and "pending_fills" not in st
+    assert st["last_alert"]["email"] == st["last_report_meta"]["email"] == "expired"
+    if path == "first send":
+        assert res["kind"] == "rebalance" and res["emailed"] is None
+        assert st["last_alert"]["late"] is True
+        assert "undecided" in st and "last_decision_period" not in st
+        monkeypatch.setattr(notify, "send_email",
+                            lambda subject, text, html=None, **kw: outbox.append(subject))
+        svc.pos = 6
+        wall["t"] = et("2026-11-10 16:40").timestamp()
+        res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+        assert (res["kind"], outbox[-1:]) == ("rebalance", [REBALANCE_WED])
+    svc.ledger.close()
+
+
+@_QUIT_FAILS
+def test_a_first_send_withdrawn_in_the_smtp_session_decides_nothing_whatever_quit_gets(
+        outbox, monkeypatch, quit_reply):
+    """...(D46-1): so too an alert a fill withdraws while the server takes
+    the login — its first send queued as a failed one, its decision
+    standing, the retry withdrawing it. Withdrawn on its first send, it
+    decided nothing."""
+    from test_review8_deadline_clock import _wall_clock
+    svc = _real_ledger_services(auto=True)
+    wall = _wall_clock(monkeypatch, et(MONDAY))
+
+    def a_fill_meanwhile():
+        svc.ledger.record_trade("TLT", "sell", 15, 80.0, "2026-11-09")
+    _real_smtp_path(monkeypatch, wall, quit_reply=quit_reply, on_login=a_fill_meanwhile)
+    res = jobs.run_daily(svc, now=et(MONDAY))
+    st = load_state()
+    assert wall["smtp"] == [] and res["withdrawn"] == "withdrawn"
+    assert "pending_email" not in st and "pending_fills" not in st
+    assert st["last_alert"]["email"] == st["last_report_meta"]["email"] == "withdrawn"
+    assert "undecided" in st and "last_decision_period" not in st
+    svc.ledger.close()
+
+
 @pytest.mark.parametrize("cash, goes", [(0.0, False), (500.0, True)],
                          ids=["cash to $0", "cash unchanged"])
 def test_a_buy_the_first_email_versions_queued_is_checked_against_the_cash_now(
@@ -523,6 +613,41 @@ def test_a_buy_the_first_email_versions_queued_is_checked_against_the_cash_now(
         svc.ledger.close()
         return
     assert outbox == [] and "pending_fills" not in st
+    assert st["last_report_meta"]["email"] == "unfunded"
+    assert "undecided" in st and "last_decision_period" not in st
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("cash", [0.0, None], ids=["cash to $0", "cash unchanged"])
+def test_a_sell_the_first_email_versions_marked_blocked_funds_no_buy(outbox, monkeypatch,
+                                                                     cash):
+    """Check of 1e1362b (D46-4): checked by the orders its text lists, the
+    first email versions' alert counted every sell's proceeds as funding its
+    buys — a sell its text marks BLOCKED (a day trade: it won't be placed)
+    too. Its $1,200 buy went out on the $500 cash, or on $0, the blocked
+    sell's $1,200 funding it. The text says which sells won't execute
+    (_text_trades): theirs fund nothing, as a batch's blocked sell's don't —
+    unfunded, it's withdrawn with the batch armed for it, deciding
+    nothing."""
+    from test_jobs import _queued_by_older_code
+    rec = {"t": et("2026-10-01 18:00")}
+    svc = _real_ledger_services(auto=True, clock=lambda: rec["t"])            # $500 cash
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")   # sell TLT, buy SPY $1,200
+    st = load_state()
+    blocked = "would be a day trade (3/3 used in 5 days)"
+    lines = st["pending_email"]["text"].splitlines()
+    sell = next(n for n, line in enumerate(lines) if " SELL TLT " in line)
+    lines[sell] += f"  BLOCKED: {blocked}"                 # as their render_text marked it
+    st["pending_email"]["text"] = "\n".join(lines)
+    for t in st["pending_fills"]["trades"]:                # ...and their batch kept it
+        if t["side"] == "sell":
+            t["pdt"] = {"allowed": False, "is_day_trade": True, "reason": blocked}
+    state_mod.save_state(st)
+    if cash is not None:
+        _ok(_client(monkeypatch, svc).put("/api/settings", json={"cash": cash}))
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))
+    st = load_state()
+    assert outbox == [] and "pending_email" not in st and "pending_fills" not in st
     assert st["last_report_meta"]["email"] == "unfunded"
     assert "undecided" in st and "last_decision_period" not in st
     svc.ledger.close()
@@ -596,6 +721,46 @@ def test_a_ledger_read_failing_in_the_first_sends_delivery_check_queues_the_aler
     assert st["last_alert"]["email"] == "queued"
     jobs.run_daily(svc, now=et("2026-11-09 17:05"))
     assert outbox == [REBALANCE_TUE] and load_state()["pending_fills"]
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("failing", ["once", "every time"])
+def test_a_ledger_read_failing_in_the_retry_queues_check_is_a_send_that_failed(
+        outbox, monkeypatch, failing):
+    """Check of 1e1362b (docs-regress-3, P3): the retry queue asks the
+    delivery check before its own deadline check, outside the run's error
+    handling: a ledger read failing there propagated out of the run — no
+    attempt counted, nothing reported, the session not processed — and, the
+    failure lasting, every run stopped before the deadline check: the alert
+    never expired, and the job stalled in silence. A check that can't be
+    made is a send that failed: counted on the alert, which waits to its
+    deadline, and the run goes on (a failure of its own reported as any)."""
+    import sqlite3
+    svc = _real_ledger_services(auto=True)
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    jobs.run_daily(svc, now=et(MONDAY))                             # queued: SMTP down
+    real_read, reads = svc.ledger.trades_version, {"n": 0}
+
+    def flaky(*a, **kw):
+        reads["n"] += 1
+        if failing == "every time" or reads["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_read(*a, **kw)
+    monkeypatch.setattr(svc.ledger, "trades_version", flaky)
+    assert jobs.run_daily(svc, now=et("2026-11-10 09:00"))["status"] == "up_to_date"
+    queued = load_state()["pending_email"]
+    assert outbox == [] and queued["attempts"] == 2 and "database is locked" in queued["error"]
+    if failing == "once":                                           # the next tick sends it
+        jobs.run_daily(svc, now=et("2026-11-10 09:20"))
+        assert outbox == [REBALANCE_TUE] and load_state()["pending_fills"]
+    else:                                                           # it expires, and the
+        svc.advance_on_refresh = True                               # run says what failed
+        res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+        st = load_state()
+        assert res["status"] == "error" and "database is locked" in res["error"]
+        assert "pending_email" not in st and st["last_alert"]["email"] == "expired"
+        assert "database is locked" in st["last_error"]["error"]
+        assert outbox == ["[PFM] Problem: daily update failed"]
     svc.ledger.close()
 
 

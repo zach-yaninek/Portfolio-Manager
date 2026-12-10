@@ -213,6 +213,7 @@ def cmd_status(_args) -> None:
     waiting = state.get("pending_email") or {}
     if ((state.get("needs_reconciliation") or {}).get("holds")
             or (state.get("last_error") or {}).get("what") == "auto-record"
+            or any(o.get("waiting") for o in state.get("last_auto_records") or [])
             or waiting.get("fills") or waiting.get("kind") in ("rebalance", "urgent")):
         now = _standing(state, None if up else _services())
     queued = state.get("pending_email")
@@ -232,6 +233,10 @@ def cmd_status(_args) -> None:
     if now["holds"]:   # no failure: only you can end it
         from app.jobs import on_hold
         print(f"WAITING FOR YOU  {on_hold([h['alert_session'] for h in now['holds']])}")
+    held = now.get("held_back") or {}
+    if held.get("status") == "awaiting_fills":     # as the closes stand now, as the page says
+        print(f"auto-record      waiting to book the {held['alert_session']} alert's fills: "
+              f"{held['waiting']}")
     err = now["last_error"]
     if err and not err.get("waits_for_you"):
         print(f"LAST ERROR       {err['at']} {err['what']}: {err['error']}")

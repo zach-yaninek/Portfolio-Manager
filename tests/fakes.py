@@ -182,3 +182,62 @@ class FakeServices:
     def asset_regimes(self):
         return [{"symbol": "TLT", "p_bear": 0.9, "p_bear_prev": 0.2},
                 {"symbol": "SPY", "p_bear": 0.1, "p_bear_prev": 0.1}]
+
+
+def smtp_classes(log: list, quit_reply=(221, b"2.0.0 Bye"), on_login=None, on_send=None):
+    """smtplib's own SMTP and SMTP_SSL, their I/O faked below the commands:
+    the session is the real one — how it ends (QUIT, then close) is
+    smtplib's. The server takes the login and the message (``on_login()``
+    and ``on_send(msg)`` run as it does: the Mac asleep there, a fill
+    recorded meanwhile) and answers QUIT ``quit_reply`` — an exception in its
+    place is the connection dropping. ``log`` gets each step as it's made."""
+    import smtplib
+
+    class Socket:
+        def sendall(self, data):                       # the commands not faked below
+            log.append(data.decode().strip().upper())
+
+        def close(self):
+            log.append("close")
+
+    class Server:
+        def connect(self, host="localhost", port=0, source_address=None):
+            self.sock = Socket()
+            log.append("connect")
+            return 220, b"ready"
+
+        def getreply(self):                            # only QUIT's: the rest is faked
+            if isinstance(quit_reply, BaseException):
+                self.close()
+                raise quit_reply
+            return quit_reply
+
+        def ehlo(self, name=""):
+            log.append("EHLO")
+            return 250, b"ok"
+
+        def has_extn(self, opt):
+            return True
+
+        def starttls(self, *args, **kw):
+            log.append("STARTTLS")
+            return 220, b"go ahead"
+
+        def login(self, user, password, **kw):
+            log.append("LOGIN")
+            if on_login is not None:
+                on_login()
+            return 235, b"accepted"
+
+        def send_message(self, msg, *args, **kw):
+            if on_send is not None:
+                on_send(msg)
+            log.append("DATA")
+            return {}
+
+    class SMTP(Server, smtplib.SMTP):
+        pass
+
+    class SMTP_SSL(Server, smtplib.SMTP_SSL):
+        pass
+    return SMTP, SMTP_SSL

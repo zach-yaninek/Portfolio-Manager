@@ -250,7 +250,11 @@ def test_a_form_left_open_across_the_next_alert_records_its_fills_by_net(monkeyp
 def test_without_its_revision_a_replaced_alert_still_takes_your_brokerage_cash(monkeypatch):
     """...and from a page that doesn't send it (an earlier version's), the
     revision is still unknown: your cash may have been set after the alert,
-    so the net is refused, and says why."""
+    so the net is refused, and says why — as it is (check of 9f1861d,
+    cash-time-2): this set was noted, a week after the alert's trading day
+    opened. The refusal said the app had no record of which came first, as
+    an earlier version saved the alert or set your cash: neither was so."""
+    from app import main
     svc, client, rec = _monday_alert(monkeypatch, auto=False, sessions=12)
     form = _form(client)
     form["alert"].pop("cash_version")
@@ -260,7 +264,7 @@ def test_without_its_revision_a_replaced_alert_still_takes_your_brokerage_cash(m
     form["cash_version"] = svc.ledger.cash_version()
     res = _submit(client, form, FILLS)
     assert (res.status_code, svc.ledger.cash) == (409, 500.0), res.text
-    assert "may have been set after this alert" in res.json()["detail"]
+    assert res.json()["detail"] == main._CASH_SET_AFTER
     svc.ledger.close()
 
 
@@ -370,3 +374,141 @@ def test_each_set_of_the_cash_notes_when_it_was_made():
     ledger._conn.commit()                                             # older code's set
     assert ledger.cash_set_at() is None
     ledger.close()
+
+
+# ------------------------------------------------ the check of 9f1861d
+
+
+def _set_by_an_earlier_version(svc, rec, when, cash):
+    """Your cash set at ``when`` by a version that counted the set but noted
+    no time for it (1379039 to 1e1362b), the upgrade after."""
+    rec["t"] = et(when)
+    svc.ledger.set_cash(cash)
+    svc.ledger.set_setting("cash_set_at", "")
+    assert svc.ledger.cash_set_at() is None
+
+
+def test_a_set_an_earlier_version_made_after_the_alert_is_said_to_be_of_unknown_time(
+        monkeypatch):
+    """Check of 9f1861d (cash-time-1): your cash typed on the alert's
+    evening ($800, a deposit) by the version before the upgrade, which
+    noted no time. The batch, armed with its revision, holds, as it should
+    — nothing says the set came before the trades — but the page, the hold
+    and the refusal all said as fact that your cash was set after its
+    trading day opened. They say what is known: an earlier version set it
+    after the alert, and didn't note when."""
+    from app import main
+    svc, client, rec = _monday_alert(monkeypatch)
+    _set_by_an_earlier_version(svc, rec, "2026-11-09 18:00", 800.0)
+    rec["t"] = et("2026-11-10 08:00")
+    alert = _form(client)["alert"]
+    assert (alert["auto_record_held"], alert["cash_set_after"], alert["cash_set_unknown"]) == (
+        True, True, True)
+    res = _submit(client, _form(client), FILLS)
+    assert (res.status_code, res.json()["detail"]) == (409, main._CASH_MAYBE_SET_AFTER)
+    svc.pos = 6
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "awaiting_reconciliation"
+    (hold,) = load_state()["needs_reconciliation"]["holds"]
+    assert hold["reason"] == jobs._CASH_MAYBE_SET_SINCE
+    assert (svc.ledger.cash, _positions(svc)) == (800.0, {"TLT": 20.0})
+    svc.ledger.close()
+
+
+def test_a_set_noted_after_the_open_is_said_so_for_an_alert_older_code_saved(monkeypatch):
+    """...(cash-time-2, page F4): an alert older code saved (no revision
+    kept) and your cash set, and noted, after its trading day opened. The
+    page said an earlier version saved the alert and didn't note when your
+    cash was set — it was noted — and the refusal that the app had no
+    record of which came first. Both say it was set after the open."""
+    import app.state as state_mod
+    from app import main
+    svc, client, rec = _monday_alert(monkeypatch, auto=False)
+    st = load_state()
+    st["last_alert"].pop("cash_version")                 # as older code saved it
+    st.get("pending_fills", {}).pop("cash_version", None)
+    state_mod.save_state(st)
+    rec["t"] = et("2026-11-10 15:00")
+    _save_cash(client, 1000.0)
+    alert = _form(client)["alert"]
+    assert (alert["cash_version"], alert["cash_set_after"], alert["cash_set_unknown"]) == (
+        jobs.UNKNOWN_CASH_VERSION, True, False)
+    res = _submit(client, _form(client), FILLS)
+    assert (res.status_code, res.json()["detail"]) == (409, main._CASH_SET_AFTER)
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("cash", [1000.0, 500.0], ids=["a new balance", "the same typed again"])
+@pytest.mark.parametrize("armed_by", ["this version", "older code"])
+def test_a_set_that_lands_while_auto_record_plans_holds_the_batch(monkeypatch, armed_by, cash):
+    """Check of 9f1861d (cash-time-3): your brokerage's cash typed in while
+    the run's auto-record planned its booking — after it read the cash set,
+    before its transaction. That transaction re-checked the cash, not the
+    set: a new balance made it re-plan and book from it, the same one let
+    it commit — the fills' net added to a balance that may include them,
+    the rule the run had just applied left unapplied. Set after their
+    trading day opened, it holds the batch, as one set before the run
+    does — for a batch older code armed too."""
+    import app.state as state_mod
+    svc, _client, rec = _monday_alert(monkeypatch)
+    if armed_by == "older code":
+        st = load_state()
+        st["pending_fills"].pop("cash_version")
+        state_mod.save_state(st)
+    real, landed = jobs.fund_buys, []
+
+    def planning(*args, **kw):
+        if not landed:
+            landed.append(True)
+            rec["t"] = et("2026-11-10 16:40")
+            svc.ledger.set_cash(cash)
+        return real(*args, **kw)
+    monkeypatch.setattr(jobs, "fund_buys", planning)
+    svc.pos = 6
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert landed and res["status"] == "awaiting_reconciliation"
+    (hold,) = load_state()["needs_reconciliation"]["holds"]
+    assert hold["reason"] == jobs._CASH_SET_SINCE
+    assert (svc.ledger.cash, _positions(svc)) == (cash, {"TLT": 20.0})
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("orders", ["the same orders", "other orders"])
+def test_a_recompute_keeps_the_revision_its_alert_was_first_computed_at(monkeypatch, orders):
+    """Check of 9f1861d (page F5, pre-existing): with alerts paused, Monday's
+    alert isn't emailed, and Recompute signal now replaces it for the same
+    session — saved at the cash revision of the recompute. Your brokerage's
+    $1,000, typed in after you traded at Tuesday's open, was then older
+    than the alert: the page pre-selected its orders to record by their net,
+    and recording them added that net to a balance that already held it
+    ($1,500). A recompute keeps the revision the session's alert was first
+    computed at, so that balance still counts as set after it: its fills
+    are recorded with the cash your brokerage shows, or as shares only."""
+    from test_jobs import _optimizer_finds
+
+    from app import main
+    rec = {"t": et("2026-11-09 09:00")}
+    svc = _real_ledger_services(auto=False, clock=lambda: rec["t"])
+    svc.ledger.set_setting("email_enabled", "0")             # alerts paused
+    rec["t"] = et("2026-11-09 16:40")
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["kind"] == "rebalance"
+    client = _client(monkeypatch, svc)
+    first = _form(client)["alert"]
+    assert (first["email"], first["cash_set_after"]) == (None, False)
+    rec["t"] = et("2026-11-10 10:00")
+    _save_cash(client, 1000.0)                    # your brokerage's: the fills in it
+    assert _form(client)["alert"]["cash_set_after"] is True
+    if orders == "other orders":
+        _optimizer_finds(svc, 1.5)
+    rec["t"] = et("2026-11-10 10:30")
+    res = jobs.run_daily(svc, force=True, now=et("2026-11-10 10:30"))
+    assert (res["status"], res["session"]) == ("processed", "2026-11-09")
+    form = _form(client)
+    assert (form["alert"]["cash_version"], form["alert"]["cash_set_after"]) == (
+        first["cash_version"], True)
+    rows = [(t["symbol"], t["side"], t["quantity"], t["price"]) for t in form["alert"]["trades"]]
+    res = _submit(client, form, rows)                          # by their net
+    assert (res.status_code, svc.ledger.cash) == (409, 1000.0), res.text
+    assert res.json()["detail"] == main._CASH_SET_AFTER
+    res = _submit(client, _form(client), rows, cash=1000.0)
+    assert (res.status_code, svc.ledger.cash) == (200, 1000.0), res.text
+    svc.ledger.close()

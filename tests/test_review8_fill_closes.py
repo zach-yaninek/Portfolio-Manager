@@ -381,3 +381,41 @@ def test_services_says_which_closes_are_disputed_of_the_symbols_asked(monkeypatc
     memory.write_text(json.dumps({"TLT": entry}))
     assert s.disputed_closes(["TLT"], idx[-1]) == []
     s.ledger.close()
+
+
+@pytest.mark.parametrize("up", [True, False], ids=["the service up", "in-process"])
+def test_the_error_and_pfm_status_say_what_the_batch_waits_for_now(
+        outbox, monkeypatch, capsys, tmp_path, up):
+    """Check of 9f1861d (docs A): the batch waited for TLT's disputed close
+    into the next morning (a leg the new-order gate doesn't read: the wait
+    is auto-record's own), so the run recorded it as auto-record's failure.
+    A page load's refresh then lifted the refusal: the page's auto-record
+    line said the scheduled run books them, while the error line above it —
+    and `pfm status`, which printed only that error — still said it waited
+    for TLT's close. An error that no longer says what the batch waits for
+    is dropped, and `pfm status` says what it waits for now, as the page
+    does."""
+    svc, provider = _on_a_price_cache(monkeypatch, tmp_path)
+    _corrected_by_the_run(svc, provider)
+    monkeypatch.setattr(svc, "eligible_symbols", lambda: ["SPY"])
+    monkeypatch.setattr(svc, "model_symbols", lambda: ["SPY"])
+    pfm = _pfm(monkeypatch, capsys, svc, up=up)
+    pfm("2026-11-10 16:40", "daily")
+    pfm("2026-11-11 07:00", "daily")                     # the next morning: a failure
+    error = ("RuntimeError: the decision waits for auto-record to book the 2026-11-09 "
+             f"alert's fills ({WAITS})")
+    assert load_state()["last_error"]["error"] == error
+    client = _client(monkeypatch, svc)
+    assert client.get("/api/alerts/status").json()["last_error"]["error"] == error
+    out = pfm("2026-11-11 07:10", "status")
+    assert f"auto-record: {error}" in out
+    assert f"waiting to book the 2026-11-09 alert's fills: {WAITS}" in out
+    provider["complete"] = True
+    svc.refresh_prices()                                 # a page load
+    books = "the scheduled run books them, then sizes the orders"
+    status = client.get("/api/alerts/status").json()
+    assert (status["held_back"]["waiting"], status["last_error"]) == (books, None)
+    out = pfm("2026-11-11 07:20", "status")
+    assert "LAST ERROR" not in out
+    assert f"waiting to book the 2026-11-09 alert's fills: {books}" in out
+    svc.ledger.close()

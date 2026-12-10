@@ -24,7 +24,8 @@ import shutil
 import smtplib
 import ssl
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -152,6 +153,25 @@ def build_message(cfg: EmailConfig, subject: str, text: str, html: str | None = 
     return msg
 
 
+@contextmanager
+def _session(smtp: smtplib.SMTP) -> Iterator[smtplib.SMTP]:
+    """An SMTP session, ended as smtplib's own `with` ends one — QUIT, then
+    close — save that what the server answers QUIT changes nothing.
+    smtplib's raises when it isn't 221, which would replace what the session
+    raised (a last check's stop: a server that timed the session out while
+    the Mac slept through the login answers 421) or fail a message the
+    server already took (its retry would send it again)."""
+    try:
+        yield smtp
+    finally:
+        try:
+            smtp.quit()
+        except OSError:              # smtplib's errors too: the session is over either way
+            pass
+        finally:
+            smtp.close()
+
+
 def send_email(subject: str, text: str, html: str | None = None,
                cfg: EmailConfig | None = None, timeout: float = 30.0,
                last_check: Callable[[], None] | None = None) -> None:
@@ -159,20 +179,21 @@ def send_email(subject: str, text: str, html: str | None = None,
     ``last_check`` runs in the SMTP session once the server has taken the
     login, right before the message is handed over — after the config load
     (a keychain lookup), the connection and the login: raising, it stops the
-    message there, unsent."""
+    message there, unsent, and is what this raises (_session)."""
     cfg = cfg or load_email_config()
     if cfg is None:
         raise RuntimeError("email alerts are not configured — run `pfm email setup`")
     msg = build_message(cfg, subject, text, html)
     context = ssl.create_default_context()
     if cfg.port == 465:
-        with smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=timeout, context=context) as smtp:
+        with _session(smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=timeout,
+                                       context=context)) as smtp:
             smtp.login(cfg.user, cfg.password)
             if last_check is not None:
                 last_check()
             smtp.send_message(msg)
         return
-    with smtplib.SMTP(cfg.host, cfg.port, timeout=timeout) as smtp:
+    with _session(smtplib.SMTP(cfg.host, cfg.port, timeout=timeout)) as smtp:
         smtp.ehlo()
         # never send the password or portfolio orders over a plaintext link: a
         # server (or a man in the middle) that omits STARTTLS gets nothing

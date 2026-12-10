@@ -105,7 +105,12 @@ class CashChanged(LedgerChanged):
 class CashReconciled(LedgerChanged):
     """Your brokerage's cash was set (a cash edit, a hold settled, a sync
     with cash, fills recorded with it) since the revision a caller would move
-    it from: that balance may already include what the move adds."""
+    it from: that balance may already include what the move adds. ``set_at``:
+    when (cash_set_at), None if that isn't known (older code's set)."""
+
+    def __init__(self, message: str, set_at: datetime | None = None):
+        super().__init__(message)
+        self.set_at = set_at
 
 
 class OversellError(ValueError):
@@ -555,12 +560,12 @@ class Ledger:
             raise CashChanged(
                 "the cash was changed since this was read (another tab, a sync or the "
                 "scheduled job); reload and check before recording again")
-        if (not_set_since is not None and self.cash_set_version() > not_set_since
-                and not (fills_from is not None and (at := self.cash_set_at()) is not None
-                         and at < fills_from)):
-            raise CashReconciled(
-                "your brokerage's cash was set since this was computed, so it may already "
-                "include what this would add")
+        if not_set_since is not None and self.cash_set_version() > not_set_since:
+            at = self.cash_set_at()
+            if not (fills_from is not None and at is not None and at < fills_from):
+                raise CashReconciled(
+                    "your brokerage's cash was set since this was computed, so it may "
+                    "already include what this would add", set_at=at)
 
     def _insert_rows(self, rows, source: str) -> list[int]:
         """Insert trades inside the caller's transaction, each validated and

@@ -49,7 +49,7 @@ function HoldLine({ hold, ledgerCash, busy, onSettle }) {
   );
 }
 
-function Alerts({ onRecomputed, onCashSaved }) {
+function Alerts({ onRecomputed, onCashSaved, refresh }) {
   const [status, setStatus] = useState(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -57,7 +57,9 @@ function Alerts({ onRecomputed, onCashSaved }) {
   const load = useCallback(() => {
     get("/api/alerts/status").then(setStatus).catch(() => setStatus(null));
   }, []);
-  useEffect(load, [load]);
+  // ...and again when the page asks (refresh: a record refused because the
+  // ledger changed, e.g. auto-record booked the alert's fills meanwhile)
+  useEffect(load, [load, refresh]);
 
   const act = async (fn, ok) => {
     setBusy(true);
@@ -275,6 +277,7 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   // the alert (it may already include its fills), never pre-filled
   const [brokerCash, setBrokerCash] = useState("");
   const filledFor = useRef(undefined);   // the alert the fill edits are for
+  const [alertsShown, setAlertsShown] = useState(0);   // reloads the Alerts section
 
   // keep: after a record refused for the cash alone, the edits stay (the
   // fills you made are the same) while the cash and what it says reload.
@@ -385,19 +388,31 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
             : err.message);
       if (stale || changed || setAfter) {
         const replaced = await load(changed || setAfter, true);
-        if (replaced) {
-          // a newer alert (or a recompute) replaced the orders this form was
-          // for: they can't be recorded here any more, and the new ones
-          // aren't pre-selected under "recording again"
+        if (replaced && stale) {
+          // ...and a newer alert (or a recompute) replaced the orders this
+          // form was for: what was recorded since may be those very fills —
+          // auto-record books them before the next alert is computed, or
+          // another tab recorded them — so they go on the Portfolio page
+          // only if the ledger doesn't hold them
+          setRecorded("Fills were recorded since this page loaded — nothing was booked — " +
+            `and the ${was} alert's orders were replaced here meanwhile, so nothing below ` +
+            "is selected. Check the ledger first: auto-record or another tab may already " +
+            `have recorded the ${was} alert's fills (the Alerts section, reloaded, says ` +
+            "what auto-record booked). Enter on the Portfolio page only fills you made " +
+            "for it that aren't there, then set your cash to what your brokerage shows.");
+        } else if (replaced) {
+          // ...a refusal for the cash alone, nothing recorded since: they
+          // can't be recorded here any more, and the new ones aren't
+          // pre-selected under "recording again"
           setRecorded(`The ${was} alert's orders were replaced on this page since it ` +
             "loaded — nothing was booked, and nothing below is selected. To record the " +
             `fills you made for the ${was} alert, enter them on the Portfolio page, then ` +
             "set your cash to what your brokerage shows.");
         }
-      }
-      if (changed || setAfter) {
-        // the header's box too, without reloading the page (your edits stay)
+        // the header's box too, without reloading the page (your edits stay):
+        // fills recorded since may have moved the cash as well
         get("/api/settings").then((s) => onCashLoaded?.(s.cash, s.cash_owed)).catch(() => {});
+        setAlertsShown((n) => n + 1);
       }
     } finally {
       setRecording(false);
@@ -416,9 +431,10 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   // still the newest signal, to show what was booked)
   const showOrders = orders.length > 0 && (!alert.recorded || alert.session === signal.session);
   const selected = orders.filter((t) => fills[t.symbol]?.on).length;
-  // your cash set after this alert (or maybe: an earlier version of the app
-  // saved it) may already include its fills: they're recorded with the cash
-  // your brokerage shows now, or as shares only
+  // your cash set after this alert's trading day opened (or maybe: an earlier
+  // version of the app set it and noted no time) may already include its
+  // fills: they're recorded with the cash your brokerage shows now, or as
+  // shares only
   const reconciled = !!alert?.cash_set_after;
   const brokerValue = brokerCash.trim() === "" ? NaN : Number(brokerCash);
   const brokerValid = Number.isFinite(brokerValue) && brokerValue >= 0;
@@ -487,20 +503,25 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
           )}
           {!alert.recorded && alert.auto_record_held && (
             <div className="sub" style={{ marginBottom: 8 }}>
-              Auto-record won't book these: your cash was set after the{" "}
-              {alert.execution_date} open, so it may already include them, and booking them
-              would add their net to it again. Record the ones you made here — otherwise the
-              next run holds new orders until you settle them.
+              Auto-record won't book these:{" "}
+              {alert.cash_set_unknown
+                ? "an earlier version of the app set your cash after this alert, and didn't " +
+                  "note when"
+                : `your cash was set after the ${alert.execution_date} open`}, so it may
+              already include them, and booking them would add their net to it again. Record
+              the ones you made here with the cash your brokerage shows now — recorded as
+              shares only, or not at all, the next run holds new orders until you settle them.
             </div>
           )}
           {reconciled && (
             <div className="sub" style={{ marginBottom: 8 }}>
               {alert.cash_set_unknown
-                // an earlier version of the app saved the alert, and didn't
-                // note when your cash was set: it may have been after it
-                ? <>An earlier version of the app saved this alert, and didn't note when your
-                  cash was set ({fmtUsd(signal.ledger_cash)} in the ledger): it may already
-                  include these fills, so recording them won't add their net to it.</>
+                // an earlier version of the app set your cash, and didn't
+                // note when: it may have been after the trading day opened
+                ? <>Your cash may have been set after this alert's trading day opened
+                  ({fmtUsd(signal.ledger_cash)} in the ledger) — an earlier version of the app
+                  set it, and didn't note when — so it may already include these fills:
+                  recording them won't add their net to it.</>
                 : <>Your cash was set after this alert's trading day opened
                   ({fmtUsd(signal.ledger_cash)} in the ledger), so it may already include
                   these fills: recording them won't add their net to it.</>}
@@ -590,7 +611,7 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
         </section>
       )}
 
-      <Alerts onRecomputed={load} onCashSaved={onCashSaved} />
+      <Alerts onRecomputed={load} onCashSaved={onCashSaved} refresh={alertsShown} />
 
       {pdt && (<section>
         <h2>Pattern day trade budget</h2>

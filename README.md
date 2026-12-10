@@ -69,12 +69,14 @@ After that:
     app books each emailed alert's trades at the next session's close, only for alerts
     that actually reached you in time (one withdrawn or expired unsent it leaves be),
     and stands down if you recorded them yourself (*Record as executed*, with nothing
-    else entered since the alert and no buy still owed for; what an earlier version of
+    else entered since the alert and no buy still owed for — or, whatever was entered
+    before it, with the cash your brokerage shows; what an earlier version of
     the app recorded on its own is taken at its word) or synced with your brokerage,
     cash included, after that close. If it can't tell what you traded or what cash
     that left — a close never came (or the price provider's corrected one stayed
     refused), you entered other fills since the alert (on the
-    Portfolio page, or imported: they move no cash), an earlier version of the app
+    Portfolio page, or imported: they move no cash — unless you then record the
+    alert's fills with the cash your brokerage shows), an earlier version of the app
     recorded part of it and this one the rest, a sync before that close changed your
     share counts (you could still trade after it), your cash was set once that day's
     trading opened (typed in, a hold settled, or a sync, even one that changed no share
@@ -85,6 +87,9 @@ After that:
     asks for the cash your brokerage shows. A balance set before that day's trading
     opens (a deposit, or a sync as a check that evening) holds nothing: the app still
     books the trades, so if you then don't make them, sync again after that close.
+    One an earlier version of the app set after the alert, before you updated, holds
+    them all the same: that version didn't note when it set it, so it may have been
+    after the open.
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
     automatically, in one go or leg by leg in any order, with the same result: cash
@@ -97,10 +102,14 @@ After that:
     now and saves it with them, or records the shares only — it never adds their net
     to that balance, and with *assume I trade each alert* on, it says auto-record
     won't book them either. So it does for the orders an earlier version of the app
-    saved, once you update: that version didn't note when your cash was set. A page
+    saved, and for a balance an earlier version set after the alert, once you update:
+    that version didn't note when your cash was set. A page
     left open while your cash changed elsewhere records nothing: reload it and check.
     One left open while a newer alert replaced its orders still records them; if it
-    can't, it says so, and you enter those fills on the Portfolio page. Record the sale before the
+    can't, it says why, and you enter those fills on the Portfolio page — those the
+    ledger doesn't already hold, when the reason is fills recorded since it loaded:
+    auto-record may have booked them (the Alerts section says so), or another tab
+    recorded them. Record the sale before the
     next run: with *assume I trade each alert* on, that run, checking an alert it books
     (one that reached you in time) and finding a buy still owed for, holds new orders until
     you settle that alert as above (recording the sale after it pays what's owed, but

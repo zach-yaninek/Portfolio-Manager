@@ -55,7 +55,7 @@ from core.calendar import (
 )
 from core.execution import fund_buys
 from core.execution.tactics import window_close
-from core.portfolio.ledger import CashChanged, LedgerChanged
+from core.portfolio.ledger import CashChanged, CashReconciled, LedgerChanged
 from core.regimes import settings_key
 
 log = logging.getLogger("pfm.jobs")
@@ -157,7 +157,8 @@ _ORDER_DETAIL = re.compile(
 
 def _text_trades(text: str | None) -> list[dict]:
     """The orders an email's text lists, as a report keeps them (a sell's
-    dollars negative; weights to the tenth of a percent the text gives).
+    dollars negative; weights to the tenth of a percent the text gives:
+    marked so, as "0.0%" reads a target under 0.05% too — _sells_all).
     The first email versions queued theirs without fills: once their
     recompute replaced the report, the text is all that says what the email
     carried."""
@@ -169,10 +170,25 @@ def _text_trades(text: str | None) -> list[dict]:
                        "dollars": -amount if side == "SELL" else amount,
                        "quantity": float(shares), "price": float(price.replace(",", "")),
                        "current_weight": float(now) / 100, "target_weight": float(target) / 100,
+                       "weights_from_text": True,
                        "pdt": ({"allowed": False, "is_day_trade": True, "reason": blocked}
                                if blocked else {"allowed": True, "is_day_trade": False,
                                                 "reason": ""})})
     return trades
+
+
+# the shares an email's text names, to the fourth decimal ("~13.2000 sh")
+_SHARES_SHOWN = 1e-4
+
+
+def _sells_all(trade: dict, held: float) -> bool:
+    """Whether a sell exits its position: its target weight is zero — but a
+    weight an email's text gave (_text_trades) reads "0.0%" under 0.05% too,
+    so then only if the shares it names cover the holding."""
+    if trade["target_weight"] > 1e-9:
+        return False
+    return not trade.get("weights_from_text") or (
+        float(trade.get("quantity") or 0.0) >= held - _SHARES_SHOWN)
 
 
 def _carried_orders(message: dict) -> list[tuple] | None:
@@ -192,12 +208,15 @@ def _closed(session: str) -> datetime:
 def alert_late(alert: dict) -> bool:
     """Whether the orders an alert put on the Execution page came too late to
     place (_run_daily judges it, and keeps it with them). Older code kept it
-    only if so, or not at all: an alert it saved reads late if its own note
-    says its orders came too late to place — older code judged that by when
-    the alert was issued, after the build, and said so — or if it was
-    computed at or after its deadline (kept to the second; one a recompute
-    then put back on the page, offered in time before, included: nothing is
-    pre-selected, but you can still tick them)."""
+    only if so, or not at all: the first run after the upgrade judges an
+    alert it saved — by when the email log says its email went out, too —
+    and keeps that (_older_records, _older_late). Until then, and for orders
+    the log says nothing of, it reads late if its own note says its orders
+    came too late to place — older code judged that by when the alert was
+    issued, after the build, and said so — or if it was computed at or after
+    its deadline (kept to the second; one a recompute then put back on the
+    page, offered in time before, included: nothing is pre-selected, but you
+    can still tick them)."""
     if "late" in alert:
         return bool(alert["late"])
     report = alert.get("report") or {}
@@ -213,8 +232,8 @@ def _emailed_late(state: dict, report: dict) -> bool | None:
     and kind went out after the deadline of the orders it named, or None if
     the log has none (older code's log kept only the last email: a later
     one took its place). Older code logged the start of the job that sent
-    it — never later than it went out — and armed auto-record if that was
-    by the close."""
+    it (bbab40b to 7f23859), or when it went out (fcb279c on) — never later
+    than that — and armed auto-record if that was by the close."""
     sent = _last_alert_email(state)
     if not (sent.get("at") and sent.get("session") == report.get("session")
             and sent.get("kind") == report.get("kind")):
@@ -228,11 +247,13 @@ def _older_late(state: dict, report: dict) -> bool:
     late to place (alert_late), did: their note says so; else whether the
     email the log has for them went out after their deadline (_emailed_late:
     older code's Recompute stamped a report anew, so its time isn't when
-    they reached you); else — the log saying nothing of it — whether they
-    were computed at or after it."""
+    they reached you) — if it may have carried them: one the log or a batch
+    says carried others (_email_carried) isn't theirs; else — the log
+    saying nothing of them — whether they were computed at or after it."""
     if any("came too late to place" in note for note in report.get("notes") or []):
         return True
-    late = _emailed_late(state, report)
+    late = (_emailed_late(state, report) if _email_carried(state, report) is not False
+            else None)
     return alert_late({"report": report}) if late is None else late
 
 
@@ -497,10 +518,21 @@ def _email_as_alert(state: dict, message: dict) -> None:
     trades = fills["trades"] if fills else _text_trades(message.get("text"))
     if not trades or (not fills and _order_set(trades) != _text_orders(message.get("text"))):
         return
-    report = {"session": session, "kind": message.get("kind"), "trades": trades, "notes": []}
-    if at := _computed_at(state, message):
+    _adopt_as_alert(state, session, message.get("kind"), trades,
+                    (fills or {}).get("ledger_version"), _computed_at(state, message))
+
+
+def _adopt_as_alert(state: dict, session: str, kind: str | None, trades: list[dict],
+                    ledger_version: int | None, at: datetime | None) -> None:
+    """Make the orders an alert email carried in its window, though no saved
+    signal carries them, the alert on the page: "sent", offered in their
+    window (shown_in_time) — kept until recorded or replaced by a newer
+    alert, as this version keeps its own. ``at``: when they were computed,
+    if anything says."""
+    report = {"session": session, "kind": kind, "trades": trades, "notes": []}
+    if at is not None:
         report["generated_at"] = _iso(at)
-    state["last_alert"] = {"report": report, "ledger_version": (fills or {}).get("ledger_version"),
+    state["last_alert"] = {"report": report, "ledger_version": ledger_version,
                            "email": "sent", "id": None, "judged": True, "late": False}
     shown = state.get("shown_in_time") or {}
     if shown.get("session") == session and _as_kept(trades) not in shown["orders"]:
@@ -639,18 +671,21 @@ def _unfunded(services: Services, message: dict) -> str | None:
     (fills["cash"]: the cash less what's owed), and their buys now need more
     than it plus the proceeds of their sells that will execute — the rule
     that sized them (fund_buys) — by more than the smallest order the app
-    sends (min_trade_dollars: sized now, they'd differ by less than any
-    order it sends; or half a cent an order, rounding, if that's more). A
-    deposit, a few dollars' drift (a fee, the fills' true prices), or a drop
-    their sells still cover leaves them fundable: they go as computed (the
-    next decision sizes from the cash then). One queued before the snapshot
-    is checked against the cash now — the first email versions' carries no
-    fills: by the orders its text lists (_text_orders)."""
+    sends, to the cent (min_trade_dollars: sized now, they'd differ by less
+    than any order it sends; or half a cent an order, rounding, if that's
+    more). A deposit, a few dollars' drift (a fee, the fills' true prices),
+    or a drop their sells still cover leaves them fundable: they go as
+    computed (the next decision sizes from the cash then). One queued before
+    the snapshot is checked against the cash now — the first email versions'
+    carries no fills: by the orders its text lists (_text_trades: a sell it
+    marks BLOCKED won't execute)."""
     fills = message.get("fills")
     if fills:
         trades = fills.get("trades") or []
     elif _priority(message) == 3 and (listed := _text_orders(message.get("text"))):
-        trades, fills = [{"symbol": s, "side": side, "dollars": d} for s, side, d in listed], {}
+        trades, fills = _text_trades(message.get("text")), {}     # its sells' BLOCKED marks
+        if _order_set(trades) != listed:                          # ...if every line reads so
+            trades = [{"symbol": s, "side": side, "dollars": d} for s, side, d in listed]
     else:
         return None
     need = sum(float(t["dollars"]) for t in trades if t["side"] == "buy")
@@ -665,8 +700,8 @@ def _unfunded(services: Services, message: dict) -> str | None:
     proceeds = sum(abs(float(t["dollars"])) for t in trades if t["side"] == "sell"
                    and (t.get("pdt") or {}).get("allowed", True))
     allowance = max(float(services.cfg.min_trade_dollars), _FUNDING_SLACK * len(trades))
-    if need <= max(cash + proceeds, 0.0) + allowance:
-        return None
+    if round(need - max(cash + proceeds, 0.0), 2) <= allowance:    # in cents: exactly $10
+        return None                                                # short is $10 short
     return (f"its buys (${need:,.2f}) need more than the cash, less what's owed (${cash:,.2f})"
             + (f", plus its sells (${proceeds:,.2f})" if proceeds else ""))
 
@@ -806,10 +841,10 @@ def _email_carried(state: dict, report: dict) -> bool | None:
     session carried its orders, where something says: the orders this
     version logs with it (_deliver: for its session and kind), else the
     batch auto-record is armed with for that session — older code armed it
-    with the email's orders on delivery (7f23859 on, with a ledger version:
-    the same orders say yes), or the first email versions with the orders
-    they computed last, email or not (without one, as 1fd8331's: only other
-    orders say anything — no). None: nothing says."""
+    with the email's orders on delivery (_armed_on_delivery: the same orders
+    say yes), or the first email versions with the orders they computed
+    last, email or not (only other orders say anything — no). None: nothing
+    says."""
     sent = _last_alert_email(state)
     orders = _order_set(report.get("trades"))
     if (sent.get("orders") is not None and sent.get("session") == report.get("session")
@@ -820,7 +855,28 @@ def _email_carried(state: dict, report: dict) -> bool | None:
         return None
     if _order_set(armed[0]["trades"]) != orders:
         return False
-    return True if armed[0].get("ledger_version") is not None else None
+    return True if _armed_on_delivery(state, armed[0]) else None
+
+
+def _armed_on_delivery(state: dict, batch: dict) -> bool:
+    """Whether auto-record was armed with ``batch`` as an alert email went
+    out, with the orders it carried: one with a ledger version was (7f23859
+    on armed only on delivery, as this version does), and one of 1fd8331's
+    fills, without one — but the first email versions armed every actionable
+    report they computed, email or not. A batch without a version was armed
+    on delivery (1fd8331's fills, by any code; or this version's, from an
+    email's text: _arm_carried) if the latest report, saved before ledger
+    versions (none with it: by the first email versions or 1fd8331) for its
+    session and actionable, carries other orders: theirs would carry the
+    batch's (a later version's recompute says nothing of it)."""
+    if batch.get("ledger_version") is not None:
+        return True
+    report = state.get("last_report") or {}
+    return bool((state.get("last_report_meta") or {}).get("ledger_version") is None
+                and state.get("last_report_ledger_version") is None
+                and report.get("session") == batch["alert_session"]
+                and report.get("kind") in ("rebalance", "urgent") and report.get("trades")
+                and _order_set(report["trades"]) != _order_set(batch["trades"]))
 
 
 def _saved_status(state: dict, key: str) -> str | None:
@@ -829,12 +885,13 @@ def _saved_status(state: dict, key: str) -> str | None:
     a status (bbab40b to 4fc071a kept none) is "queued" while an email in the
     retry queue carries its orders (_carries). Else, if the last trade alert
     that went out was for its session and kind: "sent" if it carried its
-    orders, None if it carried others (_email_carried); nothing saying
-    which, "sent" if it went out in the job that built them (that code
-    stamped both with its job's start — but the first email versions'
-    Recompute retried the queue first, in its own job: orders it found
-    then read so too, whatever that email carried), else "unconfirmed" — an
-    alert for the session went out, carrying these orders or others. A
+    orders, "recomputed" if it carried others (_email_carried: these were
+    computed after it, as a recompute here says of its own); nothing saying
+    which, "sent" if it went out in the job that built them (_by_its_time —
+    but the first email versions' Recompute retried the queue first, in its
+    own job: orders it found then read so too, whatever that email
+    carried), else "unconfirmed" — an alert for the session went out,
+    carrying these orders or others. A
     "sent" older code marked without a report id — by session and kind
     alone: fcb279c's, 913c8b1's on a report saved without a meta, 3fb74c6's
     and 1379039's last alert taken from such a report — is only as sure as
@@ -848,7 +905,7 @@ def _saved_status(state: dict, key: str) -> str | None:
         if meta["email"] != "sent" or meta.get("id") or meta.get("judged"):
             return meta["email"]
         if (carried := _email_carried(state, report)) is not None:
-            return "sent" if carried else None
+            return "sent" if carried else "recomputed"
         sent = _alert_logged(state, report)
         return _by_its_time(sent, report) if sent else "sent"
     pending = state.get("pending_email")
@@ -859,7 +916,7 @@ def _saved_status(state: dict, key: str) -> str | None:
     if not (sent := _alert_logged(state, report)):
         return None
     if (carried := _email_carried(state, report)) is not None:
-        return "sent" if carried else None
+        return "sent" if carried else "recomputed"
     return _by_its_time(sent, report)
 
 
@@ -874,14 +931,22 @@ def _alert_logged(state: dict, report: dict) -> dict | None:
     return None
 
 
+# how long one job of older code took from the build its report was stamped
+# with to the send it logged — bbab40b to 7f23859 logged the job's start, as
+# the build; fcb279c on, when the email went out, after the price refresh, the
+# build and SMTP — well under the catch-up tick (CATCH_UP_MINUTES): a send
+# logged later was a later tick's
+_ONE_JOB = timedelta(minutes=5)
+
+
 def _by_its_time(sent: dict, report: dict) -> str:
     """Whether an alert email older code logged for a report's session and
     kind, nothing else saying which orders it carried, carried the
-    report's: "sent" if it went out in the job that built them (older code
-    stamped both with its job's start), else "unconfirmed"."""
-    if datetime.fromisoformat(sent["at"]) == datetime.fromisoformat(report["generated_at"]):
-        return "sent"
-    return "unconfirmed"
+    report's: "sent" if it went out in the job that built them — logged at,
+    or at most a few minutes after, their build (_ONE_JOB) — else
+    "unconfirmed"."""
+    gap = datetime.fromisoformat(sent["at"]) - datetime.fromisoformat(report["generated_at"])
+    return "sent" if timedelta(0) <= gap <= _ONE_JOB else "unconfirmed"
 
 
 def _older_records(state: dict) -> None:
@@ -889,26 +954,33 @@ def _older_records(state: dict) -> None:
     shape, before a recompute replaces it or the retry queue's outcome lands
     on it. A "sent" older code marked without a report id is judged once,
     while the log and the batch say what they do (_saved_status), and kept
-    so (judged). Older code saved no last alert (bbab40b to 4fc071a): the
-    latest report, if its trade alert went out, may have — an alert email
-    for its session went out, carrying it or others ("unconfirmed": never
-    pre-selected) — or still waits in the retry queue, is that alert — kept
-    as this version keeps its own, so a recompute that finds other orders
-    leaves its orders on the page — and its signal's status is saved as the
-    alert's: once the batch that said it goes, they still read alike. Its
-    orders put back by a recompute,
+    so (judged). An email older code sent after its Recompute replaced the
+    orders it carried (cash added) left them on no saved signal: the batch
+    it armed on delivery holds them, and if the log says it went out in
+    their window, they're the alert, "sent" (_delivered_alert), as when this
+    version sends one older code queued. Older code saved no last alert
+    (bbab40b to 4fc071a): the latest report, if its trade alert went out,
+    may have — an alert email for its session went out, carrying it or
+    others ("unconfirmed": never pre-selected) — or still waits in the retry
+    queue, is that alert — kept as this version keeps its own, so a
+    recompute that finds other orders leaves its orders on the page — and
+    its signal's status is saved as the alert's: once the batch that said
+    it goes, they still read alike. Its orders put back by a recompute,
     saved as not emailed by code before 214cc1f, take the alert's email and
     id (_put_back). And whether orders older code saved came too late to
     place is judged once, while its email log says when their email went
     out (_older_late), and kept with the alert: orders whose email went out
     after the window they name aren't auto-record's to book — this version
-    arms none such — so the batch older code armed with them goes, the
-    last alert's, or those of the latest report older code saved (no email
-    status) though it isn't that alert."""
+    arms none such — so the batch older code armed with them goes: the last
+    alert's (older code's: this version's own alerts armed none that came
+    too late), or those of the latest report older code saved (no email
+    status) though it isn't that alert — and the batch it armed as that
+    email went out, whatever its orders (_armed_on_delivery)."""
     for key in ("last_alert", "last_report_meta"):
         meta = state.get(key)
         if meta and meta.get("email") == "sent" and not (meta.get("id") or meta.get("judged")):
             meta.update(email=_saved_status(state, key), judged=True)
+    _delivered_alert(state)
     report = state.get("last_report")
     if (not state.get("last_alert") and report and report.get("trades")
             and report.get("kind") in ("rebalance", "urgent")
@@ -923,21 +995,69 @@ def _older_records(state: dict) -> None:
         state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"))
     alert = state.get("last_alert")
     older = report if report and "email" not in (state.get("last_report_meta") or {}) else None
-    for record in (alert, {"report": older} if older else None):
+    for record in (alert if alert and not alert.get("id") else None,
+                   {"report": older} if older else None):
         saved = (record or {}).get("report") or {}
         if not saved.get("trades"):
             continue
         late = record["late"] if "late" in record else _older_late(state, saved)
         record["late"] = late          # (on the last alert: judged once, while the log says)
-        if not late:
+        if late:
+            _drop_batches(state, saved["session"], _order_set(saved["trades"]))
+    sent = _last_alert_email(state)
+    if sent.get("at") and sent.get("session") and datetime.fromisoformat(
+            sent["at"]) > alert_deadline(sent["session"], sent.get("kind")):
+        _drop_batches(state, sent["session"])
+
+
+def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None) -> None:
+    """Drop the batches armed for ``session`` with these ``orders``
+    (_order_set) — or, none given, those armed as its alert email went out
+    (_armed_on_delivery): their orders came too late to place
+    (_older_records)."""
+    kept = [b for b in _batches(state)
+            if not (b["alert_session"] == session
+                    and (_order_set(b["trades"]) == orders if orders is not None
+                         else _armed_on_delivery(state, b)))]
+    if len(kept) < len(_batches(state)):
+        log.warning("dropping the auto-record batch older code armed for the %s alert: "
+                    "its orders came too late to place", session)
+        _keep_batches(state, kept)
+
+
+def _delivered_alert(state: dict) -> None:
+    """The orders of the last alert email that went out, in their window (as
+    the log says: _emailed_late), are the alert on the page if no saved
+    signal carries them, and the batch auto-record was armed with as it went
+    out holds them (_armed_on_delivery): older code sent it after its
+    Recompute, cash added, replaced the report — and, from fcb279c, the
+    last alert — it carried, and kept no record of them but that batch (the
+    log's orders, where this version or bc245b5 on logged them, agreeing).
+    Not over a newer alert, nor one issued for the session (ISSUED, as
+    judged): a saved signal of older code's, with other orders, is a
+    recompute's."""
+    sent = _last_alert_email(state)
+    session, kind = sent.get("session"), sent.get("kind")
+    if not (session and sent.get("at")) or datetime.fromisoformat(
+            sent["at"]) > alert_deadline(session, kind):
+        return
+    issued = (state.get("last_alert") or {}).get("report") or {}
+    if issued.get("session", "") > session or (
+            issued.get("session") == session and _saved_status(state, "last_alert") in ISSUED):
+        return
+    logged = sent.get("orders")
+    for batch in _batches(state):
+        orders = _order_set(batch["trades"])
+        if (batch["alert_session"] != session or not _armed_on_delivery(state, batch)
+                or (logged is not None and sorted(tuple(o) for o in logged) != orders)):
             continue
-        session, orders = saved["session"], _order_set(saved["trades"])
-        kept = [b for b in _batches(state)
-                if not (b["alert_session"] == session and _order_set(b["trades"]) == orders)]
-        if len(kept) < len(_batches(state)):
-            log.warning("dropping the auto-record batch older code armed for the %s alert: "
-                        "its orders came too late to place", session)
-            _keep_batches(state, kept)
+        if not any(r.get("session") == session and _order_set(r.get("trades")) == orders
+                   for r in (issued, state.get("last_report") or {})):
+            log.warning("the %s alert's email carried orders no saved signal did (an earlier "
+                        "version's recompute replaced them): they're the alert", session)
+            _adopt_as_alert(state, session, kind, batch["trades"], batch.get("ledger_version"),
+                            _computed_at(state, batch))
+        return
 
 
 def armed_with(state: dict, session: str, trades) -> bool:
@@ -1054,11 +1174,21 @@ def _flush_pending_email(services: Services, state: dict, clock,
     orders are still yours to place, and fundable (_obsolete), and until
     their deadline (alert_deadline: one queued by older code says the
     close), on the running job clock: both checked here, and by _deliver
-    again immediately before SMTP."""
+    again immediately before SMTP. A check that can't be made here (a
+    ledger read failing) is a send that failed: counted on it, which waits
+    in the queue to its deadline, and the run goes on."""
     pending = state.get("pending_email")
     if not pending:
         return
-    if stale := _obsolete(services, state, pending):
+    try:
+        stale = _obsolete(services, state, pending)
+    except Exception as exc:  # noqa: BLE001 — whatever stops the check, as in _deliver
+        log.warning("couldn't check %r before retrying it, will retry: %s",
+                    pending["subject"], exc)
+        pending["error"] = str(exc)
+        pending["attempts"] = int(pending.get("attempts", 0)) + 1
+        stale, may_send = None, False
+    if stale:
         # you acted on these orders, or their buys don't fit the cash:
         # withdrawn, unsent and unarmed, paused or not — first, so one found
         # late says so (as the page has since), not that it expired. Like
@@ -1282,8 +1412,9 @@ def recorded_key(alert: str) -> str:
     """The ledger setting Record as executed writes — in the fills' own
     transaction — for the alert whose orders it recorded: whichever legs you
     ticked were made, the rest weren't, so auto-record leaves that alert be
-    (if nothing else changed the ledger first: _recorded). It doesn't settle
-    a hold: fills entered otherwise moved no cash."""
+    (if nothing else changed the ledger first, or a record with your
+    brokerage's cash came after it: _recorded). It doesn't settle a hold:
+    fills entered otherwise moved no cash."""
     return f"alert_recorded:{alert}"
 
 
@@ -1718,10 +1849,21 @@ _RECORDED_OLDER = ("its fills were recorded partly by an earlier version of this
                    "records can't vouch for the cash, so the cash may be off")
 _RECORDED_NO_CASH = "its fills were recorded without moving cash, so the cash may be off"
 # ...and of one your brokerage's cash was set since, once its trades could be
-# made (held_for_cash): booking them by their net could count them twice
+# made (held_for_cash): booking them by their net could count them twice — or
+# set since by an earlier version that noted no time for it: it may have been
 _CASH_SET_SINCE = ("your cash was set after its trading day opened (typed in, a hold "
                    "settled or a brokerage sync), so it may already include its trades: "
                    "booking them would add their net to it again")
+_CASH_MAYBE_SET_SINCE = ("your cash was set after the alert by an earlier version of this "
+                         "app, which didn't note when, so it may already include its "
+                         "trades: booking them would add their net to it again")
+
+
+def _cash_set_since(ledger) -> str:
+    """Why auto-record holds a batch for your cash set since it
+    (held_for_cash): set after its trading day opened, or by an earlier
+    version that noted no time (cash_set_at None)."""
+    return _CASH_SET_SINCE if ledger.cash_set_at() is not None else _CASH_MAYBE_SET_SINCE
 
 
 def _recorded_short(owed: float) -> str:
@@ -1800,7 +1942,7 @@ def _fate(services: Services, state: dict, batch: dict,
         return "unknown", _unknown_why(services, batch, since)
     # your brokerage's cash set once its trades could be made: it may hold them
     if held_for_cash(services.ledger, batch["alert_session"], batch.get("cash_version")):
-        return "unknown", _CASH_SET_SINCE
+        return "unknown", _cash_set_since(services.ledger)
     fill_day = pd.Timestamp(next_trading_day(date.fromisoformat(batch["alert_session"])))
     day = fill_day.date().isoformat()
     closes = services.close_prices()
@@ -1883,6 +2025,13 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     # booking's transaction checks these too
     watched = {key: services.ledger.get_setting(key)
                for key in ("holdings_confirmations", recorded_key(alert))}
+    # ...and the cash set: your brokerage's cash set once its trades could be
+    # made holds the batch (_fate), and so does one landing while this plans —
+    # the transaction refuses to move a balance set since the alert's revision
+    # (CashReconciled), or, for a batch older code armed without one, since now
+    revision = pending.get("cash_version")
+    if revision in (None, UNKNOWN_CASH_VERSION):
+        revision = services.ledger.cash_set_version()
     fate, detail = _fate(services, state, pending, session)
     if fate == "waiting":
         return outcome(waiting=detail)
@@ -1898,7 +2047,7 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
         for t in sells:
             price = float(px[t["symbol"]])
             have = float(held.get(t["symbol"], 0.0))
-            qty = have if t["target_weight"] <= 1e-9 else min(abs(t["dollars"]) / price, have)
+            qty = have if _sells_all(t, have) else min(abs(t["dollars"]) / price, have)
             if qty <= 1e-9:
                 continue
             rows.append((t["symbol"], "sell", qty, price, day))
@@ -1911,17 +2060,21 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
             delta -= b["dollars"]
         # ...and book it all in one transaction that first re-checks the ledger:
         # a fill entered by hand meanwhile makes it stand down (not book twice);
-        # cash edited (or what's owed settled) meanwhile makes it re-plan the
-        # buys it can afford
+        # your cash set meanwhile holds it, as one set before (a new balance
+        # re-plans first: the set is checked after the cash); the cash moved
+        # otherwise would make it re-plan the buys it can afford
         try:
             services.ledger.record_trades(
                 rows, source="auto", cash_delta=delta, expected_version=seen,
                 expected_cash=cash, expected_owed=owed, expected_settings=watched,
+                cash_not_set_since=revision, fills_from=fills_from(alert),
                 settings={_booked_key(alert): json.dumps(
                     {"version": seen + len(rows), "count": len(rows), "day": day})})
             break
         except CashChanged:
             continue
+        except CashReconciled:
+            return outcome(skipped=_cash_set_since(services.ledger))
         except LedgerChanged:
             # something landed while this planned: what it was decides, as above
             return known() or outcome(skipped=_unknown_why(services, pending))
@@ -1939,8 +2092,11 @@ def _book_fills(services: Services, state: dict, pending: dict, session: str,
     info = {"alert_session": alert, "fill_session": day, "count": len(rows)}
     if funding["scale"] < 0.9999:
         info["buys_scaled"] = funding["scale"]
-        if not funded:          # none was: the budget left nothing for them
+        if not funded:          # none was: the budget left nothing for them...
             info["buys_unbooked"] = True
+            if funding["scale"] > 0:    # ...or too little for any, once shared out, to
+                info["budget"] = funding["cash"]        # make the smallest order it books
+                info["smallest_order"] = float(services.cfg.min_trade_dollars)
         if owed >= 0.005:       # what was owed came off the cash the buys had
             info["owed"] = round(owed, 2)
     state["last_auto_record"] = info
@@ -1953,11 +2109,21 @@ def _auto_record_note(info: dict) -> str | None:
     alert = info["alert_session"]
     if info.get("count") or info.get("buys_unbooked"):
         less = f", less the ${info['owed']:,.2f} owed," if info.get("owed") else ""
-        scaled = ("" if "buys_scaled" not in info  # (a scale of 0 is scaled too)
-                  else f" (its buys not booked: the cash{less} and the sell proceeds at those "
-                       "prices fund none of them)" if info.get("buys_unbooked")
-                  else f" (buys trimmed to {info['buys_scaled']:.1%} to fit the cash{less} and "
-                       "sell proceeds at those prices)")
+        # booking none of its buys, the trades it booked are its sells
+        funds = (" and the sell proceeds at those prices fund" if info.get("count")
+                 else " funds")
+        if "buys_scaled" not in info:              # (a scale of 0 is scaled too)
+            scaled = ""
+        elif info.get("budget"):
+            scaled = (f" (its buys not booked: the cash{less}{funds} only "
+                      f"${info['budget']:,.2f} of them, under the "
+                      f"${info['smallest_order']:,.2f} smallest order for each once shared "
+                      "out; it stays in cash)")
+        elif info.get("buys_unbooked"):
+            scaled = f" (its buys not booked: the cash{less}{funds} none of them)"
+        else:
+            scaled = (f" (buys trimmed to {info['buys_scaled']:.1%} to fit the cash{less} and "
+                      "sell proceeds at those prices)")
         return (f"Auto-recorded {info['count']} trades from the {alert} alert at "
                 f"{info['fill_session']} closing prices{scaled}. If you traded differently, "
                 "fix it with Sync with brokerage (shares and cash), or with a Robinhood "
@@ -2147,6 +2313,11 @@ def auto_record_log(services: Services, state: dict, held: dict | None) -> list[
     return [o for o in map(now, done) if o is not None]
 
 
+def _waits_for(alert: str, waiting: str) -> str:
+    """Why the run decided nothing: a batch auto-record waits to book."""
+    return f"the decision waits for auto-record to book the {alert} alert's fills ({waiting})"
+
+
 def standing(services: Services, state: dict) -> dict:
     """What the page and `pfm status` show that you can change between runs,
     as it stands now (read only): the holds still open — one you settled is
@@ -2155,13 +2326,17 @@ def standing(services: Services, state: dict) -> dict:
     (held_back); the last
     error — not one saying the decision waits for auto-record once nothing
     waits for it (switched off, or the alert's fills recorded or synced
-    since): the next run decides; and what auto-record did with each batch,
-    or can't do now (auto_record_log)."""
+    since): the next run decides; nor once it waits for something else —
+    a refresh since (a page load) brought its close, or lifted the refusal
+    that disputed it: what it waits for now is held_back's (the scheduled
+    run books it, say); and what auto-record did with each batch, or can't
+    do now (auto_record_log)."""
     holds = open_holds(services, state)
     held = held_back(services, state)
     error = state.get("last_error")
-    if (error and error.get("what") == "auto-record"
-            and (held or {}).get("status") != "awaiting_fills"):
+    if error and error.get("what") == "auto-record" and not (
+            (held or {}).get("status") == "awaiting_fills"
+            and error["error"].endswith(_waits_for(held["alert_session"], held["waiting"]))):
         error = None
     return {"holds": holds, "pending_email": pending_email(services, state, holds),
             "queued_email": queued_email(services, state, holds),
@@ -2252,9 +2427,7 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                 # give up and leave them to you)
                 _closing_data_overdue(
                     state, expected, clock, may_send,
-                    f"the decision waits for auto-record to book the "
-                    f"{owed['alert_session']} alert's fills ({owed['waiting']})",
-                    what="auto-record")
+                    _waits_for(owed["alert_session"], owed["waiting"]), what="auto-record")
             return owed
         attention: list[str] = []
         # what "recorded since this alert" is measured from: read before the
@@ -2408,9 +2581,16 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
     if report.actionable and not keep_issued:
         # the orders stay on the Execution page until recorded or replaced by
         # a newer alert — a quiet report the next evening doesn't erase them,
-        # and a recompute never replaces the orders an email already carried
+        # and a recompute never replaces the orders an email already carried.
+        # One that replaces the session's (not emailed) keeps the cash
+        # revision they were first offered at: a balance set since, once
+        # their trading day opened, may hold fills made from them — the
+        # session's fills, whichever of its orders (older code's: none kept)
+        first = (issued.get("cash_version")
+                 if (issued.get("report") or {}).get("session") == report.session
+                 else cash_version)
         state["last_alert"] = {"report": saved, "ledger_version": version, "email": email,
-                               "id": report_id, "cash_version": cash_version,
+                               "id": report_id, "cash_version": first,
                                # too late to place: not offered to record,
                                # email or not (paused) — the page never offered
                                # them in their window, however many recomputes

@@ -28,7 +28,7 @@ from test_jobs import (  # noqa: F401  (outbox: the fixture, used below)
 )
 
 import app.state as state_mod
-from app import jobs
+from app import jobs, main
 from app.state import load_state
 
 # every test with the state file and the outbox of its own (test_jobs.outbox)
@@ -280,19 +280,24 @@ def test_an_alert_older_code_saved_takes_your_brokerage_cash_or_shares_only(
     stake) the balance older code left may have been. Either way its fills
     don't move the cash by their net, even from the page 913c8b1 served
     (still open): the page says why, and takes the cash your brokerage
-    shows now, or records the shares only."""
+    shows now, or records the shares only. Check of 9f1861d (cash-time-2):
+    a balance saved since the upgrade — after the alert's trading day
+    opened, as this version noted — is said to have been set then, not
+    that it may have been; the balance older code left, its set untimed,
+    is said to be an earlier version's, which didn't note when."""
     svc, client = _monday_alert(monkeypatch)
     _as_older_code_left_it(svc)
     if saved_since:
         _save_cash(client, 1000.0)
     form = _form(client)
-    assert (form["alert"]["cash_set_after"], form["alert"]["cash_set_unknown"]) == (True, True)
+    assert (form["alert"]["cash_set_after"], form["alert"]["cash_set_unknown"]) == (
+        True, not saved_since)
     res = _submit(client, form, FILLS, page="913c8b1")
     before = 1000.0 if saved_since else 500.0
     assert (res.status_code, svc.ledger.cash, _positions(svc)) == (
         409, before, {"TLT": 20.0}), res.text
-    assert "may have been set after this alert" in res.json()["detail"]
-    assert "an earlier version of it saved the alert" in res.json()["detail"]
+    assert res.json()["detail"] == (main._CASH_SET_AFTER if saved_since
+                                    else main._CASH_MAYBE_SET_AFTER)
     assert svc.ledger.get_setting(jobs.recorded_key("2026-11-09")) is None
     res = _submit(client, _form(client), FILLS, cash=1000.0)     # your brokerage's, now
     assert (res.status_code, svc.ledger.cash, _positions(svc)) == (200, 1000.0, AFTER), res.text

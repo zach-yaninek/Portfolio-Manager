@@ -274,28 +274,46 @@ def test_auto_record_pays_whats_owed_from_the_sales_before_any_buy(mails):
     svc.ledger.close()
 
 
-def test_auto_record_plans_again_when_whats_owed_is_settled_while_it_plans(mails, monkeypatch):
-    """...and what's owed settled while it plans (the same $0 typed again:
-    your brokerage's cash, nothing owed) makes it plan again, as a cash edit
-    does: the whole $1,200 buy is funded now, not $510 of it with $690 left
-    idle. (Passes at 913c8b1, whose budget never read what's owed: it pins
-    the re-plan a budget that does read it needs.)"""
-    svc = _real_ledger_services(auto=True)
+@pytest.mark.parametrize("how", ["paid", "set"])
+def test_auto_record_plans_again_when_whats_owed_is_settled_while_it_plans(
+        mails, monkeypatch, how):
+    """...and what's owed settled while it plans makes it plan again: the
+    whole $1,200 buy is funded now, not $510 of it with $690 left idle.
+    (Passes at 913c8b1, whose budget never read what's owed: it pins the
+    re-plan a budget that does read it needs.) Paid by a write that moves
+    the cash, that is. Check of 9f1861d (cash-time-3): settled by the same
+    $0 typed again — your brokerage's cash, nothing owed — it's a set on
+    the fill day, which may already include the fills: the booking holds
+    the batch instead, as a set before the run would."""
+    rec = {"t": et("2026-11-06 17:00")}
+    svc = _real_ledger_services(auto=True, clock=lambda: rec["t"])
     jobs.record_as_executed(svc.ledger, [("SPY", "buy", 1.7, 700.0, "2026-11-06")],
                             cash_delta=-1_190.0)
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
     real, settled = svc.ledger.record_trades, []
 
     def you_settle_it_first(*a, **k):
         if not settled:
             settled.append(True)
-            svc.ledger.set_cash(0.0)
+            if how == "paid":       # a write that moves the cash: no set, no fill
+                real([], cash_delta=690.0)
+            else:
+                svc.ledger.set_cash(0.0)
         return real(*a, **k)
     monkeypatch.setattr(svc.ledger, "record_trades", you_settle_it_first)
-    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
-    assert settled and svc.ledger.position_quantity("SPY") == pytest.approx(1.7 + 1_200 / 700)
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert settled
     assert (svc.ledger.cash, svc.ledger.cash_owed) == pytest.approx((0.0, 0.0), abs=0.01)
+    if how == "paid":
+        assert svc.ledger.position_quantity("SPY") == pytest.approx(1.7 + 1_200 / 700)
+    else:
+        assert res["status"] == "awaiting_reconciliation"
+        (hold,) = load_state()["needs_reconciliation"]["holds"]
+        assert hold["reason"] == jobs._CASH_SET_SINCE
+        assert svc.ledger.positions().set_index("symbol")["quantity"].to_dict() == (
+            pytest.approx({"TLT": 20.0, "SPY": 1.7}))
     svc.ledger.close()
 
 
@@ -372,4 +390,50 @@ def test_auto_record_says_when_whats_owed_leaves_nothing_for_the_buys(mails):
     assert note.startswith("Auto-recorded 1 trades from the 2026-11-09 alert at 2026-11-10 "
                            "closing prices (its buys not booked: the cash, less the $1,320.00 "
                            "owed, and the sell proceeds at those prices fund none of them)."), note
+    svc.ledger.close()
+
+
+def _two_buys_emailed_monday(cash_that_evening):
+    """Monday's alert: buy SPY $250 and TLT $250, nothing to sell, emailed
+    and armed; the cash set that evening — before the orders could be
+    made, so the batch books — to ``cash_that_evening``."""
+    from fakes import TRADES
+    svc = _real_ledger_services(auto=True, clock=lambda: et("2026-11-09 18:00"))
+
+    def suggestions(cash=None):
+        out = FakeServices.suggestions(svc, cash)
+        out.update(action="rebalance", trades=[
+            dict(TRADES[1], dollars=250.0, quantity=250 / 700, price=700.0),
+            dict(TRADES[1], symbol="TLT", dollars=250.0, quantity=250 / 80, price=80.0)])
+        return out
+    svc.suggestions = suggestions
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["kind"] == "rebalance"
+    assert load_state()["pending_fills"]["alert_session"] == "2026-11-09"
+    svc.ledger.set_cash(cash_that_evening)
+    svc.pos = 6
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    st = load_state()
+    (note,) = [n for n in st["last_report"]["notes"] if n.startswith("Auto-recorded")]
+    return svc, st["last_auto_record"], note
+
+
+@pytest.mark.parametrize("cash, says", [
+    (15.0, ("the cash funds only $15.00 of them, under the $10.00 smallest order for each "
+            "once shared out; it stays in cash")),
+    (0.0, "the cash funds none of them")], ids=["$15", "$0"])
+def test_auto_record_says_why_it_booked_none_of_the_buys(mails, cash, says):
+    """Check of 1e1362b (D46-3): two $250 buys, the cash set to $15 that
+    evening — the booking scales them to $7.50 each, under the $10 smallest
+    order it books, and books neither; the note said "the cash and the sell
+    proceeds at those prices fund none of them": the $15 funds some of each,
+    too little to book, and there were no sells. It says what is so: how
+    much the cash funds, under the smallest order once shared out, and that
+    it stays in cash — or, with $0, that the cash funds none of them; the
+    sells' proceeds only when there were sells."""
+    svc, info, note = _two_buys_emailed_monday(cash)
+    assert (info["count"], info.get("buys_unbooked")) == (0, True)
+    assert svc.ledger.position_quantity("SPY") == 0.0
+    assert svc.ledger.cash == pytest.approx(cash)
+    assert note.startswith("Auto-recorded 0 trades from the 2026-11-09 alert at 2026-11-10 "
+                           f"closing prices (its buys not booked: {says})."), note
     svc.ledger.close()

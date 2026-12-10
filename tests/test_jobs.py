@@ -674,29 +674,49 @@ def test_a_recompute_never_relabels_the_issued_alert(outbox, monkeypatch):
     assert st["last_report_meta"]["email"] == "recomputed"
 
 
-def test_auto_record_replans_when_cash_moves_before_the_write(outbox, monkeypatch):
+@pytest.mark.parametrize("how", ["moved", "set"])
+def test_auto_record_replans_when_cash_moves_before_the_write(outbox, monkeypatch, how):
     """Review round 5 (P1): cash lowered from $400 to $100 between the plan
-    and the write still booked the full $400 buy and floored cash to $0."""
+    and the write still booked the full $400 buy and floored cash to $0.
+    Moved, it re-plans the buy from the $100. Check of 9f1861d (cash-time-3):
+    *set* — your brokerage's balance typed in, the app's only write that
+    moves the cash without recording a fill (one that does makes it stand
+    down) — on the fill day, it may already include the fills, so the
+    booking holds the batch instead, as a set before the run would, and
+    books nothing against either balance."""
     import fakes
-    svc = _real_ledger_services(auto=True)
+    rec = {"t": et("2026-11-09 12:00")}
+    svc = _real_ledger_services(auto=True, clock=lambda: rec["t"])
     svc.ledger.set_cash(400.0)
     only_buy = [dict(fakes.TRADES[1], dollars=400.0)]
     monkeypatch.setattr(svc, "suggestions", lambda cash=None: {
         **FakeServices.suggestions(svc), "trades": [dict(t, actionable=True) for t in only_buy]})
     jobs.run_daily(svc, now=et("2026-11-09 16:40"))
     svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
     real = svc.ledger.record_trades
     moved = {"done": False}
 
     def cash_moves_first(*a, **k):
         if not moved["done"]:
             moved["done"] = True
-            svc.ledger.set_cash(100.0)
+            if how == "moved":      # a write that moves it, no set, no fill
+                real([], cash_delta=-300.0)
+            else:
+                svc.ledger.set_cash(100.0)
         return real(*a, **k)
     monkeypatch.setattr(svc.ledger, "record_trades", cash_moves_first)
-    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
-    assert svc.ledger.position_quantity("SPY") == pytest.approx(100.0 / 700.0)
-    assert svc.ledger.cash == pytest.approx(0.0, abs=0.01)
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert moved["done"]
+    if how == "moved":
+        assert svc.ledger.position_quantity("SPY") == pytest.approx(100.0 / 700.0)
+        assert svc.ledger.cash == pytest.approx(0.0, abs=0.01)
+    else:
+        assert res["status"] == "awaiting_reconciliation"
+        (hold,) = load_state()["needs_reconciliation"]["holds"]
+        assert hold["reason"] == jobs._CASH_SET_SINCE
+        assert svc.ledger.position_quantity("SPY") == 0.0
+        assert svc.ledger.cash == pytest.approx(100.0)
     svc.ledger.close()
 
 

@@ -160,8 +160,9 @@ class ExecutedIn(BaseModel):
     executed_at: str | None = None
     adjust_cash: bool = True
     # the cash your brokerage shows now, the fills in it: set with them
-    # instead of moving the cash by their net (a balance set after the
-    # alert may already include them, so moving it is refused then)
+    # instead of moving the cash by their net (a balance set once the
+    # alert's trading day opened may already include them, so moving it is
+    # refused then)
     cash: float | None = Field(default=None, ge=0)
     # the ledger version the form was filled against: a stale tab, a double
     # click or a retried request then can't book the same fills twice
@@ -171,7 +172,8 @@ class ExecutedIn(BaseModel):
     expected_cash_version: int | None = None
     # the alert whose orders these are: its trades are then settled (the
     # legs recorded were made, the rest weren't) — if nothing else changed
-    # the ledger since the alert, moving no cash (jobs._recorded)
+    # the ledger since the alert, moving no cash, or a record of them with
+    # your brokerage's cash came after it (jobs._recorded)
     alert_session: str | None = None
     # ...and the cash revision its orders were computed at, as the page
     # loaded it (/api/signals/latest): for an alert the state no longer
@@ -334,13 +336,13 @@ def suggestions(cash: float | None = Query(None, ge=0)):
 _CASH_SET_AFTER = ("nothing was recorded: your cash was set after this alert's trading day "
                    "opened, so it may already include these fills: record them with the cash "
                    "your brokerage shows now, or as shares only (your cash as it is)")
-# ...or may have been: no cash revision is kept for the alert — an earlier
-# version of the app saved it, or the state no longer holds it and the page
-# didn't say (jobs.alert_cash_version) — or no time for the set
-_CASH_MAYBE_SET_AFTER = ("nothing was recorded: your cash may have been set after this alert "
-                         "was computed, once its fills could be made — the app has no record "
-                         "of which came first (an earlier version of it saved the alert or "
-                         "set your cash) — so it may already include these fills: record "
+# ...or may have been: an earlier version of the app set it and noted no time
+# (Ledger.cash_set_at) — after the alert's revision, or with none kept for the
+# alert (jobs.alert_cash_version: an earlier version saved it, or the state no
+# longer holds it and the page didn't say)
+_CASH_MAYBE_SET_AFTER = ("nothing was recorded: your cash may have been set after this alert's "
+                         "trading day opened — an earlier version of the app set it, and "
+                         "didn't note when — so it may already include these fills: record "
                          "them with the cash your brokerage shows now, or as shares only "
                          "(your cash as it is)")
 
@@ -350,8 +352,9 @@ def record_executed(body: ExecutedIn):
     """Record fills of suggested trades in one go (sells first so FIFO and the
     open-position check see the right state) and move cash accordingly — or
     set it to the cash your brokerage shows now (``cash``), the fills in it:
-    a balance set after the alert (a cash edit, a hold settled, a sync with
-    cash) may already include them, so it isn't moved by their net then."""
+    a balance set once the alert's trading day opened (a cash edit, a hold
+    settled, a sync with cash) may already include them, so it isn't moved
+    by their net then."""
     if body.cash is not None and not body.adjust_cash:
         raise HTTPException(422, "nothing was recorded: record the fills with the cash your "
                                  "brokerage shows, or as shares only, not both")
@@ -372,9 +375,9 @@ def record_executed(body: ExecutedIn):
             alert=body.alert_session, cash_delta=delta, cash=body.cash,
             expected_version=body.expected_version,
             expected_cash_version=body.expected_cash_version, alert_cash_version=alert_cash)
-    except CashReconciled as exc:
-        raise HTTPException(409, _CASH_MAYBE_SET_AFTER if alert_cash == UNKNOWN_CASH_VERSION
-                            else _CASH_SET_AFTER) from exc
+    except CashReconciled as exc:     # (set after the open, or no time noted for it)
+        raise HTTPException(409, _CASH_SET_AFTER if exc.set_at is not None
+                            else _CASH_MAYBE_SET_AFTER) from exc
     except LedgerChanged as exc:      # cash too (CashChanged): it moved as this ran
         raise HTTPException(409, f"nothing was recorded: {exc}") from exc
     except ValueError as exc:
@@ -614,11 +617,12 @@ def latest_signal():
                            # your brokerage's cash set since it was computed,
                            # once its fills could be made, may already include
                            # them: they're recorded with the cash it shows now,
-                           # or as shares only — as for an alert older code
-                           # saved: it didn't note when (cash_set_unknown)
+                           # or as shares only — as when an earlier version set
+                           # it and noted no time: it may have been
+                           # (cash_set_unknown)
                            "cash_set_after": cash_set_after(services.ledger, session,
                                                             alert_cash),
-                           "cash_set_unknown": alert_cash == UNKNOWN_CASH_VERSION}
+                           "cash_set_unknown": services.ledger.cash_set_at() is None}
     # what a fill form is filled against (Record as executed sends them back),
     # and the cash it shows beside them
     report["ledger_version"] = current
