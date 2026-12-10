@@ -211,12 +211,14 @@ def alert_late(alert: dict) -> bool:
     only if so, or not at all: the first run after the upgrade judges an
     alert it saved — by when the email log says its email went out, too —
     and keeps that (_older_records, _older_late). Until then, and for orders
-    the log says nothing of, it reads late if its own note says its orders
+    the log says nothing of (nor older code's list of the orders it offered
+    in their window), it reads late if its own note says its orders
     came too late to place — older code judged that by when the alert was
     issued, after the build, and said so — or if it was computed at or after
     its deadline (kept to the second; one a recompute then put back on the
-    page, offered in time before, included: nothing is pre-selected, but you
-    can still tick them)."""
+    page, offered in time before, included — before 7502033, older code kept
+    no list of those: nothing is pre-selected, but you can still tick
+    them)."""
     if "late" in alert:
         return bool(alert["late"])
     report = alert.get("report") or {}
@@ -249,12 +251,22 @@ def _older_late(state: dict, report: dict) -> bool:
     older code's Recompute stamped a report anew, so its time isn't when
     they reached you) — if it may have carried them: one the log or a batch
     says carried others (_email_carried) isn't theirs; else — the log
-    saying nothing of them — whether they were computed at or after it."""
+    saying nothing of them — not if older code kept them as offered on the
+    page in their window (7502033 on kept which: shown_in_time; it flagged
+    only orders that came too late, so a recompute of its after the window,
+    back to such orders, put back orders you could place, unflagged), else
+    whether they were computed at or after it."""
     if any("came too late to place" in note for note in report.get("notes") or []):
         return True
     late = (_emailed_late(state, report) if _email_carried(state, report) is not False
             else None)
-    return alert_late({"report": report}) if late is None else late
+    if late is not None:
+        return late
+    shown = state.get("shown_in_time") or {}
+    if shown.get("session") == report.get("session") and _as_kept(
+            report.get("trades")) in shown.get("orders", []):
+        return False
+    return alert_late({"report": report})
 
 
 def _shown_in_time(state: dict, session: str) -> list[list]:
@@ -897,8 +909,12 @@ def _saved_status(state: dict, key: str) -> str | None:
     and 1379039's last alert taken from such a report — is only as sure as
     that: what the log and the batch say of it, as of one saved with none,
     or "sent" if they say nothing (no alert email logged for its session
-    and kind). This version's own records carry a report id, or were judged
-    here (_older_records)."""
+    and kind) — but fcb279c's, nothing else saying, "unconfirmed" whenever
+    its email went out (_kept_by_fcb279c): it logged its own after the
+    price refresh, the build and SMTP, and the one its Recompute retried
+    from the queue at its start in the second it stamped the rebuild with.
+    This version's own records carry a report id, or were judged here
+    (_older_records)."""
     meta = state.get(key) or {}
     report = (state.get("last_report") if key == "last_report_meta" else meta.get("report")) or {}
     if meta.get("email") is not None:
@@ -906,8 +922,9 @@ def _saved_status(state: dict, key: str) -> str | None:
             return meta["email"]
         if (carried := _email_carried(state, report)) is not None:
             return "sent" if carried else "recomputed"
-        sent = _alert_logged(state, report)
-        return _by_its_time(sent, report) if sent else "sent"
+        if not (sent := _alert_logged(state, report)):
+            return "sent"
+        return "unconfirmed" if _kept_by_fcb279c(state, key) else _by_its_time(sent, report)
     pending = state.get("pending_email")
     if pending and _carries(state, key, pending):
         return "queued"          # (one a recompute here saved before this read it so)
@@ -931,6 +948,20 @@ def _alert_logged(state: dict, report: dict) -> dict | None:
     return None
 
 
+def _kept_by_fcb279c(state: dict, key: str) -> bool:
+    """Whether the signal at ``key`` is as fcb279c saved it: the one version
+    that kept a last alert without a report id (later versions write the
+    key, if only as None), or the latest report's meta it kept beside it,
+    {"ledger_version", "email"} (2a3a7fd's, saved so as it took a report
+    the first versions left as the alert, is beside a last alert with the
+    key)."""
+    meta = state.get(key) or {}
+    if "id" in meta:
+        return False
+    return key == "last_alert" or (
+        "ledger_version" in meta and "id" not in (state.get("last_alert") or {}))
+
+
 def _by_its_time(sent: dict, report: dict) -> str:
     """Whether an alert email older code logged for a report's session and
     kind, nothing else saying which orders it carried, carried the
@@ -939,7 +970,8 @@ def _by_its_time(sent: dict, report: dict) -> str:
     the time they stamped its report with — else "unconfirmed". fcb279c
     on logged when the email went out, after the build, and a tick that
     sent a queued email minutes after their Recompute logged it the same
-    way: nothing they kept tells which job a send logged later was."""
+    way: nothing they kept tells which job a send logged later was (nor
+    fcb279c's, in that second: _saved_status)."""
     if datetime.fromisoformat(sent["at"]) == datetime.fromisoformat(report["generated_at"]):
         return "sent"
     return "unconfirmed"

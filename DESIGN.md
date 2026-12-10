@@ -938,8 +938,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   that built them — logged at their build's own second: bbab40b to 7f23859 logged
   the job's start, the time they stamped its report with —
   read as sent (but the first email versions' Recompute retried the queue first, in
-  its own job, so orders it found then read as that email's, whatever it carried),
-  and orders whose email is logged at any other time as
+  its own job, so orders it found then read as that email's, whatever it carried;
+  7f23859's did too, but armed auto-record as it went out: that batch says what it
+  carried), and orders whose email is logged at any other time as
   "an alert email for this session went out", not saying with which orders
   (unconfirmed: kept as the alert all the same — auto-record may book them, and the
   page is where they're recorded from — like a sent one through a recompute here
@@ -956,13 +957,14 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   built — so a retried alert of 7f23859's that bc245b5 or 2a3a7fd read as sent
   reads unconfirmed if this version first runs after the close that took its batch,
   booked, or dropped with auto-record off), and as sent only if they say nothing.
-  fcb279c logged when an email went out, after the build — and a queued email a
-  tick sent minutes after its Recompute, carrying other orders, the same way — so
-  nothing it kept says which job sent one: an alert it emailed reads sent while the
-  batch it armed on delivery, with a ledger version, says so (whether or not its
-  Recompute found those orders again), and unconfirmed once that batch is gone (its
-  next session's run booked it, or cleared it with auto-record off), unless the
-  send is logged at the build's own second. Each of these
+  fcb279c logged when an email went out: its own after the price refresh, the build
+  and SMTP; a queued one a tick sent minutes after its Recompute, carrying other
+  orders, the same way; and one its Recompute retried at its start, in the second
+  it stamped the orders it found with — so nothing it kept says which job sent
+  one: an alert it emailed reads sent while the batch it armed on delivery, with a
+  ledger version, says so (whether or not its Recompute found those orders again),
+  and unconfirmed once that batch is gone (its next session's run booked it, or
+  cleared it with auto-record off), whenever the send is logged. Each of these
   readings is made once, on the first run after the upgrade, and kept. Orders
   put back that older code saved as not emailed read as the alert's email. A
   report older code saved that becomes the alert keeps the status it took as
@@ -971,7 +973,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   kept with the alert: by when their email went out, as its log says — not by
   the report's time, which older code's Recompute stamped anew — or, the log
   having moved on to a later email, or saying (it or a batch) that email carried
-  other orders, by when they were computed. Orders whose
+  other orders, or having none (alerts paused), as the page offered them: from
+  7502033 on, older code kept which orders it offered in their window, as this
+  version does, so orders its Recompute put back after the window, unflagged,
+  read in time; else by when they were computed. Orders whose
   email went out after the window they name (older code sent and armed until
   the close) read too late to place, and the batch it armed with them goes,
   kept as the alert or not — and so does the batch it armed as a late email went
