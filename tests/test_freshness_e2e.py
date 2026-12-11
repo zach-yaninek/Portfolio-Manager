@@ -11,7 +11,6 @@ import pytest
 
 import app.services as svc
 from app.services import Services
-from core.regimes import AssetRegimeModel
 
 pytestmark = pytest.mark.slow
 
@@ -35,7 +34,13 @@ def _synthetic_panel(periods=800, seed=7):
     frames.append(pd.DataFrame({"date": idx, "symbol": "^IRX", "close": 5.0}))
     frames.append(pd.DataFrame({"date": idx, "symbol": "^VIX",
                                 "close": 15 + 10 * (vol > 0.01)}))
-    return pd.concat(frames, ignore_index=True)
+    return _downloaded(pd.concat(frames, ignore_index=True))
+
+
+def _downloaded(panel: pd.DataFrame) -> pd.DataFrame:
+    """Stamp rows the way a refresh after each close would (final closes)."""
+    return panel.assign(fetched_at=(panel["date"] + pd.Timedelta(hours=17))
+                        .dt.tz_localize("America/New_York").dt.tz_convert("UTC"))
 
 
 def _append_bar(panel: pd.DataFrame) -> pd.DataFrame:
@@ -45,7 +50,7 @@ def _append_bar(panel: pd.DataFrame) -> pd.DataFrame:
     last = panel[panel["date"] == last_date].copy()
     last["date"] = new_date
     last["close"] = last["close"] * 1.001
-    return pd.concat([panel, last], ignore_index=True)
+    return pd.concat([panel, _downloaded(last)], ignore_index=True)
 
 
 def test_outputs_reflect_latest_bar_only_after_invalidation(monkeypatch, tmp_path):
@@ -54,20 +59,16 @@ def test_outputs_reflect_latest_bar_only_after_invalidation(monkeypatch, tmp_pat
     monkeypatch.setattr(svc, "MODELS_DIR", models)
     monkeypatch.setattr(svc, "PRICES_PATH", cache)
     monkeypatch.setattr(svc, "LEDGER_PATH", ":memory:")
+    # a category the optimizer trades (config excludes single stocks)
     monkeypatch.setattr(svc, "load_universe_seed",
-                        lambda: [{"symbol": s, "category": "stock"} for s in ASSETS])
+                        lambda: [{"symbol": s, "category": "broad_equity"} for s in ASSETS])
 
     _synthetic_panel().to_parquet(cache)
     s = Services()
 
-    # fit a market CJM + one per asset (mirrors the weekly refit job)
-    cfg = s.cfg
-    AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-        .fit(s.returns()[cfg.market_symbol].dropna()).save(models / "market_cjm.joblib")
-    for sym in ASSETS:
-        AssetRegimeModel(jump_penalty=cfg.jump_penalty, halflives=cfg.feature_halflives) \
-            .fit(s._asset_series(sym)).save(models / f"{sym}_cjm.joblib")
-    s.invalidate()  # drop the returns cached during fitting
+    # fit the walk-forward vintages (what the refit job does)
+    s.ensure_vintages(n_jobs=1)
+    s.invalidate()
 
     # --- 1. baseline: results computed off the original last bar
     opt_before = s.optimal()

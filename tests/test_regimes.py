@@ -62,3 +62,10 @@ def test_current_probabilities_and_roundtrip(tmp_path, fitted_model, regime_retu
     pd.testing.assert_series_equal(
         reloaded.current_probabilities(regime_returns), current
     )
+
+
+def test_fit_window_respects_train_start(regime_returns):
+    model = AssetRegimeModel(jump_penalty=50.0).fit(regime_returns, train_start="2019-01-01")
+    assert model.fitted_range[0] >= "2019-01-01"
+    probs = model.regime_probabilities(regime_returns, online=True)
+    assert probs.index[0] < pd.Timestamp("2019-01-01")   # inference still spans all data

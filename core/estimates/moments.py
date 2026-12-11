@@ -34,26 +34,43 @@ def regime_conditional_moments(
     regime_probs: pd.DataFrame,
     halflife_days: int = 252,
     mean_shrinkage: float = 0.25,
+    mean_halflife_days: int | None = None,
+    regime_lag_days: int = 0,
 ) -> pd.DataFrame:
     """Per-regime daily mean and vol for one asset.
 
     Returns a DataFrame indexed by regime with columns [mu, sigma, weight_sum].
     weight_sum is the effective sample mass behind each estimate — small values
     flag regimes the caller should distrust.
+
+    halflife_days sets the recency decay for volatilities; mean_halflife_days
+    (default: same) for means — means need far more history than vols to
+    estimate, so a longer mean halflife trades recency for precision.
+
+    regime_lag_days=k weights the return on day t by the regime probability
+    from day t-k. With k=0 a day's return is credited to the regime that day's
+    own return helped identify (the crash day lands in "bear"), which inflates
+    the measured regime spread; k=1 estimates E[r_{t+1} | regime_t] — the
+    quantity a one-step-ahead forecast actually needs.
     """
+    if regime_lag_days:
+        regime_probs = regime_probs.shift(regime_lag_days)
     aligned = pd.concat([returns.rename("ret"), regime_probs], axis=1, join="inner").dropna()
     decay = exp_decay_weights(aligned.index, halflife_days).to_numpy()
+    mean_decay = (decay if mean_halflife_days in (None, halflife_days)
+                  else exp_decay_weights(aligned.index, mean_halflife_days).to_numpy())
     x = aligned["ret"].to_numpy()
-    mu_uncond = _weighted_mean(x, decay)
+    mu_uncond = _weighted_mean(x, mean_decay)
 
     rows = {}
     for regime in regime_probs.columns:
-        w = decay * aligned[regime].to_numpy()
+        p = aligned[regime].to_numpy()
+        w = decay * p
         if w.sum() <= 0:
             rows[regime] = {"mu": mu_uncond, "sigma": np.sqrt(_weighted_var(x, decay)),
                             "weight_sum": 0.0}
             continue
-        mu_k = _weighted_mean(x, w)
+        mu_k = _weighted_mean(x, mean_decay * p)
         mu_k = (1 - mean_shrinkage) * mu_k + mean_shrinkage * mu_uncond
         rows[regime] = {
             "mu": mu_k,

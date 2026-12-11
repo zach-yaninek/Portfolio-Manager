@@ -1,8 +1,8 @@
-"""Scheduler cadence + the startup refresh that backstops a closed app.
+"""Scheduler cadence + the startup catch-up that backstops a closed/asleep app.
 
 The scheduler only fires while the backend runs and never replays a missed cron
-fire, so opening the app must pull fresh data when the cache is behind. These
-tests lock the 4:35pm cadence and verify the startup-refresh wiring.
+fire, so startup (and a 20-minute timer) must run whatever is due. These tests
+lock the 4:35pm cadence and verify the startup wiring.
 """
 
 import asyncio
@@ -37,15 +37,27 @@ def test_daily_and_weekly_trigger_fields(monkeypatch):
     assert weekly["hour"] == "8"
 
 
+def test_catch_up_job_registered(monkeypatch):
+    monkeypatch.setattr(svc, "LEDGER_PATH", ":memory:")
+    sched = make_scheduler(Services())
+    sched.start(paused=True)
+    try:
+        job = sched.get_job("catch_up")
+    finally:
+        sched.shutdown(wait=False)
+    assert job is not None
+    assert job.trigger.interval.total_seconds() == 20 * 60
+
+
 class _InlineThread:
     """Runs the target synchronously on start() so lifespan tests stay deterministic."""
 
-    def __init__(self, target=None, name=None, daemon=None):
-        self._target = target
+    def __init__(self, target=None, args=(), kwargs=None, name=None, daemon=None):
+        self._target, self._args, self._kwargs = target, args, kwargs or {}
 
     def start(self):
         if self._target:
-            self._target()
+            self._target(*self._args, **self._kwargs)
 
 
 def _run_lifespan():
@@ -74,42 +86,28 @@ def stub_scheduler(monkeypatch):
     return dummy
 
 
-def test_startup_refreshes_when_stale(monkeypatch, stub_scheduler):
+def test_startup_runs_catch_up(monkeypatch, stub_scheduler):
     monkeypatch.setenv("PFM_SCHEDULER", "1")
-    monkeypatch.setattr(main.services, "is_stale", lambda: True)
-    refreshed = {"n": 0}
-    monkeypatch.setattr(main.services, "refresh_prices", lambda: refreshed.__setitem__("n", refreshed["n"] + 1))
+    calls = []
+    monkeypatch.setattr(main, "catch_up", lambda services: calls.append(services))
 
     _run_lifespan()
 
     assert stub_scheduler.started
-    assert refreshed["n"] == 1
-
-
-def test_startup_skips_when_fresh(monkeypatch, stub_scheduler):
-    monkeypatch.setenv("PFM_SCHEDULER", "1")
-    monkeypatch.setattr(main.services, "is_stale", lambda: False)
-    refreshed = {"n": 0}
-    monkeypatch.setattr(main.services, "refresh_prices", lambda: refreshed.__setitem__("n", refreshed["n"] + 1))
-
-    _run_lifespan()
-
-    assert stub_scheduler.started
-    assert refreshed["n"] == 0
+    assert calls == [main.services]
 
 
 def test_startup_skips_when_scheduler_disabled(monkeypatch):
     monkeypatch.setenv("PFM_SCHEDULER", "0")
     made = {"n": 0}
     monkeypatch.setattr(main, "make_scheduler", lambda services: made.__setitem__("n", made["n"] + 1))
-    refreshed = {"n": 0}
-    monkeypatch.setattr(main.services, "refresh_if_stale",
-                        lambda: refreshed.__setitem__("n", refreshed["n"] + 1))
+    calls = []
+    monkeypatch.setattr(main, "catch_up", lambda services: calls.append(services))
 
     _run_lifespan()
 
     assert made["n"] == 0
-    assert refreshed["n"] == 0
+    assert calls == []
 
 
 def test_is_stale_logic(monkeypatch, tmp_path):
@@ -122,7 +120,9 @@ def test_is_stale_logic(monkeypatch, tmp_path):
     assert s.is_stale()
 
     def write_through(date):
-        pd.DataFrame({"date": [pd.Timestamp(date)], "symbol": ["SPY"]}).to_parquet(cache)
+        # a real download: stamped with when it was fetched (now)
+        pd.DataFrame({"date": [pd.Timestamp(date)], "symbol": ["SPY"],
+                      "fetched_at": [pd.Timestamp.now(tz="UTC")]}).to_parquet(cache)
 
     # cache current to the latest expected close -> fresh
     write_through(s._latest_expected_close())
