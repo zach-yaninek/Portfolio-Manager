@@ -956,27 +956,42 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   with these; unconfirmed if it went out on a later tick than the orders were
   built — so a retried alert of 7f23859's that bc245b5 or 2a3a7fd read as sent
   reads unconfirmed if this version first runs after the close that took its batch,
-  booked, or dropped with auto-record off), and as sent only if they say nothing.
-  fcb279c logged when an email went out: its own after the price refresh, the build
-  and SMTP; a queued one a tick sent minutes after its Recompute, carrying other
-  orders, the same way; and one its Recompute retried at its start, in the second
-  it stamped the orders it found with — so nothing it kept says which job sent
-  one: an alert it emailed reads sent while the batch it armed on delivery, with a
-  ledger version, says so (whether or not its Recompute found those orders again),
-  and unconfirmed once that batch is gone (its next session's run booked it, or
-  cleared it with auto-record off), whenever the send is logged. Each of these
-  readings is made once, on the first run after the upgrade, and kept. Orders
+  booked, or dropped with auto-record off), and as sent only if they say nothing —
+  but fcb279c's. It logged when an email went out: its own after the price refresh,
+  the build and SMTP; a queued one a tick sent minutes after its Recompute,
+  carrying other orders, the same way; and one its Recompute retried at its start,
+  in the second it stamped the orders it found with — so nothing it kept says which
+  job sent one: an alert it emailed reads sent while the batch it armed on delivery,
+  with a ledger version, says so (whether or not its Recompute found those orders
+  again), and unconfirmed once that batch is gone (its next session's run booked
+  it, or cleared it with auto-record off), whenever the send is logged — or if its
+  log, one email long, has moved on to another (a problem report, say): any alert
+  email for the session and kind marked it. And from 57a45c1 to 913c8b1, older code
+  marked an email queued before report ids "sent" on the records of its session and
+  kind, by those alone — so, on a Recompute that retried the queue first, the
+  orders its rebuild found, under a report id of their own: a "sent" with a report
+  id reads recomputed while the batch that email armed as it went out says it
+  carried other orders (those are then the alert on the page: below). Each of these
+  readings is made once, on the first run after the upgrade, and kept; the page
+  reads them so before it. Orders
   put back that older code saved as not emailed read as the alert's email. A
   report older code saved that becomes the alert keeps the status it took as
   the signal's too, so the two read alike once the batch that said it goes.
   Whether orders older code saved came too late to place is judged once, and
-  kept with the alert: by when their email went out, as its log says — not by
-  the report's time, which older code's Recompute stamped anew — or, the log
-  having moved on to a later email, or saying (it or a batch) that email carried
-  other orders, or having none (alerts paused), as the page offered them: from
-  7502033 on, older code kept which orders it offered in their window, as this
-  version does, so orders its Recompute put back after the window, unflagged,
-  read in time; else by when they were computed. Orders whose
+  kept with the alert (the page reads it so before that run): by when their email
+  went out, as its log says — not by the report's time, which older code's
+  Recompute stamped anew; for orders it saved as recomputed (other orders than the
+  report before them), only if something says that email carried them — or, the
+  log having moved on to a later email, or saying (it or a batch) that email
+  carried other orders, or having none (alerts paused), as the page offered them:
+  7502033 kept which orders it offered in their window, as this version does, so
+  orders its Recompute put back after the window, unflagged, read in time — but on
+  a Recompute of a session older code ran, it began that list with the last
+  alert's orders, taken as offered then however late they were computed (it
+  checked only its own flag, which no version before it set), so a list of one
+  entry says nothing, and is emptied once its orders are judged too late (a
+  recompute here that puts them back doesn't take it for them); else by when they
+  were computed. Orders whose
   email went out after the window they name (older code sent and armed until
   the close) read too late to place, and the batch it armed with them goes,
   kept as the alert or not — and so does the batch it armed as a late email went

@@ -87,11 +87,12 @@ After that:
     asks for the cash your brokerage shows. A balance set before that day's trading
     opens (a deposit, or a sync as a check that evening) holds nothing: the app still
     books the trades, so if you then don't make them, sync again after that close.
-    One an earlier version of the app set after the alert, before you updated, holds
-    them all the same: that version didn't note when it set it, so it may have been
-    after the open — unless the alert itself came from a version that didn't note the
-    balance its orders were sized from either: those trades are booked as that
-    version would have booked them (the Execution page says which, beside them).
+    One an earlier version of the app set, before you updated, counts the same way if
+    that version noted when it set it; if it didn't, it may have been after the open,
+    and one set after the alert holds them all the same — unless the alert itself came
+    from a version that didn't note the balance its orders were sized from either:
+    those trades are booked as that version would have booked them (the Execution page
+    says which, beside them).
   - **One click:** Execution shows the latest alert's orders (the same ones as the
     email); adjust to your actual fills → **Record as executed** (cash updates
     automatically, in one go or leg by leg in any order, with the same result: cash
@@ -104,11 +105,12 @@ After that:
     now and saves it with them, or records the shares only — it never adds their net
     to that balance, and with *assume I trade each alert* on, it says auto-record
     won't book them either. So it does for the orders an earlier version of the app
-    saved, and for a balance an earlier version set after the alert, once you update:
-    that version didn't note when your cash was set — but for an alert from a version
-    that didn't note the balance its orders were sized from, with a balance an
-    earlier version set, it says auto-record will book them, as that version would
-    have (above). A page
+    saved, and for a balance an earlier version set, once you update: by when it was
+    set, if that version noted it, or else whenever it was set after the alert — it
+    may have been after the open; but for an alert from a version that didn't note
+    the balance its orders were sized from, with a balance set by a version that
+    didn't note when, it says auto-record will book them, as that version would have
+    (above). A page
     left open while your cash changed elsewhere records nothing: reload it and check.
     One left open while a newer alert replaced its orders still records them; if it
     can't, it says why, and you enter those fills on the Portfolio page — those the

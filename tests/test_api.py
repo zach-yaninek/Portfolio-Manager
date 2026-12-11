@@ -137,8 +137,10 @@ def test_saved_signal_reports_recorded_fills_and_email_delivery(client):
     body = client.get("/api/signals/latest").json()
     assert body["recorded"] is False and body["email"] is None      # never emailed
     state_mod.save_state({"last_report": report,
-                          "last_report_meta": {**meta, "email": "sent"},
-                          # a later problem email doesn't relabel the signal
+                          "last_report_meta": {**meta, "email": "sent", "id": "r1"},
+                          # a later problem email doesn't relabel the signal (this
+                          # version's: older code's, without a report id, read as
+                          # what its log says — test_older_state.py)
                           "last_email": {"kind": "error", "session": None, "subject": "s"}})
     assert client.get("/api/signals/latest").json()["email"] == "sent"
     # a fill recorded on the alert's own evening (dated that day) counts
@@ -155,9 +157,9 @@ def test_the_last_alert_outlives_a_quieter_close(client):
     tuesday = {"session": "2026-11-10", "kind": "quiet", "trades": []}
     v = main.services.ledger.trades_version()
     state_mod.save_state({"last_report": tuesday,
-                          "last_report_meta": {"ledger_version": v, "email": None},
+                          "last_report_meta": {"ledger_version": v, "email": None, "id": "r2"},
                           "last_alert": {"report": monday, "ledger_version": v,
-                                         "email": "sent"}})
+                                         "email": "sent", "id": "r1"}})
     body = client.get("/api/signals/latest").json()
     assert body["kind"] == "quiet"
     assert body["alert"]["session"] == "2026-11-09" and body["alert"]["email"] == "sent"

@@ -29,7 +29,6 @@ from app import notify
 from app.jobs import (
     UNKNOWN_CASH_VERSION,
     alert_cash_version,
-    alert_late,
     alert_prefs,
     armed_alerts,
     armed_with,
@@ -39,6 +38,7 @@ from app.jobs import (
     execution_deadline,
     held_back,
     held_for_cash,
+    late_now,
     make_scheduler,
     open_holds,
     record_as_executed,
@@ -587,10 +587,15 @@ def latest_signal():
         synced = services.ledger.holdings_synced_at()
         synced_after = synced is not None and synced >= execution_deadline(session)
         alert_cash = alert_cash_version(state, session)   # the cash revision it was computed at
+        # never on the page in their window (built, or put there by a
+        # recompute, after it — or the run held up past it before its email
+        # could go): too late to place, email or not — older code's as the
+        # next run will judge them, and drop the batch it armed with them
+        late = late_now(state, alert)
         # auto-record will book these at that session's closes (armed with
         # these orders: older code could arm others) — unless your cash was
         # set once they could be made (held_for_cash)
-        auto_record = bool(auto_on and session in armed and not synced_after
+        auto_record = bool(auto_on and session in armed and not synced_after and not late
                            and armed_with(state, session, alert["report"]["trades"]))
         for_cash = held_for_cash(services.ledger, session, alert_cash)
         report["alert"] = {**alert["report"], "email": email_now(services, state, "last_alert"),
@@ -609,11 +614,7 @@ def latest_signal():
                            # sends it back with their fills (record_executed)
                            "cash_version": alert_cash,
                            "synced_after": synced_after,
-                           # never on the page in their window (built, or put
-                           # there by a recompute, after it — or the run held up
-                           # past it before its email could go): too late to
-                           # place, email or not
-                           "late": alert_late(alert),
+                           "late": late,
                            # your brokerage's cash set since it was computed,
                            # once its fills could be made, may already include
                            # them: they're recorded with the cash it shows now,
