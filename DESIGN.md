@@ -987,7 +987,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   nothing yet, and an email older code queued, sent from here, may.
   Whether orders older code saved came too late to place is judged once, and
   kept with the alert: by when their email
-  went out, as its log says — not by the report's time, which older code's
+  went out, as its log says (bbab40b to 7f23859 logged the start of the job that
+  sent it: one a job begun before the deadline sent after it reads in time) — not
+  by the report's time, which older code's
   Recompute stamped anew; for orders it saved as recomputed, only if something says
   that email carried them: they were other orders than the report before them, which
   may have been another recompute's — so they may be the very orders the email
@@ -1010,14 +1012,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   says nothing, whatever alert is on the page — unless it holds the latest
   report's orders, computed in their window: those were on the page then (a list
   begun after the window came with a later report), and a list that says holds
-  the orders of an email made the alert too (4af1538 to bbe6b44 made them so
-  beside a list of one entry without adding them). Else a recompute here reads
-  the orders on the page as offered in time instead, unless they came too late,
-  as for older code that kept no list (so orders a run of 7502033's to 4af1538's
-  offered in time, then replaced on the page by a Recompute of theirs after the
-  window — their email paused or unsent — read too late if a recompute here finds
-  them again: nothing pre-selected, but you can still tick them). Else by when
-  they were computed. Orders whose
+  the orders of an email made the alert too (389ec6e and bbe6b44 made them so
+  beside a list of one entry without adding them). Whatever a list says, a
+  recompute here reads the orders on the page as offered in time too, unless
+  they came too late, as for older code that kept no list: this version's list
+  holds them, but older code's may not — orders an email carried in their window
+  that 7502033 to 9f1861d flagged, their Recompute finding them again after it
+  (below), aren't on theirs, which may hold nothing else. Orders a run of
+  7502033's to 4af1538's offered in time, then replaced on the page by a
+  Recompute of theirs after the window — their email paused or unsent — read
+  too late if a recompute here finds them again (nothing pre-selected, but you
+  can still tick them). Else by when they were computed. Orders whose
   email went out after the window they name (older code sent and armed until
   the close) read too late to place, and the batch it armed with them goes,
   kept as the alert or not — and so does the batch it armed as a late email went
@@ -1032,7 +1037,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   again after it, not on their list (066d733 on noted that they came too late to
   place): an email the log says went out in their window, carrying them (the
   batch armed as it went out holds them, or the log's own orders), says they were
-  offered, and they read sent, in time, without that note; with that log moved
+  offered, and they read sent, in time, without that note (a recompute here that
+  finds them again after it puts back orders you could place); with that log moved
   on, nothing says when it went out, and they read too late — as when a recompute
   here past the window finds them again, nothing else saying the page offered
   them in it. Orders that read too late, judged or kept, older code's flag or a

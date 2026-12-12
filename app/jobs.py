@@ -299,9 +299,10 @@ def _offered(state: dict, session: str) -> list[list] | None:
     offered in time, then replaced on the page by a Recompute of theirs —
     their email paused or unsent — read too late if a Recompute here finds
     them again (nothing pre-selected, but you can still tick them). A list
-    that says holds the orders of an alert email made the alert too: 4af1538
-    to bbe6b44 made them so beside a list of one entry, which said nothing
-    then, without adding them. None: no list for the session says."""
+    that says holds the orders of an alert email made the alert too: 389ec6e
+    and bbe6b44 made them so beside a list of one entry, which said nothing
+    then, without adding them (4af1538 added them). None: no list for the
+    session says."""
     shown = state.get("shown_in_time") or {}
     if shown.get("session") != session:
         return None
@@ -343,19 +344,23 @@ def read_older_records(state: dict) -> dict:
 def _shown_in_time(state: dict, session: str) -> list[list]:
     """The orders the Execution page offered for ``session`` before their
     deadline (_as_kept): a recompute after it that puts one of them back
-    puts back orders you could place. Where no list says (_offered: code
-    before 7502033 kept none, and one older code left — 7502033's to
-    4af1538's — may hold orders it never checked), the orders on the page
-    are taken as offered then, unless they came too late (alert_late, as
-    judged: _older_records) or that session's run did (undecided)."""
-    offered = _offered(state, session)
-    if offered is not None:
-        return offered
+    puts back orders you could place. Those on the list of them, where one
+    says (_offered), and the orders on the page, taken as offered then
+    unless they came too late (alert_late, as judged: _older_records) or
+    that session's run did (undecided) — on that list or not. This
+    version's holds them, but code before 7502033 kept none, one 7502033's
+    to 4af1538's may hold orders it never checked, and one 066d733's to
+    bc245b5's, begun after the window, is empty though an email offered
+    the orders on the page in it (they flagged them too late; the email
+    log says otherwise)."""
+    offered = _offered(state, session) or []
     alert = state.get("last_alert") or {}
     if (alert.get("report") or {}).get("session") == session and not (
             alert_late(alert) or state.get("undecided")):
-        return [_as_kept(alert["report"]["trades"])]
-    return []
+        on_page = _as_kept(alert["report"]["trades"])
+        if on_page not in offered:
+            return [*offered, on_page]
+    return offered
 
 
 def _too_late_note(session: str, late: bool) -> str:
