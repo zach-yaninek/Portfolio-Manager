@@ -10,6 +10,7 @@ fcb279c on, with when it went out). Each test builds Monday's
 alert (sell TLT $1,200, buy SPY $1,200) as that code left it, then runs
 this version over it."""
 import contextlib
+import copy
 import logging
 
 import pytest
@@ -1864,24 +1865,25 @@ def test_the_page_doesnt_say_auto_record_books_older_codes_alert_the_first_run_d
 
 @pytest.mark.parametrize("listed,flagged", [(1.5, 1.0), (1.0, 1.5)], ids=[
     "its list began with orders a Recompute found after the window",
-    "its list began with orders a run found after it"])
+    "its list began with the orders its run offered in time"])
 def test_a_list_7502033_began_unchecked_doesnt_vouch_under_another_alert_it_flagged(
         outbox, monkeypatch, listed, flagged):
     """Check of 4af1538 (P3): alert emails paused. fcb279c offered Monday's
-    orders ($1,200) at 16:40, and its Recompute on Tuesday at 15:40, after
-    the 15:30 end of their window, cash added, found $1,800 — or its run
-    itself came at 15:40, the Mac asleep through the evening and the window
-    ($1,200). 7502033's Recompute at 15:45 found them again and began its
+    orders ($1,200) at 16:40 — and, the first case, its Recompute on Tuesday
+    at 15:40, after the 15:30 end of their window, cash added, found $1,800.
+    7502033's Recompute at 15:45 found the page's orders again and began its
     list of the orders the page offered in their window with them,
     unchecked; its Recompute at 15:47 found others (the cash back, or
     added), not on that list: it flagged those too late, and they became the
     alert, the list left as it was. A Recompute here that found the list's
-    orders again read them in time, pre-selected — orders computed after
-    their window, never offered in it: 4af1538 emptied such a list only when
-    the alert held its orders. A list 7502033 left with one entry says
-    nothing, whatever the alert: they read too late. (Its own run might
-    have offered them in time, before its Recompute flagged others: nothing
-    it kept says which — nothing pre-selected, you can still tick them.)"""
+    orders again read them in time, pre-selected — in the first case orders
+    computed after their window, never offered in it: 4af1538 emptied such a
+    list only when the alert held its orders. A list 7502033 left with one
+    entry says nothing, whatever the alert: they read too late — in the
+    second case, orders its run did offer in their window (the cost, the
+    check of 389ec6e: nothing it kept says which — nothing pre-selected, you
+    can still tick them). What 7502033 left is the same either way: the test
+    builds the list's orders with the run at 16:40."""
     svc, rec = _services(auto=False)
     svc.ledger.set_setting("email_enabled", "0")
     _optimizer_finds(svc, listed)
@@ -1913,7 +1915,9 @@ def test_a_list_7502033_began_unchecked_doesnt_vouch_under_another_alert_it_flag
     svc.ledger.close()
 
 
-def test_a_check_in_fcb279c_emailed_reads_as_sent(outbox, monkeypatch):
+@pytest.mark.parametrize("judged", [None, "unconfirmed"],
+                         ids=["as fcb279c saved it", "as 4af1538 judged it"])
+def test_a_check_in_fcb279c_emailed_reads_as_sent(outbox, monkeypatch, judged):
     """Check of 4af1538 (P3): fcb279c's run for Monday found nothing to trade
     (a hold) and emailed the check-in (on by default), marking its report
     "sent" — the meta {"ledger_version", "email"}, no report id — beside no
@@ -1922,7 +1926,7 @@ def test_a_check_in_fcb279c_emailed_reads_as_sent(outbox, monkeypatch):
     out without a record of which orders it carried — and the first run
     kept that. Only an alert's mark is that unsure (any alert email for its
     session and kind made it); a check-in carries no orders, and reads as
-    sent."""
+    sent — as does one 4af1538 judged so, and kept (check of 389ec6e, P3)."""
     svc, rec = _services(auto=False)
     svc.action = "hold"
     res = jobs.run_daily(svc, now=et("2026-11-09 16:40"))
@@ -1931,7 +1935,8 @@ def test_a_check_in_fcb279c_emailed_reads_as_sent(outbox, monkeypatch):
     state_mod.save_state({
         **{k: st[k] for k in KEPT if k in st},
         "last_report_meta": {"ledger_version": st["last_report_meta"]["ledger_version"],
-                             "email": "sent"},
+                             "email": "sent", **({"email": judged, "judged": True} if judged
+                                                 else {})},
         "last_email": {"at": "2026-11-09T16:40:00-05:00", "subject": res["emailed"],
                        "kind": "hold", "session": S}})
     client = _client(monkeypatch, svc)
@@ -2046,8 +2051,9 @@ def test_orders_this_version_emailed_for_older_code_stay_offered_beside_its_reco
 
 
 
+@pytest.mark.parametrize("first_run", ["this version's", "1e1362b's to 4af1538's"])
 def test_orders_an_older_email_carried_dont_vouch_for_those_7502033_listed_unchecked(
-        outbox, monkeypatch):
+        outbox, monkeypatch, first_run):
     """Check of 4af1538: 7f23859 queued Monday's alert ($1,200) while SMTP
     was down; its retry sent it at 18:20, in time, arming auto-record with
     it. fcb279c's Recompute on Tuesday at 15:40, after the 15:30 end of the
@@ -2059,7 +2065,11 @@ def test_orders_an_older_email_carried_dont_vouch_for_those_7502033_listed_unche
     then vouched for the $1,800 too: a Recompute here that found those
     again read them in time. A list that says nothing is left so (the
     $1,200 read offered as the alert on the page): the $1,800 came too
-    late."""
+    late. Check of 389ec6e (P3): 1e1362b to 4af1538 all added them so, and
+    one of theirs may have made that first run — leaving the list two
+    entries long, unmarked: the orders of an email made the alert are set
+    aside (the alert says they were offered), and what's left, as 7502033
+    began it, says nothing."""
     svc, rec = _services(auto=False)
     _queued_by_older_code(svc, monkeypatch, outbox, "7f23859")
     _sent_by_older_codes_retry("2026-11-09 18:20")
@@ -2070,7 +2080,11 @@ def test_orders_an_older_email_carried_dont_vouch_for_those_7502033_listed_unche
     st["shown_in_time"] = {"session": S, "orders": [jobs._as_kept(st["last_report"]["trades"])]}
     state_mod.save_state(st)
     rec["t"] = et("2026-11-10 15:50")
-    jobs.run_daily(svc, now=et("2026-11-10 15:50"))                # a tick after the upgrade
+    jobs.run_daily(svc, now=et("2026-11-10 15:50"))                # the first run after 7502033
+    if first_run != "this version's":
+        st = load_state()          # ...which, making the $1,200 the alert, added them to its list
+        st["shown_in_time"]["orders"].append(jobs._as_kept(st["last_alert"]["report"]["trades"]))
+        state_mod.save_state(st)
     client = _client(monkeypatch, svc)
     _pin(monkeypatch, "2026-11-10 15:52")
     alert = _page(client)["alert"]
@@ -2118,4 +2132,151 @@ def test_the_page_reads_older_codes_records_quietly_the_run_says_what_it_changes
         jobs.run_daily(svc, now=et("2026-11-10 15:55"))
     assert page_said == []
     assert [m for m in run_said if said in m]
+    svc.ledger.close()
+
+
+# ------------------------------------------------------------ the check of 389ec6e
+
+
+def _7502033_flagged_the_emailed_orders(svc, monkeypatch, outbox):
+    """7f23859 queued Monday's alert ($1,200) while SMTP was down; its retry
+    sent it at 18:20, in time, arming auto-record with them. fcb279c's
+    Recompute on Tuesday at 15:40, after the 15:30 end of the window, cash
+    added, saved $1,800 as the latest report and the last alert; 7502033's
+    at 15:45, the cash back, found the $1,200 again — not on the list it
+    began with the $1,800, unchecked (_offered) — and flagged them too late,
+    as recomputed, under a report id (it noted nothing)."""
+    _queued_by_older_code(svc, monkeypatch, outbox, "7f23859")
+    _sent_by_older_codes_retry("2026-11-09 18:20")
+    _older_recompute("fcb279c", "2026-11-10 15:40", 1.5)
+    _fcb279c_saved("recomputed")
+    st = load_state()
+    listed = jobs._as_kept(st["last_report"]["trades"])
+    found = {**st["last_report"], "trades": st["pending_fills"]["trades"],
+             "generated_at": et("2026-11-10 15:45").isoformat(timespec="seconds")}
+    meta = {"ledger_version": st["last_report_meta"]["ledger_version"], "email": "recomputed",
+            "id": "7502033" + "0" * 25}
+    st.update(last_report=found, last_report_meta=meta,
+              last_alert={"report": found, **meta, "late": True},
+              shown_in_time={"session": S, "orders": [listed]})
+    state_mod.save_state(st)
+
+
+@pytest.mark.parametrize("auto", [False, True], ids=["auto-record off", "auto-record on"])
+def test_orders_7502033_flagged_though_their_email_went_out_in_time_read_sent_in_time(
+        outbox, monkeypatch, auto):
+    """Check of 389ec6e (P3): _7502033_flagged_the_emailed_orders. Its flag,
+    with a report id, was kept as saved: the page said the $1,200 came too
+    late — and, auto-record on, that auto-record books them (4af1538 said
+    it wouldn't), as the next close did. The email that the log and the
+    batch armed on delivery say carried them went out in their window: they
+    read sent, in time — offered to record, or booked by auto-record."""
+    svc, rec = _services(auto=auto)
+    _7502033_flagged_the_emailed_orders(svc, monkeypatch, outbox)
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 15:48")
+    before = _as_read(_page(client))                                # before the first run
+    rec["t"] = et("2026-11-10 15:50")
+    jobs.run_daily(svc, now=et("2026-11-10 15:50"))
+    st = load_state()
+    assert jobs.read_older_records(copy.deepcopy(st)) == st         # read once, and kept
+    _pin(monkeypatch, "2026-11-10 15:52")
+    assert _as_read(_page(client)) == before
+    assert before == (MONDAY, "sent", (MONDAY, "sent", False, auto, False))
+    held = _held(svc)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert _held(svc) == (pytest.approx(BOOKED) if auto else held)
+    svc.ledger.close()
+
+
+def test_orders_7502033_flagged_that_nothing_times_arent_auto_records_to_book(
+        outbox, monkeypatch):
+    """Check of 389ec6e (P3): _7502033_flagged_the_emailed_orders — then a
+    problem report took the alert email's place in 7502033's log, one email
+    long: nothing says when the email that carried the $1,200 went out
+    (older code armed auto-record on delivery up to the close). They read as
+    7502033 flagged them, too late — yet auto-record, armed with them,
+    booked them at the next close, and the page said both. Orders that read
+    too late aren't auto-record's to book: the run drops their batch, as it
+    does for older code's it judges so (nothing pre-selected, but you can
+    still tick them)."""
+    svc, rec = _services(auto=True)
+    _7502033_flagged_the_emailed_orders(svc, monkeypatch, outbox)
+    st = load_state()
+    st["last_email"] = {"at": "2026-11-10T15:46:00-05:00",
+                        "subject": "[PFM] Problem: closing-price download failed",
+                        "kind": "error", "session": None}
+    state_mod.save_state(st)
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 15:48")
+    before = _as_read(_page(client))                                # before the first run
+    rec["t"] = et("2026-11-10 15:50")
+    jobs.run_daily(svc, now=et("2026-11-10 15:50"))
+    _pin(monkeypatch, "2026-11-10 15:52")
+    assert _as_read(_page(client)) == before
+    assert before == (MONDAY, "recomputed", (MONDAY, "recomputed", True, False, False))
+    held = _held(svc)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))
+    assert _held(svc) == held
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("shape", ["1fd8331", "7f23859"])
+def test_older_codes_late_retry_after_its_recompute_reads_the_same_on_every_run(
+        outbox, monkeypatch, shape):
+    """Check of 389ec6e (P3): older code queued Monday's alert ($1,200)
+    while SMTP was down; its Recompute at 18:00, cash added, saved $1,800;
+    its retry sent the queued email on Tuesday at 15:45, after the 15:30
+    end of the window, arming auto-record with the $1,200. The first run
+    after the upgrade read the $1,800 as a recompute's, by that batch — and,
+    that email too late, dropped the batch, keeping nothing of that reading:
+    the next run, the batch gone, read them as unconfirmed and made them the
+    alert, too late; the page said both before it. What older code saved is
+    read once, and kept: the page reads the same before the first run,
+    after it and after the next — the $1,800 a recompute's, no alert."""
+    svc, rec = _services(auto=True)
+    _older_retry_after_its_recompute(svc, monkeypatch, outbox, shape, "2026-11-10 15:45")
+    client = _client(monkeypatch, svc)
+    read = []
+    for at in ("2026-11-10 15:50", "2026-11-10 15:55"):
+        _pin(monkeypatch, at)
+        read.append(_as_read(_page(client)))
+        rec["t"] = et(at)
+        jobs.run_daily(svc, now=et(at))
+    _pin(monkeypatch, "2026-11-10 15:58")
+    read.append(_as_read(_page(client)))
+    assert read == [(MORE, "recomputed", None)] * 3
+    svc.ledger.close()
+
+
+def test_older_codes_report_reads_as_judged_once_auto_record_books_the_batch(
+        outbox, monkeypatch):
+    """Check of 389ec6e: older code queued Monday's alert ($1,200) while
+    SMTP was down; its Recompute at 18:00, cash added, saved $1,800; its
+    retry sent the queued email at 18:20, in time, arming auto-record with
+    the $1,200. The first run after the upgrade makes those the alert, and
+    reads the $1,800 as a recompute's by that batch. Once Tuesday's close
+    booked it — the run stopping short of a report, a decision symbol's
+    close missing — nothing said so: they read as unconfirmed (an alert
+    email for their session went out, carrying them or others). Their
+    status is judged once, and kept."""
+    svc, rec = _services(auto=True)
+    _older_retry_after_its_recompute(svc, monkeypatch, outbox, "7f23859", "2026-11-09 18:20")
+    rec["t"] = et("2026-11-10 09:00")
+    jobs.run_daily(svc, now=et("2026-11-10 09:00"))                # the first run after it
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 09:05")
+    assert _as_read(_page(client)) == (MORE, "recomputed", (MONDAY, "sent", False, True, False))
+    svc.advance_on_refresh = True
+    svc.missing = ["UUP"]
+    rec["t"] = et("2026-11-10 16:40")
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "incomplete_closes"
+    assert _held(svc) == pytest.approx(BOOKED)
+    _pin(monkeypatch, "2026-11-10 16:45")
+    page = _page(client)
+    assert (_orders(page["trades"]), page["email"]) == (MORE, "recomputed")
     svc.ledger.close()
