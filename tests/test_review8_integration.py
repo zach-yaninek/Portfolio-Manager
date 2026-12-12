@@ -169,7 +169,7 @@ def test_a_first_send_withdrawn_and_found_past_its_deadline_is_too_late_to_place
     assert (res["kind"], res["emailed"], res["withdrawn"]) == ("rebalance", None, "withdrawn")
     assert smtp == [] and "pending_fills" not in st and "pending_email" not in st
     assert st["last_alert"]["email"] == "withdrawn" and st["last_alert"]["late"] is True
-    assert st["shown_in_time"] == {"session": "2026-11-09", "orders": []}
+    assert st["shown_in_time"] == {"session": "2026-11-09", "orders": [], "checked": True}
     assert st["undecided"] and "last_decision_period" not in st
     assert any(n.startswith("These orders were withdrawn before their email went out")
                for n in st["last_report"]["notes"])

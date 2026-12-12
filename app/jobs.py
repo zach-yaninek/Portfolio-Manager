@@ -211,7 +211,8 @@ def alert_late(alert: dict) -> bool:
     only if so, or not at all: the first run after the upgrade judges an
     alert it saved — by when the email log says its email went out, and the
     orders 7502033 kept as offered in their window, too — and keeps that
-    (_older_records, _older_late; the page reads it so before: late_now).
+    (_older_records, _older_late; the page reads it so before that run:
+    read_older_records).
     Unjudged, it reads late if its own note says its orders came too late
     to place — older code judged that by when the alert was issued, after
     the build, and said so — or if it was computed at or after its deadline
@@ -250,12 +251,17 @@ def _older_late(state: dict, report: dict, email: str | None = None) -> bool:
     older code's Recompute stamped a report anew, so its time isn't when
     they reached you) — if it may have carried them: one the log or a batch
     says carried others (_email_carried) isn't theirs, nor, if older code
-    saved them as recomputed (``email``, as judged: _saved_status — other
-    orders than the report before them, so not the email's but where a batch
-    says so), one nothing says carried them; else — the log saying nothing
-    of them — not if 7502033 kept them as offered on the page in their
-    window (_offered_by_7502033), else whether they were computed at or
-    after it."""
+    saved them as recomputed (``email``, as judged: _saved_status), one
+    nothing says carried them. Recomputed, they were other orders than the
+    report before them — the email's, or another recompute's: then they may
+    be the very orders that email carried, found again. Nothing saying
+    which, they're judged as orders no email carried: a Recompute after the
+    window that found others was pre-selected by an earlier email's time,
+    and one that found the email's orders again reads too late (nothing
+    pre-selected, but you can still tick them). Else — the log saying
+    nothing of them — not if 7502033 kept them as offered on the page in
+    their window (_offered_by_7502033), else whether they were computed at
+    or after it."""
     if any("came too late to place" in note for note in report.get("notes") or []):
         return True
     carried = _email_carried(state, report)
@@ -266,42 +272,54 @@ def _older_late(state: dict, report: dict, email: str | None = None) -> bool:
     return not _offered_by_7502033(state, report) and alert_late({"report": report})
 
 
+def _offered(state: dict, session: str) -> list[list] | None:
+    """The list of the orders the Execution page offered for ``session`` in
+    their window (shown_in_time), if it says: this version's ("checked":
+    each went on it as it was offered), or older code's but one of a single
+    entry. 7502033 flagged only orders that came too late, so a recompute of
+    its after the window, back to orders on its list, put back orders you
+    could place, unflagged. But on a Recompute of a session older code ran,
+    it began that list with the last alert's orders, taken as offered then
+    — it checked only its own flag, which no version before it set —
+    however late they were computed: begun so after the window, it took no
+    more (every recompute since came later still, and flagged what it found
+    too late, the list left as it was), and later versions kept it as they
+    found it. A list of one entry may be just that, whatever alert is on the
+    page now, and says nothing (its own run might have offered them in time:
+    nothing kept says which). None: no list for the session says."""
+    shown = state.get("shown_in_time") or {}
+    if shown.get("session") == session and (shown.get("checked") or len(shown["orders"]) != 1):
+        return shown["orders"]
+    return None
+
+
 def _offered_by_7502033(state: dict, report: dict) -> bool:
     """Whether 7502033 kept ``report``'s orders as offered on the page in
-    their window (shown_in_time): it flagged only orders that came too
-    late, so a recompute of its after the window, back to such orders, put
-    back orders you could place, unflagged. But on a Recompute of a session
-    older code ran, it began its list with the last alert's orders, taken
-    as offered then — it checked only its own flag, which no version before
-    it set — however late they were computed: a list of one entry may be
-    just that, and says nothing (begun so after the window, it took no
-    more: every recompute since came later still)."""
-    shown = state.get("shown_in_time") or {}
-    offered = shown.get("orders", []) if shown.get("session") == report.get("session") else []
-    return len(offered) > 1 and _as_kept(report.get("trades")) in offered
+    their window (_offered)."""
+    return _as_kept(report.get("trades")) in (_offered(state, report.get("session")) or [])
 
 
-def late_now(state: dict, alert: dict) -> bool:
-    """Whether the orders of the alert on the page came too late to place,
-    as the page says it now: as judged (alert_late) — or, older code's not
-    judged yet, as the next run will judge it (_older_records: by the email
-    log, and the orders 7502033 kept as offered in their window, too)."""
-    if "late" in alert:
-        return bool(alert["late"])
-    return _older_late(state, alert.get("report") or {}, _saved_status(state, "last_alert"))
+def read_older_records(state: dict) -> dict:
+    """``state``, just loaded and not to be saved, with what older code
+    saved read as the next run will read it (_older_records: once, and kept
+    by that run) — for the page, before that run: which orders are the
+    alert, their email, whether they came too late, the batches auto-record
+    books."""
+    _older_records(state, quiet=True)
+    return state
 
 
 def _shown_in_time(state: dict, session: str) -> list[list]:
     """The orders the Execution page offered for ``session`` before their
     deadline (_as_kept): a recompute after it that puts one of them back
-    puts back orders you could place. Code before 7502033 kept no such
-    list: the orders on the page are taken as offered then, unless they
-    came too late (alert_late, as judged: _older_records — which empties a
-    list of 7502033's that may hold just such orders, unchecked:
-    _offered_by_7502033) or that session's run did (undecided)."""
-    shown = state.get("shown_in_time") or {}
-    if shown.get("session") == session:
-        return shown["orders"]
+    puts back orders you could place. Where no list says (_offered: code
+    before 7502033 kept none, and one of 7502033's may hold orders it never
+    checked), the orders on the page are taken as offered then, unless they
+    came too late (alert_late, as judged: _older_records) or that session's
+    run did (undecided)."""
+    offered = _offered(state, session)
+    if offered is not None:
+        return offered
     alert = state.get("last_alert") or {}
     if (alert.get("report") or {}).get("session") == session and not (
             alert_late(alert) or state.get("undecided")):
@@ -342,7 +360,7 @@ def _not_sent(state: dict, saved: dict, status: str, prior: dict, decided: str |
         saved["notes"].append(_too_late_note(saved["session"], True))
     if late:
         state["last_alert"]["late"] = True
-        state["shown_in_time"] = {"session": saved["session"], "orders": []}
+        state["shown_in_time"] = {"session": saved["session"], "orders": [], "checked": True}
 
 
 class _Stopped(Exception):
@@ -570,9 +588,11 @@ def _adopt_as_alert(state: dict, session: str, kind: str | None, trades: list[di
         report["generated_at"] = _iso(at)
     state["last_alert"] = {"report": report, "ledger_version": ledger_version,
                            "email": "sent", "id": None, "judged": True, "late": False}
-    shown = state.get("shown_in_time") or {}
-    if shown.get("session") == session and _as_kept(trades) not in shown["orders"]:
-        shown["orders"].append(_as_kept(trades))
+    # offered in their window: on the list of the orders that were, where one
+    # says (_offered) — else as the alert on the page (_shown_in_time)
+    offered = _offered(state, session)
+    if offered is not None and _as_kept(trades) not in offered:
+        offered.append(_as_kept(trades))
 
 
 def _last_alert_email(state: dict) -> dict:
@@ -933,12 +953,13 @@ def _saved_status(state: dict, key: str) -> str | None:
     and 1379039's last alert taken from such a report — is only as sure as
     that: what the log and the batch say of it, as of one saved with none,
     or "sent" if they say nothing (no alert email logged for its session
-    and kind) — but fcb279c's, nothing else saying, "unconfirmed"
-    (_kept_by_fcb279c): any alert email for its session and kind marked
-    it, and it logged its own after the price refresh, the build and SMTP,
-    and the one its Recompute retried from the queue at its start in the
-    second it stamped the rebuild with — its log, one email long, may have
-    moved on since. One with a report id is "sent" unless the batch armed
+    and kind) — but an alert's fcb279c marked, nothing else saying,
+    "unconfirmed" (_kept_by_fcb279c): any alert email for its session and
+    kind marked it, and it logged its own after the price refresh, the
+    build and SMTP, and the one its Recompute retried from the queue at its
+    start in the second it stamped the rebuild with — its log, one email
+    long, may have moved on since (a check-in it marked carried no orders:
+    "sent"). One with a report id is "sent" unless the batch armed
     as its session's alert email went out says that email carried other
     orders ("recomputed"): 57a45c1 to 913c8b1 marked one queued before
     report ids on the records of its session and kind, by those alone —
@@ -956,7 +977,7 @@ def _saved_status(state: dict, key: str) -> str | None:
             return "recomputed" if carried is False else "sent"
         if carried is not None:
             return "sent" if carried else "recomputed"
-        if _kept_by_fcb279c(state, key):
+        if report.get("kind") in ("rebalance", "urgent") and _kept_by_fcb279c(state, key):
             return "unconfirmed"
         if not (sent := _alert_logged(state, report)):
             return "sent"
@@ -1013,10 +1034,11 @@ def _by_its_time(sent: dict, report: dict) -> str:
     return "unconfirmed"
 
 
-def _older_records(state: dict) -> None:
+def _older_records(state: dict, quiet: bool = False) -> None:
     """Bring what older code saved of the latest alert into this version's
     shape, before a recompute replaces it or the retry queue's outcome lands
-    on it. A "sent" older code marked without a report id is judged once,
+    on it (``quiet``: the page's reading, nothing logged — the run logs what
+    it changes). A "sent" older code marked without a report id is judged once,
     while the log and the batch say what they do (_saved_status), and kept
     so (judged) — and one with an id, if the batch says its email carried
     others. An email older code sent after its Recompute replaced the
@@ -1040,9 +1062,8 @@ def _older_records(state: dict) -> None:
     alert's (older code's: this version's own alerts armed none that came
     too late), or those of the latest report older code saved (no email
     status) though it isn't that alert — and the batch it armed as that
-    email went out, whatever its orders (_armed_on_delivery). The last
-    alert's judged too late, 7502033's list of the orders the page offered
-    in their window that holds them alone (_offered_by_7502033) is emptied."""
+    email went out, whatever its orders (_armed_on_delivery). This
+    version's own records it leaves as they are."""
     for key in ("last_alert", "last_report_meta"):
         meta = state.get(key)
         if not (meta and meta.get("email") == "sent" and not meta.get("judged")):
@@ -1050,7 +1071,7 @@ def _older_records(state: dict) -> None:
         email = _saved_status(state, key)
         if not meta.get("id") or email != "sent":   # (a report id's: as a batch says)
             meta.update(email=email, judged=True)
-    _delivered_alert(state)
+    _delivered_alert(state, quiet)
     report = state.get("last_report")
     if (not state.get("last_alert") and report and report.get("trades")
             and report.get("kind") in ("rebalance", "urgent")
@@ -1075,26 +1096,19 @@ def _older_records(state: dict) -> None:
         saved = (record or {}).get("report") or {}
         if not saved.get("trades"):
             continue
-        judged = "late" in record
-        late = record["late"] if judged else _older_late(state, saved, record.get("email"))
+        late = record["late"] if "late" in record else _older_late(state, saved,
+                                                                    record.get("email"))
         record["late"] = late          # (on the last alert: judged once, while the log says)
         if late:
-            _drop_batches(state, saved["session"], _order_set(saved["trades"]))
-        shown = state.get("shown_in_time") or {}
-        if (late and not judged and record is alert and shown.get("session") == saved["session"]
-                and shown.get("orders") == [_as_kept(saved["trades"])]):
-            # 7502033's list of them alone, maybe as it began one, unchecked
-            # (_offered_by_7502033): nothing says they were offered in their
-            # window — nor that a recompute here putting them back puts back
-            # orders you could place
-            shown["orders"] = []
+            _drop_batches(state, saved["session"], _order_set(saved["trades"]), quiet)
     sent = _last_alert_email(state)
     if sent.get("at") and sent.get("session") and datetime.fromisoformat(
             sent["at"]) > alert_deadline(sent["session"], sent.get("kind")):
-        _drop_batches(state, sent["session"])
+        _drop_batches(state, sent["session"], quiet=quiet)
 
 
-def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None) -> None:
+def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None,
+                  quiet: bool = False) -> None:
     """Drop the batches armed for ``session`` with these ``orders``
     (_order_set) — or, none given, those armed as its alert email went out
     (_armed_on_delivery): their orders came too late to place
@@ -1104,12 +1118,13 @@ def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None) 
                     and (_order_set(b["trades"]) == orders if orders is not None
                          else _armed_on_delivery(state, b)))]
     if len(kept) < len(_batches(state)):
-        log.warning("dropping the auto-record batch older code armed for the %s alert: "
-                    "its orders came too late to place", session)
+        if not quiet:
+            log.warning("dropping the auto-record batch older code armed for the %s alert: "
+                        "its orders came too late to place", session)
         _keep_batches(state, kept)
 
 
-def _delivered_alert(state: dict) -> None:
+def _delivered_alert(state: dict, quiet: bool = False) -> None:
     """The orders of the last alert email that went out, in their window (as
     the log says: _emailed_late), are the alert on the page if no saved
     signal carries them, and the batch auto-record was armed with as it went
@@ -1137,8 +1152,10 @@ def _delivered_alert(state: dict) -> None:
             continue
         if not any(r.get("session") == session and _order_set(r.get("trades")) == orders
                    for r in (issued, state.get("last_report") or {})):
-            log.warning("the %s alert's email carried orders no saved signal did (an earlier "
-                        "version's recompute replaced them): they're the alert", session)
+            if not quiet:
+                log.warning("the %s alert's email carried orders no saved signal did (an "
+                            "earlier version's recompute replaced them): they're the alert",
+                            session)
             _adopt_as_alert(state, session, kind, batch["trades"], batch.get("ledger_version"),
                             _computed_at(state, batch))
         return
@@ -2683,7 +2700,9 @@ def _run_daily(services: Services, state: dict, force: bool, send: bool,
                                "late": too_late}
         if not expired and orders not in shown:
             shown = [*shown, orders]
-    state["shown_in_time"] = {"session": report.session, "orders": shown}
+    # (checked: each of them as it went on — one of older code's lists may
+    # hold orders it never checked: _offered)
+    state["shown_in_time"] = {"session": report.session, "orders": shown, "checked": True}
     if mail is not None:
         subject, text, html, fills = mail
         emailed = _send_or_queue(state, subject, text, html, clock, report.kind,

@@ -170,7 +170,7 @@ def test_a_new_alert_held_up_past_its_window_is_never_sent(outbox, monkeypatch, 
     st, page = _never_sent(svc, monkeypatch, wall, res, "2026-11-09", before=None)
     assert st["last_alert"]["late"] is True and page["alert"]["late"] is True
     assert st["undecided"] and "last_decision_period" not in st
-    assert st["shown_in_time"] == {"session": "2026-11-09", "orders": []}
+    assert st["shown_in_time"] == {"session": "2026-11-09", "orders": [], "checked": True}
     assert page["notes"][-1] == _late("Tue Nov 10")
     svc.pos = 6                                       # Tuesday's close decides again
     wall["t"] = et("2026-11-10 16:40").timestamp()

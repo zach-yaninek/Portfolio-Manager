@@ -966,32 +966,42 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   again), and unconfirmed once that batch is gone (its next session's run booked
   it, or cleared it with auto-record off), whenever the send is logged — or if its
   log, one email long, has moved on to another (a problem report, say): any alert
-  email for the session and kind marked it. And from 57a45c1 to 913c8b1, older code
+  email for the session and kind marked an alert's (a check-in it marked carried no
+  orders, and reads as sent). And from 57a45c1 to 913c8b1, older code
   marked an email queued before report ids "sent" on the records of its session and
   kind, by those alone — so, on a Recompute that retried the queue first, the
   orders its rebuild found, under a report id of their own: a "sent" with a report
   id reads recomputed while the batch that email armed as it went out says it
   carried other orders (those are then the alert on the page: below). Each of these
-  readings is made once, on the first run after the upgrade, and kept; the page
-  reads them so before it. Orders
+  readings is made once, on the first run after the upgrade, and kept — and before
+  that run (catch-up's refit holding the job lock, say), the page reads what older
+  code saved as it will: which orders are the alert, their email, whether they came
+  too late, the batches auto-record books (it saves nothing: the run does). Orders
   put back that older code saved as not emailed read as the alert's email. A
   report older code saved that becomes the alert keeps the status it took as
   the signal's too, so the two read alike once the batch that said it goes.
   Whether orders older code saved came too late to place is judged once, and
-  kept with the alert (the page reads it so before that run): by when their email
+  kept with the alert: by when their email
   went out, as its log says — not by the report's time, which older code's
-  Recompute stamped anew; for orders it saved as recomputed (other orders than the
-  report before them), only if something says that email carried them — or, the
+  Recompute stamped anew; for orders it saved as recomputed, only if something says
+  that email carried them: they were other orders than the report before them, which
+  may have been another recompute's — so they may be the very orders the email
+  carried, found again by a Recompute after the window, and with nothing saying
+  which, they read too late (nothing pre-selected, but you can still tick them) —
+  as orders its Recompute found after the window, which no email carried, must. Or — the
   log having moved on to a later email, or saying (it or a batch) that email
-  carried other orders, or having none (alerts paused), as the page offered them:
+  carried other orders, or having none (alerts paused) — as the page offered them:
   7502033 kept which orders it offered in their window, as this version does, so
   orders its Recompute put back after the window, unflagged, read in time — but on
   a Recompute of a session older code ran, it began that list with the last
   alert's orders, taken as offered then however late they were computed (it
-  checked only its own flag, which no version before it set), so a list of one
-  entry says nothing, and is emptied once its orders are judged too late (a
-  recompute here that puts them back doesn't take it for them); else by when they
-  were computed. Orders whose
+  checked only its own flag, which no version before it set), and begun so after
+  the window it took no more: a list of its with one entry says nothing, whatever
+  alert is on the page — a recompute here reads the orders on the page as offered
+  in time instead, unless they came too late, as for older code that kept no list
+  (so orders 7502033's own run offered in time, its Recompute after the window then
+  finding others it flagged, read too late if a recompute here finds them again;
+  this version marks its own lists). Else by when they were computed. Orders whose
   email went out after the window they name (older code sent and armed until
   the close) read too late to place, and the batch it armed with them goes,
   kept as the alert or not — and so does the batch it armed as a late email went
@@ -1011,7 +1021,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   auto-record books what reached you. Once any email
   older code queued goes out from here and neither saved signal carries its orders
   (older code's Recompute replaced the report while it waited), those orders —
-  its fills', or its text's — are the alert on the page, sent. So are those of an
+  its fills', or its text's — are the alert on the page, sent, and offered in their
+  window (a recompute here after it that finds them again puts back orders you could
+  place, beside any a recompute here offered in it). So are those of an
   email older code sent itself in their window, from 1fd8331 on, after its
   Recompute replaced them (fcb279c's replaced its last alert too: those orders read
   recomputed):
