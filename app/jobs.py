@@ -846,14 +846,19 @@ def _obsolete(services: Services, state: dict, message: dict) -> tuple[str, str]
 def _withdraw(state: dict, message: dict, status: str, why: str) -> None:
     """Withdraw a trade alert unsent and unarmed (_obsolete says why): out
     of the retry queue if it waits there, its signal marked, and a batch
-    older code armed for it dropped with it (_drop_its_batch).
+    older code armed for it dropped with it (_drop_its_batch) — unfunded,
+    as the next close decides again; acted on, only where the email log
+    stops before its session (_log_stops_before). Else an alert email for
+    it may have gone out, carrying orders the trades recorded since may be
+    part of: the batch stays, for the close to hold for you to reconcile.
     The message says how (``withdrawn``): its sender decides what follows."""
     log.warning("not sending %r: %s", message["subject"], why)
     message["withdrawn"] = status
     if state.get("pending_email") is message:
         state.pop("pending_email")
     _mark_email(state, message, status)
-    _drop_its_batch(state, message)
+    if status == "unfunded" or _log_stops_before(state, message["session"]):
+        _drop_its_batch(state, message)
 
 
 def _decided_nothing(state: dict, message: dict) -> None:
@@ -1517,7 +1522,8 @@ def _its_batch(state: dict, message: dict) -> str | None:
     went out before: they emailed a recompute too, re-arming its orders, and
     the first reached you (1fd8331's batch, armed as it went out, reads the
     same: once older code's log moved past that email, nothing tells the
-    batch from theirs, and it goes too)."""
+    batch from theirs, and it goes too — withdrawn, where the log says no
+    such email went out: _withdraw)."""
     if _priority(message) != 3:
         return None
     session = message.get("session")
@@ -1548,44 +1554,88 @@ def _drop_its_batch(state: dict, message: dict) -> None:
     session = _its_batch(state, message)
     if session is None:
         return
-    log.warning("dropping the auto-record batch older code armed for the %s alert: "
-                "its email never went out", session)
+    log.warning(_DROPPING_UNSENT, session)
     _keep_batches(state, [b for b in _batches(state)
                           if not (b["alert_session"] == session
                                   and b.get("ledger_version") is None)])
 
 
+_DROPPING_UNSENT = ("dropping the auto-record batch older code armed for the %s alert: its "
+                    "email went unsent, and the email log names no alert email for it")
+
+
+def _log_stops_before(state: dict, session: str) -> bool:
+    """Whether the email log shows that no alert email for ``session`` went
+    out: it logs no email; or the last it logs went out for an earlier
+    session — once an alert for a session goes out, the retry queue keeps
+    no email for an earlier one (the first email versions and 1fd8331
+    emptied their one slot on any send; from 7f23859 on, a trade alert
+    takes those with it: _supersedes), and no later run makes one; or,
+    naming no session (a problem report, a reconciliation notice), the
+    last went out before that session closed."""
+    sent = state.get("last_email")
+    if not sent:
+        return True
+    if sent.get("session") is not None:
+        return sent["session"] < session
+    return datetime.fromisoformat(sent["at"]) < _closed(session)
+
+
 def _drop_unsent_batches(state: dict, quiet: bool = False) -> None:
-    """Drop the batch older code armed for an alert whose email its retry
-    queue dropped unsent: a saved trade alert signal of its session (the last
-    alert's, or the latest report's) says so — "expired", its deadline passed
-    (fcb279c to e015f5a); "withdrawn", a trade recorded after its session
-    closed (214cc1f to e015f5a) — and no alert email for that session is
-    logged (_its_batch). Those versions left that batch for auto-record to
-    book, or to hold for you to reconcile, though no email carried its
-    orders; 913c8b1 on took it with the email, as this version's retry does
-    (_drop_its_batch). Another email's signal says nothing of the alert's:
-    a check-in for its session that expired over a weekend, before the
-    close that books the batch, leaves it. (A Recompute of theirs that found
-    other orders after that — or a hold, before or after it, with no alert
-    of their own saved — left nothing to say so, nor did older code that
-    dropped the email without a mark, or put another in its place in the
-    queue: that batch is still booked.)"""
+    """Drop the batch older code armed for an alert whose email went
+    unsent, which older code left (this version's retry takes it with the
+    email: _drop_its_batch, _withdraw). A saved signal of its session — the
+    last alert's, or the latest report's — says an email for it went
+    unsent ("expired", its deadline passed; withdrawn, WITHDRAWN: its
+    orders acted on, or their buys unfunded), or one waits in the retry
+    queue in the alert's place, and:
+
+    - the email log stops before the session (_log_stops_before): no alert
+      email for it went out, whatever email the signal is of — a forced
+      run's check-in that took the alert's place in older code's one slot,
+      then expired over a weekend, say;
+    - or a trade alert's signal says expired or unfunded, and no alert
+      email for the session is logged (_last_alert_email): once older
+      code's log moved past one that went out in time (a check-in a forced
+      run emailed for the session, say), nothing tells the batch from one
+      whose orders no email carried, and it goes too.
+
+    Older code left that batch for auto-record to book, or to hold for you
+    to reconcile, though no email may have carried its orders: the first
+    email versions' own email (expired, fcb279c to e015f5a; withdrawn,
+    214cc1f to e015f5a: 913c8b1 on took it with the email), or 1fd8331's in
+    its place, with fills (expired, fcb279c to 5f877e3; withdrawn, e59ec07
+    to 5f877e3; unfunded, 1379039 to 5f877e3). Withdrawn — trades recorded
+    since — where the log names the session, it stays: the close holds it
+    for you to reconcile, as an alert email for it may have gone out. A
+    check-in's signal where the log names the session says nothing of the
+    alert's: one that expired over a weekend leaves the batch to the close.
+    (A Recompute of theirs that found other orders after that — or a hold,
+    before or after it, with no alert of their own saved — left nothing to
+    say so, nor did older code that dropped the email without a mark; nor
+    does a check-in of the session's that went out, logged in the alert's
+    place: that batch is still booked.)"""
     alert = state.get("last_alert") or {}
-    expired = {saved.get("session") for record, saved in (
-                   (alert, alert.get("report") or {}),
-                   (state.get("last_report_meta") or {}, state.get("last_report") or {}))
-               if record.get("email") in ("expired", *WITHDRAWN)
-               and saved.get("kind") in ("rebalance", "urgent")}
-    expired -= {None, _last_alert_email(state).get("session")}
-    for session in sorted(expired):
+    saved = [(record.get("email"), report) for record, report in (
+                 (alert, alert.get("report") or {}),
+                 (state.get("last_report_meta") or {}, state.get("last_report") or {}))]
+    unsent = {report.get("session") for status, report in saved
+              if status in ("expired", *WITHDRAWN)}
+    pending = state.get("pending_email") or {}
+    if _priority(pending) != 3:                  # an email in the alert's place
+        unsent.add(pending.get("session"))
+    gone = {session for session in unsent - {None} if _log_stops_before(state, session)}
+    gone |= {report.get("session") for status, report in saved
+             if status in ("expired", "unfunded")
+             and report.get("kind") in ("rebalance", "urgent")}
+    gone -= {None, _last_alert_email(state).get("session")}
+    for session in sorted(gone):
         kept = [b for b in _batches(state)
                 if not (b["alert_session"] == session and b.get("ledger_version") is None)]
         if len(kept) == len(_batches(state)):
             continue
         if not quiet:
-            log.warning("dropping the auto-record batch older code armed for the %s alert: "
-                        "its email never went out", session)
+            log.warning(_DROPPING_UNSENT, session)
         _keep_batches(state, kept)
 
 

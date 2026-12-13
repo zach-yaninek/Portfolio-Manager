@@ -910,27 +910,45 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   first), and the page turns from expired to withdrawn: both unsent, neither booked
   nor checked, nothing waiting for either. The first
   email versions armed auto-record with an alert's orders when they computed it,
-  email or not: dropped unsent, the alert takes that batch with it — as does the
-  email a later version's `pfm daily --force` queued in its place, with fills (from
-  1fd8331 on, older code armed only on delivery). Not if an alert email for its
+  email or not: dropped unsent — expired, or withdrawn as unfunded — the alert
+  takes that batch with it, as does the email a later version's `pfm daily
+  --force` queued in its place, with fills (from 1fd8331 on, older code armed only
+  on delivery); withdrawn because you acted on its orders, only where the email
+  log says no alert email for its session went out (below), else the batch stays
+  for the close to hold for you to reconcile: one may have gone out, carrying
+  orders the trades recorded since are part of. Not if an alert email for its
   session went out before — the last trade alert sent is logged apart from later
   emails: they emailed a recompute too, and armed its orders in place of the
   first's, perhaps the very ones it carried, found again, or others, which are
   booked though no email carried them in time: nothing tells the two apart. But
-  older code logged only the last email: once its log moved past that alert email
-  (a check-in a forced run emailed for the session, say), nothing says it went
-  out, and the batch goes with the later one — 1fd8331's too, armed as its email
-  went out in time: you record those orders. Where older code's retry dropped the
-  email and left the batch — expired, fcb279c to e015f5a; withdrawn, a trade
-  recorded after its session closed, 214cc1f to e015f5a — the first run here
-  drops that, its session's saved alert signal saying so (a check-in's says
-  nothing of it: one that expired over a weekend leaves the batch to the
-  close). Nothing says so where a Recompute of theirs found other orders after
-  that, or a hold, before or after it, with no alert of theirs saved; nor where
-  7f23859 or 4fc071a dropped it after the close without a word, or where the
-  first versions or 1fd8331, keeping only the last email that failed in the
-  queue, put a later one in its place (a forced run's check-in, say): that
-  batch is booked. Until its email goes out in time the page
+  older code logged only the last email: once its log moved past that alert
+  email (a check-in a forced run emailed for the session, say), nothing says it
+  went out, and the batch goes with the later one — 1fd8331's too, armed as its
+  email went out in time: you record those orders — or, withdrawn, is held for
+  you to reconcile, as is one whose orders no email carried: where the first
+  versions emailed a check-in for the session, and a forced run then armed and
+  queued the alert, only when the logged email went out differs, and that says
+  nothing of when the alert was computed. Where older code's retry dropped the
+  email and left the batch — the first versions' own: expired, fcb279c to
+  e015f5a; withdrawn (you recorded its orders, or a trade dated after its
+  session), 214cc1f to e015f5a; or 1fd8331's in its place, carrying fills:
+  expired, fcb279c to 5f877e3; withdrawn, e59ec07 to 5f877e3; unfunded, 1379039
+  to 5f877e3 — the first run here decides as this version's retry would, by its
+  session's saved signal. The log says no alert email for a session went out
+  where it stops before it: it logs no email, or the last it logs went out for
+  an earlier session (once an alert for a session goes out, the retry queue
+  keeps nothing for an earlier one, and no later run makes one), or, naming no
+  session (a problem report), before it closed. Then any email of that session
+  that went unsent, or that waits in the queue in the alert's place, says the
+  batch goes: a forced run's check-in that took the alert's place in the first
+  versions' one slot, sent here or expired over a weekend. Where the log names
+  the session, a check-in's says nothing of the alert's: one that expired over a
+  weekend leaves the batch to the close. Nothing says so where a Recompute of
+  theirs found other orders after that, or a hold, before or after it, with no
+  alert of theirs saved; nor where 7f23859 or 4fc071a dropped it after the close
+  without a word; nor, once a check-in for the session or a problem report went
+  out after it closed, where a forced run's check-in took the alert's place in
+  the queue: that batch is booked. Until its email goes out in time the page
   doesn't say auto-record will book them, nor reads orders a recompute finds equal
   to them as emailed — nor, for any batch, beside orders other than the ones it
   holds. Each email is tied to the report it carried by an id (one queued before

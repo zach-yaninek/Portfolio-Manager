@@ -3421,13 +3421,15 @@ def _held_by_e59ec07s_recompute(svc, at):
 
 def _dropped_by_older_codes_retry(status):
     """Older code's retry took the email waiting in the queue out of it
-    unsent — "expired": fcb279c to e015f5a, its deadline passed (the close,
-    before e59ec07; then the 15:30 end of the window); "withdrawn": 214cc1f
-    to e015f5a, a trade recorded after its session closed, nothing saying
-    when its orders were computed — marking so each saved signal of its
-    session and kind (it was queued before reports had ids), and left the
-    batch the first email versions armed with its orders (913c8b1 on took
-    it with the email)."""
+    unsent, marking so each saved signal of its session and kind (it was
+    queued before reports had ids), and left the batch the first email
+    versions armed with its orders. Their own email: "expired", fcb279c to
+    e015f5a, its deadline passed (the close, before e59ec07; then the 15:30
+    end of the window); "withdrawn", 214cc1f to e015f5a, you recorded its
+    orders or a trade dated after its session (913c8b1 on took the batch
+    with the email). 1fd8331's in its place, carrying fills: "expired",
+    fcb279c to 5f877e3; "withdrawn", e59ec07 to 5f877e3; "unfunded",
+    1379039 to 5f877e3."""
     st = load_state()
     queued = st.pop("pending_email")
     for key, report in (("last_report_meta", st.get("last_report")),
@@ -3665,9 +3667,11 @@ def _made_urgent():
     state_mod.save_state(st)
 
 
-@pytest.mark.parametrize("kind", ["rebalance", "urgent"])
+@pytest.mark.parametrize("kind,forced", [("rebalance", False), ("urgent", False),
+                                         ("rebalance", True)],
+                         ids=["rebalance", "urgent", "1fd8331's email in its place"])
 def test_a_batch_the_first_email_versions_armed_goes_once_older_code_withdrew_its_email(
-        outbox, monkeypatch, kind):
+        outbox, monkeypatch, kind, forced):
     """Check of 5f877e3 (F2, a reconciliation hold, there since 214cc1f):
     bbab40b queued Monday's $1,200 while SMTP was down, auto-record on,
     arming it with them as it computed them. You sold 1 TLT on Tuesday at
@@ -3680,11 +3684,19 @@ def test_a_batch_the_first_email_versions_armed_goes_once_older_code_withdrew_it
     913c8b1 on took that batch with the email, as this version's own
     withdrawal does (_withdraw): the first run here drops it
     (_drop_unsent_batches), and the close books and holds nothing — an
-    urgent alert's alike (its signal is a trade alert's too)."""
+    urgent alert's alike. Check of ce73ef9: so it does where 1fd8331's
+    `pfm daily --force` queued its email in that one's place, with fills,
+    and e59ec07's (to 5f877e3's) retry withdrew it, the sale recorded since,
+    leaving the batch (it took none with an email carrying fills): the log
+    stops before the session (_log_stops_before). (Older code marked no
+    email with fills "withdrawn_since_close": from bc245b5 on, when it was
+    queued says when its orders were computed.)"""
     svc, rec = _services(auto=True)
     _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
     if kind == "urgent":
         _made_urgent()
+    if forced:
+        _queued_by_older_codes_forced_run("2026-11-09 18:00", 1.0, shape="1fd8331")
     rec["t"] = et("2026-11-10 09:00")
     svc.ledger.record_trade("TLT", "sell", 1, 85.0, "2026-11-10")
     _dropped_by_older_codes_retry("withdrawn")
@@ -3713,12 +3725,14 @@ def test_a_batch_the_first_email_versions_armed_goes_as_this_version_drops_a_lat
     `pfm daily --force` at 18:00, SMTP still down, found them again and
     queued its email in that one's place, with their fills (it armed
     nothing). This version's retry drops that email unsent — its deadline
-    passed; or, you having sold 1 TLT on Tuesday at 09:00, withdrawn — but,
-    carrying fills, it took no batch with it (_its_batch), and only the next
-    run dropped the batch (_drop_unsent_batches): Tuesday's close, run late
-    with that retry in it, booked the $1,200 no email had carried, or held
-    them for you to reconcile. The retry now decides as the next run would,
-    at once: the batch goes, and the close books and holds nothing."""
+    passed — but, carrying fills, it took no batch with it (_its_batch), and
+    only the next run dropped the batch (_drop_unsent_batches): Tuesday's
+    close, run late with that retry in it, booked the $1,200 no email had
+    carried. Withdrawn, you having sold 1 TLT on Tuesday at 09:00, the batch
+    stayed — 5f877e3's next run left it too — and the close held them for
+    you to reconcile, whenever it ran. The retry now decides at once: the
+    batch goes (the log stops before the session: _withdraw), and the close
+    books and holds nothing."""
     svc, rec = _services(auto=True)
     _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
     _queued_by_older_codes_forced_run("2026-11-09 18:00", 1.0, shape="1fd8331")
@@ -3807,9 +3821,11 @@ FRI = "2026-11-06"                      # the Friday before
 REBALANCE_MON = "[PFM] Rebalance: 2 trades for Mon Nov 9 · market BULL"
 
 
+@pytest.mark.parametrize("checked_in", ["2026-11-06 17:00", "2026-11-06 16:40"],
+                         ids=["after the alert went out", "before a forced run armed it"])
 @pytest.mark.parametrize("retry", ["e59ec07's", "this version's"])
 def test_a_batch_stays_when_a_check_in_of_its_session_expires_over_the_weekend(
-        outbox, monkeypatch, retry):
+        outbox, monkeypatch, retry, checked_in):
     """Found mutation-testing the check of 5f877e3 (a booking lost, there
     since 5f877e3): bbab40b or 1fd8331 emailed Friday's $1,200 in time, at
     16:40, auto-record on, arming it with them; its `pfm daily --force` at
@@ -3822,7 +3838,12 @@ def test_a_batch_stays_when_a_check_in_of_its_session_expires_over_the_weekend(
     went out, and dropped the batch: Monday's close booked none of the
     orders you were emailed in time. A check-in's email says nothing of the
     alert's: only a trade alert's signal counts (_drop_unsent_batches), and
-    Monday's close books the $1,200."""
+    Monday's close books the $1,200. Check of ce73ef9 (documented): so it
+    does where bbab40b's run at 16:40 found a hold and emailed a check-in,
+    and its forced run at 17:00 armed the $1,200 and queued them, never
+    emailed — the state reads the same but for when the logged check-in
+    went out, which says nothing of when the alert was computed: the log
+    names the session, so it doesn't stop before it (_log_stops_before)."""
     svc, rec = _services(auto=True)
     svc.pos -= 1                                                     # Friday's close
     assert jobs.run_daily(svc, now=et("2026-11-06 16:40"))["emailed"] == REBALANCE_MON
@@ -3833,7 +3854,7 @@ def test_a_batch_stays_when_a_check_in_of_its_session_expires_over_the_weekend(
                           "kind": "rebalance", "session": FRI}
     left["pending_fills"] = {"alert_session": FRI, "trades": friday["trades"]}
     state_mod.save_state(left)
-    _checked_in_by_older_code("2026-11-06 17:00", friday)
+    _checked_in_by_older_code(checked_in, friday)
     st = load_state()
     when = et("2026-11-06 18:00").isoformat(timespec="seconds")
     st.update(last_report={**friday, "kind": "hold", "trades": [], "generated_at": when},
@@ -3856,4 +3877,245 @@ def test_a_batch_stays_when_a_check_in_of_its_session_expires_over_the_weekend(
     assert FRI not in [b["alert_session"] for b in jobs._batches(load_state())]
     assert _held(svc) == pytest.approx(
         {"TLT": held["TLT"] - 15, "SPY": held.get("SPY", 0) + 1200 / 700})
+    svc.ledger.close()
+
+
+# ------------------------------------------------------------ the check of ce73ef9
+
+
+THURSDAY_CHECK_IN = {"at": "2026-11-05T16:40:00-05:00", "subject": CHECK_IN, "kind": "hold",
+                     "session": "2026-11-05"}
+PROBLEM = {"at": "2026-11-06T09:00:00-05:00", "subject": "[PFM] Problem: daily job failed",
+           "kind": "error", "session": None}
+
+
+@pytest.mark.parametrize("logged", ["nothing", "Thursday's check-in",
+                                    "a problem report before the close"])
+@pytest.mark.parametrize("retry", ["e59ec07's", "this version's"])
+def test_a_batch_goes_when_a_check_in_took_its_alerts_place_and_expired_over_the_weekend(
+        outbox, monkeypatch, retry, logged):
+    """Check of ce73ef9 (F2, a booking — ce73ef9): bbab40b computed Friday's
+    $1,200 while SMTP was down, auto-record on, arming it with them, and
+    queued them; its `pfm daily --force` at 17:00, SMTP still down, found a
+    hold and queued a check-in in their place — the queue's one slot — till
+    Sunday at 17:00. It expired unsent over the weekend, at e59ec07's run on
+    Sunday or this version's tick on Monday. ce73ef9 counted only a trade
+    alert's signal, and Monday's close booked the $1,200, which no email
+    carried. The log stops before the session (_log_stops_before) — it logs
+    no email; or Thursday's check-in, for an earlier session; or a problem
+    report sent before Friday's close — so no alert email for it went out,
+    and an email for it was queued: the first run here drops the batch, and
+    Monday's close books nothing."""
+    svc, rec = _services(auto=True)
+    svc.pos -= 1                                                     # Friday's close
+    _failing_then(monkeypatch, outbox, fail_times=1)
+    assert jobs.run_daily(svc, now=et("2026-11-06 16:40"))["emailed"] is None
+    st = load_state()
+    friday = st["last_report"]
+    left = {k: st[k] for k in KEPT}
+    left["pending_fills"] = {"alert_session": FRI, "trades": friday["trades"]}
+    if logged != "nothing":
+        left["last_email"] = THURSDAY_CHECK_IN if logged.startswith("Thursday") else PROBLEM
+    when = et("2026-11-06 17:00").isoformat(timespec="seconds")
+    left.update(last_report={**friday, "kind": "hold", "trades": [], "generated_at": when},
+                last_attempt_at=when,
+                pending_email={"subject": CHECK_IN, "text": "t", "html": None, "kind": "hold",
+                               "session": FRI, "queued_at": when, "error": "smtp down"})
+    state_mod.save_state(left)
+    held = _held(svc)
+    if retry == "e59ec07's":
+        _expired_by_older_codes_retry()
+    rec["t"] = et("2026-11-09 09:35")
+    jobs.run_daily(svc, now=et("2026-11-09 09:35"))                # Monday's tick
+    st = load_state()
+    assert "pending_email" not in st and st["last_report_meta"]["email"] == "expired"
+    assert not jobs._batches(st)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-09 16:40")
+    jobs.run_daily(svc, now=et("2026-11-09 16:40"))                # Monday's close
+    assert FRI not in [b["alert_session"] for b in jobs._batches(load_state())]
+    assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("logged", ["nothing", "Friday's check-in"])
+def test_a_batch_goes_when_a_check_in_took_its_alerts_place_in_the_queue(
+        outbox, monkeypatch, logged):
+    """Check of ce73ef9 (F2, a booking, there before it): bbab40b computed
+    Monday's $1,200 while SMTP was down, auto-record on, arming it with
+    them, and queued them; its `pfm daily --force` at 17:00, SMTP still
+    down, found a hold and queued a check-in in their place. This version's
+    tick on Tuesday sent that check-in, and the close booked the $1,200 no
+    email carried (DESIGN.md said so). The log stops before the session
+    (_log_stops_before), and an email for it waits in the queue: the first
+    run here drops the batch before it sends the check-in, and the close
+    books nothing."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    st = load_state()
+    when = et("2026-11-09 17:00").isoformat(timespec="seconds")
+    st.update(last_report={**st["last_report"], "kind": "hold", "trades": [],
+                           "generated_at": when},
+              last_attempt_at=when,
+              pending_email={"subject": CHECK_IN, "text": "t", "html": None, "kind": "hold",
+                             "session": S, "queued_at": when, "error": "smtp down"})
+    if logged != "nothing":
+        st["last_email"] = {"at": "2026-11-06T16:40:00-05:00", "subject": CHECK_IN,
+                            "kind": "hold", "session": FRI}
+    state_mod.save_state(st)
+    held = _held(svc)
+    rec["t"] = et("2026-11-10 09:35")
+    jobs.run_daily(svc, now=et("2026-11-10 09:35"))                # Tuesday's tick
+    st = load_state()
+    assert CHECK_IN in outbox and "pending_email" not in st
+    assert not jobs._batches(st)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
+    assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+def _checked_in_then_queued(svc, shape, first, orders=None):
+    """Monday's alert — its orders as ``orders`` makes them, if given — then
+    a check-in emailed for its session, then the alert queued again:
+    ``first`` "the alert" — ``shape``'s code emailed it in time at 16:40,
+    arming auto-record with its orders; its `pfm daily --force` at 17:00
+    found a hold and emailed a check-in, logged in the alert's place; its
+    `--force` at 18:00, SMTP down, found the alert again and queued it. "a
+    check-in": bbab40b's run at 16:40 found a hold and emailed a check-in,
+    and ``shape``'s forced run at 18:00 found the alert and queued its email
+    (bbab40b's armed its orders as it computed them: orders no email
+    carried)."""
+    _emailed_by_older_code(svc, "bbab40b" if first == "a check-in" else shape)
+    st = load_state()
+    if orders is not None:
+        st["last_report"] = orders(st["last_report"])
+        st["pending_fills"]["trades"] = st["last_report"]["trades"]
+    monday = st["last_report"]
+    if first == "a check-in":
+        st.pop("pending_fills")
+    state_mod.save_state(st)
+    _checked_in_by_older_code("2026-11-09 16:40" if first == "a check-in"
+                              else "2026-11-09 17:00", monday)
+    _queued_by_older_codes_forced_run("2026-11-09 18:00", 1.0, shape=shape, orders_of=monday)
+    return monday
+
+
+@pytest.mark.parametrize("shape,first,retry,then", [
+    ("1fd8331", "the alert", "older", None), ("1fd8331", "the alert", "this version's", None),
+    ("bbab40b", "the alert", "older", None), ("bbab40b", "the alert", "this version's", None),
+    ("bbab40b", "a check-in", "older", None), ("bbab40b", "a check-in", "this version's", None),
+    ("1fd8331", "the alert", "this version's", "a problem report")],
+    ids=["1fd8331, emailed in time, e59ec07's retry", "1fd8331, emailed in time, this version's",
+         "bbab40b, emailed in time, 214cc1f's retry", "bbab40b, emailed in time, this version's",
+         "bbab40b, a check-in only, 214cc1f's retry", "bbab40b, a check-in only, this version's",
+         "1fd8331, emailed in time, then a problem report, this version's"])
+def test_a_batch_is_held_once_a_forced_runs_email_is_withdrawn_after_a_check_in_moved_the_log_on(
+        outbox, monkeypatch, shape, first, retry, then):
+    """Check of ce73ef9 (F3, a reconciliation hold lost — ce73ef9): 1fd8331
+    or bbab40b emailed Monday's $1,200 in time, at 16:40, arming auto-record
+    with them; its `pfm daily --force` at 17:00 found a hold and emailed a
+    check-in for the session — older code logged only the last email — and
+    its `--force` at 18:00, SMTP down, found the $1,200 again and queued
+    them. You sold 1 TLT on Tuesday at 09:00 and recorded it, and that email
+    was withdrawn: by 214cc1f's (to e015f5a's) retry, or e59ec07's (to
+    5f877e3's) of 1fd8331's, marking it so and leaving the batch; or by this
+    version's. ce73ef9 dropped the batch, logging that its email never went
+    out, and Tuesday's close held nothing: orders you were emailed in time,
+    which the sale may be part of, went unasked. The log doesn't stop before
+    the session (_log_stops_before): the batch stays, and the close holds it
+    for you to reconcile, as 5f877e3's did — also where bbab40b's run at
+    16:40 emailed a check-in and its forced run armed the $1,200 and queued
+    them, orders no email carried: nothing tells the two apart (DESIGN.md).
+    A problem report that went out after the session closed moves the log
+    on as a check-in does: it names no session, and nothing says it went
+    out before the alert."""
+    svc, rec = _services(auto=True)
+    _checked_in_then_queued(svc, shape, first)
+    if then == "a problem report":                 # at 17:00, in the check-in's place
+        st = load_state()
+        st["last_email"] = {**PROBLEM, "at": "2026-11-09T17:00:00-05:00"}
+        state_mod.save_state(st)
+    assert [_orders(b["trades"]) for b in jobs._batches(load_state())] == [MONDAY]
+    rec["t"] = et("2026-11-10 09:00")
+    svc.ledger.record_trade("TLT", "sell", 1, 85.0, "2026-11-10")
+    if retry == "older":
+        _dropped_by_older_codes_retry("withdrawn")
+    held = _held(svc)
+    rec["t"] = et("2026-11-10 09:50")
+    jobs.run_daily(svc, now=et("2026-11-10 09:50"))                # the first run here
+    st = load_state()
+    assert "pending_email" not in st
+    assert st["last_report_meta"]["email"] in ("withdrawn", "withdrawn_since_close")
+    assert [_orders(b["trades"]) for b in jobs._batches(st)] == [MONDAY]
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))          # Tuesday's close
+    assert res["status"] == "awaiting_reconciliation"
+    assert [h["alert_session"] for h in load_state()["needs_reconciliation"]["holds"]] == [S]
+    assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+def _buys_up(report):
+    """``report``'s orders with their buys up by 40%: $1,680 of SPY against
+    the $1,200 of TLT sold — the $500 cash funds them, $0 doesn't."""
+    return {**report, "trades": [
+        dict(t, dollars=t["dollars"] * 1.4, quantity=t["quantity"] * 1.4)
+        if t["side"] == "buy" else t for t in report["trades"]]}
+
+
+@pytest.mark.parametrize("shape,first,retry", [
+    ("1fd8331", "the alert", "older"), ("1fd8331", "the alert", "this version's"),
+    ("1fd8331", "a check-in", "older"), ("1fd8331", "a check-in", "this version's"),
+    ("1fd8331", "nothing", "older")],
+    ids=["1fd8331, emailed in time, 1379039's retry", "1fd8331, emailed in time, this version's",
+         "bbab40b's check-in only, 1379039's retry", "bbab40b's check-in only, this version's",
+         "bbab40b's alert queued, 1379039's retry"])
+def test_a_batch_goes_once_a_forced_runs_email_is_withdrawn_unfunded(
+        outbox, monkeypatch, shape, first, retry):
+    """Check of ce73ef9 (F1, pinned — the claim that only this version's own
+    withdrawal took the batch at once was wrong): Monday's alert (sell TLT
+    $1,200, buy SPY $1,680), then 1fd8331's `pfm daily --force` at 18:00,
+    SMTP down, queued it again with its fills — after 1fd8331 emailed it in
+    time and a check-in moved the log on; after bbab40b emailed only a
+    check-in and its forced run armed the orders; or after bbab40b queued
+    it, arming them (the log stops before the session). You set the cash to
+    $0 on Tuesday at 09:00: the email was withdrawn, its buys unfunded — by
+    1379039's (to 5f877e3's) retry, which marked it so and left the batch
+    (it took none with an email carrying fills), or by this version's, at
+    the close. The batch goes (_drop_unsent_batches, _withdraw) — the next
+    close decides again, sized from the cash then — as an expired email's
+    does, though the log may have moved past one that carried its orders in
+    time (DESIGN.md): the close books and holds nothing."""
+    svc, rec = _services(auto=True)
+    if first == "nothing":
+        _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+        st = load_state()
+        monday = st["last_report"] = _buys_up(st["last_report"])
+        st["pending_fills"]["trades"] = monday["trades"]
+        state_mod.save_state(st)
+    else:
+        monday = _checked_in_then_queued(svc, "1fd8331" if first == "the alert" else "bbab40b",
+                                         first, orders=_buys_up)
+    if first != "the alert":                      # 1fd8331's, in the first one's place
+        _queued_by_older_codes_forced_run("2026-11-09 18:30", 1.0, shape=shape,
+                                          orders_of=monday)
+    assert [_orders(b["trades"]) for b in jobs._batches(load_state())] == [
+        [("SPY", "buy", 1680), ("TLT", "sell", -1200)]]
+    assert load_state()["pending_email"]["fills"]
+    rec["t"] = et("2026-11-10 09:00")
+    svc.ledger.set_cash(0.0)
+    if retry == "older":
+        _dropped_by_older_codes_retry("unfunded")
+    held = _held(svc)
+    _failing_then(monkeypatch, outbox, fail_times=100)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    res = jobs.run_daily(svc, now=et("2026-11-10 16:40"))          # the first run here: the close
+    st = load_state()
+    assert res["status"] == "processed" and not st.get("needs_reconciliation")
+    assert S not in [b["alert_session"] for b in jobs._batches(st)]
+    assert _held(svc) == held                                        # none booked
     svc.ledger.close()
