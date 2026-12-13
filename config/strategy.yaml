@@ -9,11 +9,21 @@ risk_free_symbol: "^IRX"
 n_regimes: 2
 jump_penalty: 35.0            # default lambda; per-asset values come from notebook CV
 feature_halflives: [5, 21, 63]
+# Fitting window for every jump model, live (weekly refit, fit_models.py) and in
+# backtests. Results are sensitive to it (DESIGN.md 12.6): before 2026-12 the
+# backtests trained from 2008 but live refits used each series' full history.
+# 2008 = first year nearly every universe ETF exists; includes a full bear.
+train_start: "2008-01-01"
 
-# Estimation (DESIGN.md section 4.3)
+# Estimation (DESIGN.md section 4.3). 2026-12 review (12.3): every
+# robustification tested worse — more shrinkage, lagged conditioning, longer
+# mean halflives — so these stay; live now estimates on the same online
+# (causal) regime paths as the backtest instead of smoothed ones.
 ewma_halflife_days: 252       # recency weighting inside each regime
 mean_shrinkage: 0.25          # regime mean -> unconditional mean
 corr_shrinkage: 0.10          # correlation -> identity
+regime_lag_days: 0            # 1 = predictive conditioning (tested worse: 0.74 vs 0.80)
+forecast_source: persistence  # persistence | gbt — GBT forecasts are shown, not traded (12.4)
 
 # Optimization — backtest-validated 2026-06-12 (scripts/backtest_sweeps.py,
 # ETF universe 2014-2026; see data/backtests/sweep_results.csv)
@@ -25,8 +35,14 @@ target_vol_annual: 0.12       # annualized vol budget when objective: target_vol
 # is exempt from max_weight by design (beta, not a bet).
 market_blend: 0.25
 market_blend_symbol: SPY
-max_weight: 0.30              # sweep peaked at 0.50, held to 0.30 for single-name risk
-no_trade_band: 0.02           # min |w_target - w_current| to surface a trade
+# Single stocks stay in the universe for analytics but aren't optimized over:
+# picked without hindsight they added no edge (12.2). Held stock positions form
+# an "outside the strategy" sleeve that is never auto-sold. [] restores them.
+exclude_categories: [stock]
+# 2026-12 review (12.7): 0.40 beat 0.30 in every training window and over
+# 2007-2026; the single-name concern behind 0.30 is gone with stocks excluded.
+max_weight: 0.40
+no_trade_band: 0.01           # drops sub-1% dust orders; performance-neutral at monthly cadence
 
 # Execution decision layer: smart trading rule (Li-Mulvey-Fabozzi 2026) —
 # rebalance only when expected gain over the forecast horizon beats the cost
@@ -34,7 +50,7 @@ no_trade_band: 0.02           # min |w_target - w_current| to surface a trade
 # 0.97->1.00, turnover 12.2x->4.8x; robust when realized costs double to
 # 10bps. Do NOT over-assume costs: a 10bps assumption suppressed good trades
 # and tested worse (6.5%/0.78).
-trade_rule: smart             # band | smart | smart_band
+trade_rule: smart_band        # band | smart | smart_band (smart rule, then the band)
 assumed_cost_bps: 5.0
 cash_symbol: "BIL"            # fallback sleeve when no asset clears the risk-free rate
 
@@ -42,10 +58,19 @@ cash_symbol: "BIL"            # fallback sleeve when no asset clears the risk-fr
 # trigger value is within noise of no-trigger (kept as cheap tail insurance)
 regime_trigger_threshold: 0.7
 regime_trigger_consecutive_closes: 1
+regime_trigger_enabled: true  # Sharpe-neutral in every test; insurance between decisions
 
 # PDT guard (DESIGN.md section 10)
 pdt_day_trade_budget: 3
 pdt_window_business_days: 5
 
-# Forecasting
-forecast_horizon_days: 5      # predict regime one week ahead
+# Decision cadence, shared by backtests and the live alert job: decisions on the
+# first session of each month (+ the regime trigger in between). 2026-12 review:
+# same or better Sharpe than weekly in every test, smaller drawdowns, ~5-7
+# trade days a year instead of ~9-10.
+rebalance_frequency: monthly
+
+# Smart-rule horizon = holding period until the next decision (5 for weekly,
+# ~21 sessions for monthly); 21 tested best across all training windows. Also
+# the GBT label horizon in forecasters.ipynb (forecast to the next decision).
+forecast_horizon_days: 21

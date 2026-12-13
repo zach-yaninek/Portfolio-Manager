@@ -25,11 +25,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.4"]
-app = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "apscheduler>=3.10"]
+app = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "apscheduler>=3.10,<4",
+       "python-multipart>=0.0.9"]
 notebooks = ["jupyterlab>=4", "matplotlib>=3.8"]
 
+[project.scripts]
+pfm = "app.cli:main"
+
 [tool.setuptools.packages.find]
-include = ["core*"]
+include = ["core*", "app*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
