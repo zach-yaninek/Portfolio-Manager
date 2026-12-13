@@ -913,9 +913,14 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   email or not: dropped unsent, the alert takes that batch with it (not if an alert
   email for its session went out before — the last trade alert sent is logged apart
   from later emails: they emailed a recompute too, and armed its orders in place of
-  the first's), and until its email goes out in time the page doesn't say
-  auto-record will book them — nor, for any batch, beside orders other than the
-  ones it holds. Each email is tied to the report it carried by an id (one queued before
+  the first's, perhaps the very ones it carried, found again); where e59ec07 to
+  e015f5a's retry dropped it and left the batch, the first run here drops that, its
+  session's saved signal saying expired (a Recompute of theirs since that found
+  other orders, or a hold with no alert of theirs saved, left nothing to say so:
+  that batch is booked). Until its email goes out in time the page
+  doesn't say auto-record will book them, nor reads orders a recompute finds equal
+  to them as emailed — nor, for any batch, beside orders other than the ones it
+  holds. Each email is tied to the report it carried by an id (one queued before
   ids, by its session, kind and orders): a later recompute of the same session never
   replaces the orders of an email that went out or is still being retried (once it
   expired or was withdrawn, a recompute's orders take their place), and reads as
@@ -1055,10 +1060,19 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   `pfm daily --force` sent a second alert email for the session late (1fd8331 and
   the first email versions emailed a session they computed again): 1fd8331 armed
   nothing after the close, keeping the first email's batch, but the first versions
-  armed the late orders, and nothing tells the two apart. What that email carried,
-  where the batch armed as it went out says (older code logged no orders), stays in
-  the log once the batch goes: a recompute here that finds those orders again reads
-  them sent, too late to place. The first email versions' batch beside a report
+  armed what the forced run found — the late orders, or, found the same, the very
+  ones the first email carried in time — and nothing tells the two apart. What that
+  email carried, where the batch armed as it went out says (older code logged no
+  orders), stays in the log once the batch goes: a recompute here that finds those
+  orders again reads them sent, too late to place. 1fd8331's batch from the first
+  email, beside a forced run's that found other orders, reads as armed as the late
+  one went out too, and the log keeps its orders as the late email's, though that
+  one carried the forced run's: nothing tells it from fills 1fd8331's tick armed as
+  it sent a queued email late, before the close. So the first email's orders, found
+  again, read sent, too late to place (they went out, perhaps in time), and the
+  forced run's read recomputed; taking a batch's orders only for an email sent by
+  the close would read both recomputed, the first email's as never sent. The
+  first email versions' batch beside a report
   1fd8331's Recompute saved after theirs (it armed nothing) reads as armed so, like
   1fd8331's fills there: its orders are kept, though that email may not have
   carried them (below). One the
@@ -1123,13 +1137,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   booked if the email went out in time (late, it goes: either reading says so),
   and the page shows the Recompute's orders as unconfirmed, beside the note that
   auto-record books them. Beside a report 1fd8331's Recompute saved after theirs
-  (it armed nothing; 1fd8331 or 57a45c1 sending the email), that batch reads as
-  1fd8331's fills, armed as the email went out — nothing tells them apart: in
-  their window its orders are the alert, sent, and auto-record books them, though
-  the email carried the orders it was queued with; late, they're kept in the log
-  as what it carried (above). One bc245b5 or 2a3a7fd sent from their retry queue left less: they
-  dropped that batch and logged only the email's dollars, so its orders are
-  neither on the page nor booked, and the Recompute's read recomputed.
+  (it armed nothing), that batch reads as 1fd8331's fills, armed as the email went
+  out — nothing tells them apart. Sent in their window by a version from 1fd8331 to
+  1379039, its orders are the alert, sent, and auto-record books them, though the
+  email carried the orders it was queued with; sent late (by 1fd8331 to c301356 —
+  from e59ec07 on it expired unsent: above), they're kept in the log as what it
+  carried (above). While the email still waits in the retry queue, that batch reads
+  as this version's queued alert's: not armed. One bc245b5 to 2a3a7fd sent from
+  their retry queue left less: they dropped that batch and logged only the email's
+  dollars, so its orders are neither on the page nor booked, and the Recompute's
+  read recomputed; from 1e1362b on, the version sending it armed auto-record with
+  the orders the email carried, and those are booked.
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);
   the password goes to the macOS Keychain (`pfm-smtp`) when available. Port 587 must
   offer STARTTLS before the login or any order is sent (465 is TLS from the start).

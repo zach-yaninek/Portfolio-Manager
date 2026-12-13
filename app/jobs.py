@@ -967,9 +967,14 @@ def _armed_on_delivery(state: dict, batch: dict) -> bool:
     batch's (a later version's recompute says nothing of it) — but for
     1fd8331's Recompute after the first email versions' (it armed nothing):
     their batch reads so then too, its orders whatever they computed last,
-    and nothing tells the two apart."""
+    and nothing tells the two apart — once that email went out: theirs for
+    an alert whose email still waits in the retry queue isn't armed until it
+    goes out in time (_its_batch), as this version's."""
     if batch.get("ledger_version") is not None:
         return True
+    pending = state.get("pending_email")
+    if pending and _its_batch(state, pending) == batch["alert_session"]:
+        return False
     report = state.get("last_report") or {}
     return bool((state.get("last_report_meta") or {}).get("ledger_version") is None
                 and state.get("last_report_ledger_version") is None
@@ -1161,6 +1166,7 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     that email carried kept in the log where the batch armed as it went out
     says (_armed_on_delivery, _email_carried). This version's own records it
     leaves as they are."""
+    _drop_unsent_batches(state, quiet)
     meta = state.get("last_report_meta") or {}
     if (meta.get("email") == "unconfirmed" and meta.get("judged") and not meta.get("id")
             and (state.get("last_report") or {}).get("kind") not in ("rebalance", "urgent")):
@@ -1280,8 +1286,10 @@ def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None,
     or one an earlier email armed in time, where older code's forced run
     (`pfm daily --force`) sent a second one late: 1fd8331 armed nothing
     after the close, but nothing tells its batch from the first versions',
-    armed with the late orders. Its orders came too late to place, or no
-    email carried them in time — but for that last."""
+    armed with what the forced run found (the late orders, or, found the
+    same, the very ones the first email carried in time). Its orders came
+    too late to place, or no email carried them in time — but for that
+    last."""
     kept = [b for b in _batches(state)
             if not (b["alert_session"] == session
                     and (orders is None or _order_set(b["trades"]) == orders))]
@@ -1540,6 +1548,33 @@ def _drop_its_batch(state: dict, message: dict) -> None:
     _keep_batches(state, [b for b in _batches(state)
                           if not (b["alert_session"] == session
                                   and b.get("ledger_version") is None)])
+
+
+def _drop_unsent_batches(state: dict, quiet: bool = False) -> None:
+    """Drop the batch the first email versions armed for an alert whose email
+    older code's retry queue dropped unsent, its deadline passed: a saved
+    signal of its session says "expired" (the last alert's, or the latest
+    report's), and no alert email for that session is logged (_its_batch).
+    e59ec07 to e015f5a left that batch for auto-record to book, though no
+    email carried its orders; 913c8b1 on took it with the email, as this
+    version's retry does (_drop_its_batch). (A Recompute of theirs after
+    that, finding other orders — or a hold, with no alert of their own saved
+    — left nothing to say the email expired: that batch is still booked.)"""
+    alert = state.get("last_alert") or {}
+    expired = {saved.get("session") for record, saved in (
+                   (alert, alert.get("report") or {}),
+                   (state.get("last_report_meta") or {}, state.get("last_report") or {}))
+               if record.get("email") == "expired"}
+    expired -= {None, _last_alert_email(state).get("session")}
+    for session in sorted(expired):
+        kept = [b for b in _batches(state)
+                if not (b["alert_session"] == session and b.get("ledger_version") is None)]
+        if len(kept) == len(_batches(state)):
+            continue
+        if not quiet:
+            log.warning("dropping the auto-record batch older code armed for the %s alert: "
+                        "its email never went out", session)
+        _keep_batches(state, kept)
 
 
 def _email_clock(waits_for_you: bool) -> str:

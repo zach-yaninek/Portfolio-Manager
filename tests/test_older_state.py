@@ -3119,7 +3119,9 @@ def test_fills_armed_as_a_late_email_went_out_arent_booked_beside_a_later_recomp
     out after its window goes too: that email's fills, or orders no email
     carried in time (the first email versions armed every report's orders)
     — or, where older code's forced run sent a second alert email late,
-    the fills an earlier one armed in time, nothing telling them apart
+    the fills an earlier one armed in time, or the very orders it carried,
+    armed again as the first versions' forced run found them the same,
+    nothing telling them apart
     (test_a_batch_beside_a_second_alert_email_a_forced_run_sent_late_goes)."""
     svc, rec = _services(auto=True)
     _queued_by_older_code(svc, monkeypatch, outbox, shape)
@@ -3335,9 +3337,10 @@ def _emailed_again_by_older_codes_forced_run(shape, at, found):
     state_mod.save_state(st)
 
 
-@pytest.mark.parametrize("shape", ["bbab40b", "1fd8331"])
+@pytest.mark.parametrize("shape,found", [("bbab40b", 1.5), ("1fd8331", 1.5), ("bbab40b", 1.0)],
+                         ids=["bbab40b", "1fd8331", "bbab40b, the same orders"])
 def test_a_batch_beside_a_second_alert_email_a_forced_run_sent_late_goes(
-        outbox, monkeypatch, shape):
+        outbox, monkeypatch, shape, found):
     """Check of eb22d1e (P3): older code emailed Monday's $1,200 in time, at
     16:40, auto-record on, arming it with them. Its `pfm daily --force` on
     Tuesday at 16:05 — after the close, Tuesday's not yet final, so it
@@ -3349,17 +3352,250 @@ def test_a_batch_beside_a_second_alert_email_a_forced_run_sent_late_goes(
     $1,200 its first email carried in time, which e83814c booked too. The
     saved states are alike — a batch without a ledger version for the
     session of an alert email that went out late — and nothing tells them
-    apart: that batch goes (DESIGN.md), and nothing is booked."""
+    apart: that batch goes (DESIGN.md), and nothing is booked. Check of
+    6d14309: so does the first versions' batch where the forced run found the
+    same $1,200 — the very orders their first email carried in time, which
+    e83814c booked too."""
     svc, rec = _services(auto=True)
     _emailed_by_older_code(svc, shape)
-    _emailed_again_by_older_codes_forced_run(shape, "2026-11-10 16:05", 1.5)
+    _emailed_again_by_older_codes_forced_run(shape, "2026-11-10 16:05", found)
     _older_recompute(shape, "2026-11-10 16:10", "hold")
     armed = [_orders(b["trades"]) for b in jobs._batches(load_state())]
-    assert armed == [MORE if shape == "bbab40b" else MONDAY]
+    assert armed == [MORE if (shape, found) == ("bbab40b", 1.5) else MONDAY]
     held = _held(svc)
     svc.advance_on_refresh = True
     rec["t"] = et("2026-11-10 16:40")
     jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
     assert not jobs._batches(load_state())
     assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+# ------------------------------------------------------------ the check of 6d14309
+
+
+def _recomputed_by_e59ec07(svc, at, found):
+    """e59ec07's Recompute signal now at ``at`` (send=False): it saved what
+    it found — a scale of Monday's orders — as the latest report and the last
+    alert, under a ledger version and a report id, and left the email in the
+    retry queue and the batch the first email versions armed as they were."""
+    st = load_state()
+    report = {**st["last_report"], "generated_at": et(at).isoformat(timespec="seconds")}
+    report["trades"] = [dict(t, dollars=t["dollars"] * found, quantity=t["quantity"] * found)
+                        for t in report["trades"]]
+    marks = {"ledger_version": svc.ledger.trades_version(), "id": "e59ec07" + "1" * 25,
+             "email": None if found == 1.0 else "recomputed"}
+    st.update(last_report=report, last_alert={"report": report, **marks},
+              last_report_meta=dict(marks))
+    state_mod.save_state(st)
+
+
+def _held_by_e59ec07s_recompute(svc, at):
+    """e59ec07's Recompute signal now at ``at`` found a hold: it saved that as
+    the latest report, under a ledger version and a report id, not emailed,
+    and left the last alert as it was."""
+    st = load_state()
+    report = {**st["last_report"], "kind": "hold", "trades": [],
+              "generated_at": et(at).isoformat(timespec="seconds")}
+    st.update(last_report=report,
+              last_report_meta={"ledger_version": svc.ledger.trades_version(),
+                                "id": "e59ec07" + "2" * 25, "email": None})
+    state_mod.save_state(st)
+
+
+def _expired_by_older_codes_retry():
+    """e59ec07's (to e015f5a's) retry dropped the email waiting in the queue
+    unsent once its deadline — the 15:30 end of the window — had passed,
+    marking "expired" the saved signals of its session, and left the batch
+    the first email versions armed with its orders (913c8b1 on took it with
+    the email)."""
+    st = load_state()
+    queued = st.pop("pending_email")
+    st["last_report_meta"] = {**(st.get("last_report_meta") or {}), "email": "expired"}
+    if (st.get("last_alert") or {}).get("report", {}).get("session") == queued["session"]:
+        st["last_alert"]["email"] = "expired"
+    state_mod.save_state(st)
+
+
+@pytest.mark.parametrize("case", ["queued", "re-armed", "recomputed, the same",
+                                  "recomputed, others", "recomputed, then a hold"])
+def test_a_batch_the_first_email_versions_armed_goes_once_older_code_dropped_its_email_unsent(
+        outbox, monkeypatch, case):
+    """Check of 6d14309 (P3, a booking, there since e59ec07): bbab40b queued
+    Monday's $1,200 while SMTP was down, auto-record on, arming it with them
+    as it computed them — its Recompute at 18:00, cash added, re-armed it
+    with $1,800; or, after an upgrade, e59ec07's Recompute at 18:10 saved the
+    $1,200 or $1,800 as the last alert, leaving the batch. e59ec07's (to
+    e015f5a's) retry on Tuesday at 15:35, SMTP still down, dropped the email
+    unsent, its deadline passed, marking it expired, and left the batch:
+    e83814c booked its orders at Tuesday's close, though no email carried
+    them, and its page said auto-record would book an expired alert. 913c8b1
+    on took that batch with the email, as this version's retry does
+    (_drop_its_batch): it goes, and nothing is booked — also where e59ec07's
+    Recompute at 15:40 found a hold, and only the last alert says expired.
+    (One that found other orders put them in its place, "recomputed"; with
+    no alert of its own saved, a hold left nothing to say it: then nothing
+    tells that the email expired, and the batch is still booked.)"""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    if case == "re-armed":
+        _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)
+    elif case.startswith("recomputed"):
+        _recomputed_by_e59ec07(svc, "2026-11-09 18:10", 1.5 if case.endswith("others") else 1.0)
+    _expired_by_older_codes_retry()
+    if case.endswith("a hold"):
+        _held_by_e59ec07s_recompute(svc, "2026-11-10 15:40")
+    assert [b.get("ledger_version") for b in jobs._batches(load_state())] == [None]
+    held = _held(svc)
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 15:45")
+    alert = _page(client).get("alert")
+    assert alert is None or (alert["email"], alert["auto_record"]) == ("expired", False)
+    rec["t"] = et("2026-11-10 15:50")
+    jobs.run_daily(svc, now=et("2026-11-10 15:50"))                # the first run here
+    assert not jobs._batches(load_state())
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
+    assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+def _back_by_1fd8331s_recompute(monday, at):
+    """1fd8331's Recompute signal now at ``at``, the cash taken back out: it
+    saved Monday's orders again as the latest report, and left the batch and
+    the retry queue as they were."""
+    st = load_state()
+    when = et(at).isoformat(timespec="seconds")
+    st.update(last_report={**monday, "generated_at": when}, last_attempt_at=when)
+    state_mod.save_state(st)
+
+
+def test_orders_a_recompute_here_finds_while_the_first_versions_email_waits_read_not_emailed(
+        outbox, monkeypatch):
+    """Check of 6d14309 (P3, the page, there since 5c0a07e): bbab40b queued
+    Monday's $1,200 while SMTP was down, auto-record on, arming it with them;
+    its Recompute at 18:00, cash added, re-armed it with $1,800; 1fd8331's at
+    18:30, the cash back out, saved the $1,200, arming nothing. After the
+    upgrade, SMTP still down, a Recompute here on Tuesday at 09:45, cash
+    added again, found the $1,800. No email had gone out — the $1,200 still
+    waited in the retry queue — but they read sent: the batch, beside
+    1fd8331's report with other orders, read as armed as an email went out
+    (_armed_on_delivery), and so stayed once the email expired. The first
+    email versions' batch for an alert whose email still waits in the queue
+    isn't armed until it goes out in time (_its_batch, armed_alerts): the
+    $1,800 read recomputed — not emailed — and nothing is booked."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, "bbab40b")
+    monday = load_state()["last_report"]
+    _older_recompute("bbab40b", "2026-11-09 18:00", 1.5)            # re-armed: the $1,800
+    _back_by_1fd8331s_recompute(monday, "2026-11-09 18:30")         # arms nothing
+    held = _held(svc)
+    client = _client(monkeypatch, svc)
+    _failing_then(monkeypatch, outbox, fail_times=100)              # SMTP down all day
+    rec["t"] = et("2026-11-10 09:35")
+    jobs.run_daily(svc, now=et("2026-11-10 09:35"))                # the first run here
+    _optimizer_finds(svc, 1.5)                                      # cash added again
+    rec["t"] = et("2026-11-10 09:45")
+    _recompute(client, monkeypatch, "2026-11-10 09:45")
+    st = load_state()
+    assert st["pending_email"]["session"] == S                      # still queued
+    assert st["last_report_meta"]["email"] == "recomputed"
+    _pin(monkeypatch, "2026-11-10 09:48")
+    page = _page(client)
+    assert (_orders(page["trades"]), page["email"]) == (MORE, "recomputed")
+    assert (_orders(page["alert"]["trades"]), page["alert"]["email"]) == (MONDAY, "queued")
+    rec["t"] = et("2026-11-10 15:35")
+    jobs.run_daily(svc, now=et("2026-11-10 15:35"))                # the email expires
+    st = load_state()
+    assert "pending_email" not in st and not jobs._batches(st)
+    _pin(monkeypatch, "2026-11-10 15:40")
+    assert _page(client)["email"] == "recomputed"
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
+    assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+@pytest.mark.parametrize("found", [1.0, 1.5])
+def test_orders_found_again_after_a_forced_runs_late_email_read_as_its_batch_says(
+        outbox, monkeypatch, found):
+    """Check of 6d14309 (P3, documented): 1fd8331 emailed Monday's $1,200 in
+    time, at 16:40, auto-record on, arming it with its fills. Its `pfm daily
+    --force` on Tuesday at 16:05 found $1,800, cash added, and emailed them
+    late, arming nothing after the close; no Recompute followed. The first
+    run here drops the batch — the email the log holds went out late — and
+    the log keeps its orders as that email's (_armed_on_delivery: no ledger
+    version, beside a report with others), though it carried the $1,800: the
+    $1,200 went out in time, in the first. A Recompute here that finds the
+    $1,200 again reads them sent, too late to place; one that finds the
+    $1,800, recomputed. Nothing tells this from 1fd8331's tick sending a
+    queued email late before the close, arming the batch with what it
+    carried, where both read right — and taking the batch's orders only up to
+    the close would read the $1,200 not emailed (DESIGN.md). Nothing is
+    booked."""
+    svc, rec = _services(auto=True)
+    _emailed_by_older_code(svc, "1fd8331")
+    _emailed_again_by_older_codes_forced_run("1fd8331", "2026-11-10 16:05", 1.5)
+    fills = load_state()["pending_fills"]
+    assert _orders(fills["trades"]) == MONDAY and "ledger_version" not in fills
+    held = _held(svc)
+    client = _client(monkeypatch, svc)
+    _optimizer_finds(svc, found)
+    rec["t"] = et("2026-11-10 16:20")
+    _recompute(client, monkeypatch, "2026-11-10 16:20")
+    st = load_state()
+    assert not jobs._batches(st)
+    assert st["last_alert_email"]["orders"] == [list(o) for o in jobs._order_set(fills["trades"])]
+    _pin(monkeypatch, "2026-11-10 16:22")
+    orders, email = (MONDAY, "sent") if found == 1.0 else (MORE, "recomputed")
+    assert _as_read(_page(client)) == (orders, email, (orders, email, True, False, False))
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
+    assert _held(svc) == held                                        # none booked
+    svc.ledger.close()
+
+
+def _queued_by_older_codes_forced_run(at, found):
+    """bbab40b's `pfm daily --force` at ``at``, SMTP down: it computed
+    Monday's session again — ``found``, a scale of its orders — saved that as
+    the latest report, armed auto-record with it, and left its email in the
+    retry queue."""
+    _older_recompute("bbab40b", at, found)
+    st = load_state()
+    st["pending_email"] = {"subject": REBALANCE_TUE, "text": "orders", "html": "<p>orders</p>",
+                           "kind": "rebalance", "session": S,
+                           "queued_at": et(at).isoformat(timespec="seconds"), "error": "smtp down"}
+    state_mod.save_state(st)
+
+
+@pytest.mark.parametrize("retry", ["e59ec07's", "this version's"])
+def test_a_batch_stays_when_a_forced_runs_email_expires_beside_one_that_went_out(
+        outbox, monkeypatch, retry):
+    """Check of 6d14309: bbab40b emailed Monday's $1,200 in time, at 16:40,
+    auto-record on, arming it with them; its `pfm daily --force` at 18:00,
+    SMTP down, found the same orders, armed them again and queued its email.
+    Dropped unsent on Tuesday at 15:35 by e59ec07's retry or this version's,
+    its deadline passed, that email doesn't take the batch: the first one
+    went out, and nothing tells the very orders it carried, found again, from
+    others the forced run might have found (_its_batch). Tuesday's close
+    books the $1,200."""
+    svc, rec = _services(auto=True)
+    _emailed_by_older_code(svc, "bbab40b")
+    _queued_by_older_codes_forced_run("2026-11-09 18:00", 1.0)
+    _failing_then(monkeypatch, outbox, fail_times=100)
+    if retry == "e59ec07's":
+        _expired_by_older_codes_retry()
+    rec["t"] = et("2026-11-10 15:35")
+    jobs.run_daily(svc, now=et("2026-11-10 15:35"))
+    st = load_state()
+    assert "pending_email" not in st and st["last_report_meta"]["email"] == "expired"
+    assert [_orders(b["trades"]) for b in jobs._batches(st)] == [MONDAY]
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
+    assert not jobs._batches(load_state())
+    assert _held(svc) == pytest.approx(BOOKED)                      # the $1,200
     svc.ledger.close()
