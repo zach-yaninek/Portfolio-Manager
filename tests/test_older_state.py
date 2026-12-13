@@ -1,14 +1,15 @@
 """State older versions of this app left behind (the check of 913c8b1).
 
 Older code saved no email status, last alert or report ids (bbab40b to
-4fc071a). Its queued email carried no fills (bbab40b to b62bf13: those
-versions armed auto-record with every actionable report they computed,
-email or not), fills without a ledger version (1fd8331), or with one
-(7f23859), armed on delivery. It logged the last email sent, stamped with
-the job's start — when the report was built, too (bbab40b to 7f23859;
-fcb279c on, with when it went out). Each test builds Monday's
-alert (sell TLT $1,200, buy SPY $1,200) as that code left it, then runs
-this version over it."""
+7f23859; 4fc071a, after it, changed only the app's icon: what's said of
+7f23859 here holds for it). Its queued email carried no fills (bbab40b
+to b62bf13: those versions armed auto-record with every actionable
+report they computed, email or not), fills without a ledger version
+(1fd8331), or with one (7f23859), armed on delivery. It logged the last
+email sent, stamped with the job's start — when the report was built,
+too (bbab40b to 7f23859; fcb279c on, with when it went out). Each test
+builds Monday's alert (sell TLT $1,200, buy SPY $1,200) as that code
+left it, then runs this version over it."""
 import contextlib
 import copy
 import logging
@@ -2951,4 +2952,146 @@ def test_the_report_7f23859_emailed_is_the_alert_as_it_saved_it(outbox, monkeypa
         alert = _page(client)["alert"]
         assert (alert["email"], alert["auto_record"], alert.get("market"), alert["notes"]) == (
             "sent", True, report["market"], report["notes"])
+    svc.ledger.close()
+
+
+# ------------------------------------------------------------ the check of e5ca706
+
+
+def test_a_note_older_code_kept_that_the_orders_its_email_carried_came_too_late_goes(
+        outbox, monkeypatch):
+    """Check of e5ca706 (P3): as in the test of 649e375's check above,
+    066d733 to 913c8b1 saved the $1,800 as the last alert while SMTP was
+    down, and their tick at 18:20 sent the queued $1,200 in their window,
+    arming auto-record with them, and marked the $1,800 sent. Their
+    Recompute back to the $1,200 ran on Tuesday at 15:45, after the 15:30
+    end of the window, and saved them as the latest report, noting that
+    they came too late to place. They're the alert, sent, and Tuesday's
+    close books them — but the page kept that note beside them. Their
+    email went out in their window: the note goes, as it does from orders
+    older code flagged too late that their email carried in time."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, "7f23859")
+    monday = load_state()["last_report"]
+    _older_recompute("7f23859", "2026-11-09 18:00", 1.5)
+    more = {**load_state()["last_report"], "generated_at": "2026-11-09T18:10:00-05:00"}
+    _sent_by_older_codes_retry("2026-11-09 18:20")                 # in the window
+    st = load_state()
+    v = st["pending_fills"]["ledger_version"]
+    st["last_alert"] = {"report": more, "ledger_version": v, "email": "sent",
+                        "id": "066d733" + "1" * 25, "late": False}
+    st["last_report"] = {**monday, "generated_at": "2026-11-10T15:45:00-05:00",
+                         "notes": [*(monday.get("notes") or []), jobs._too_late_note(S, False)]}
+    st["last_report_meta"] = {"ledger_version": v, "email": "recomputed",
+                              "id": "066d733" + "2" * 25}
+    st["shown_in_time"] = {"session": S, "orders": [jobs._as_kept(more["trades"])]}
+    state_mod.save_state(st)
+    client = _client(monkeypatch, svc)
+    for at in ("2026-11-10 15:48", "2026-11-10 15:52"):            # before the first run, after
+        if at > "2026-11-10 15:50":
+            rec["t"] = et("2026-11-10 15:50")
+            assert jobs.run_daily(svc, now=et("2026-11-10 15:50"))["status"] == "up_to_date"
+        _pin(monkeypatch, at)
+        page = _page(client)
+        assert (_as_read(page), _too_late_notes(page)) == (
+            (MONDAY, "sent", (MONDAY, "sent", False, True, False)), [])
+    st = load_state()
+    assert jobs.read_older_records(copy.deepcopy(st)) == st         # read once, and kept
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close books them
+    assert _held(svc) == pytest.approx(BOOKED)
+    svc.ledger.close()
+
+
+def test_a_note_older_code_kept_that_other_orders_came_too_late_stays(outbox, monkeypatch):
+    """As in the test above — but 066d733's to 913c8b1's Recompute on
+    Tuesday at 15:45, after the window, found $2,400, more cash added, and
+    noted on the latest report that they came too late to place. No email
+    carried those: the note is true, and stays beside the $1,200 their
+    email carried in its window, made the alert, which Tuesday's close
+    books."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, "7f23859")
+    monday = load_state()["last_report"]
+    _older_recompute("7f23859", "2026-11-09 18:00", 1.5)
+    more = {**load_state()["last_report"], "generated_at": "2026-11-09T18:10:00-05:00"}
+    _sent_by_older_codes_retry("2026-11-09 18:20")                 # in the window
+    st = load_state()
+    v = st["pending_fills"]["ledger_version"]
+    st["last_alert"] = {"report": more, "ledger_version": v, "email": "sent",
+                        "id": "066d733" + "1" * 25, "late": False}
+    twice = [dict(t, dollars=t["dollars"] * 2, quantity=t["quantity"] * 2)
+             for t in monday["trades"]]
+    st["last_report"] = {**monday, "generated_at": "2026-11-10T15:45:00-05:00", "trades": twice,
+                         "notes": [*(monday.get("notes") or []), jobs._too_late_note(S, False)]}
+    st["last_report_meta"] = {"ledger_version": v, "email": "recomputed",
+                              "id": "066d733" + "2" * 25}
+    st["shown_in_time"] = {"session": S, "orders": [jobs._as_kept(more["trades"])]}
+    state_mod.save_state(st)
+    client = _client(monkeypatch, svc)
+    for at in ("2026-11-10 15:48", "2026-11-10 15:52"):            # before the first run, after
+        if at > "2026-11-10 15:50":
+            rec["t"] = et("2026-11-10 15:50")
+            assert jobs.run_daily(svc, now=et("2026-11-10 15:50"))["status"] == "up_to_date"
+        _pin(monkeypatch, at)
+        page = _page(client)
+        assert (_as_read(page), _too_late_notes(page)) == (
+            ([("SPY", "buy", 2400), ("TLT", "sell", -2400)], "recomputed",
+             (MONDAY, "sent", False, True, False)),
+            [jobs._too_late_note(S, False)])
+    st = load_state()
+    assert jobs.read_older_records(copy.deepcopy(st)) == st         # read once, and kept
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close books them
+    assert _held(svc) == pytest.approx(BOOKED)
+    svc.ledger.close()
+
+
+def test_orders_older_code_found_again_after_their_email_went_out_late_read_sent_too_late(
+        outbox, monkeypatch):
+    """Check of e5ca706 (the item left open by 649e375's check, P3): as in
+    the test of 649e375's check above, 57a45c1 to c301356 saved the $1,800
+    as the last alert while SMTP was down — but their tick sent the queued
+    $1,200 on Tuesday at 15:35, after the 15:30 end of the window, arming
+    auto-record with them, and marked the $1,800 sent. Their Recompute at
+    15:45, the cash back, found the $1,200 again and saved them as the
+    latest report, "recomputed", under an id of their own. The page said
+    they weren't emailed. They read sent, too late to place: the email
+    that carried them went out after their window. The $1,800, offered on
+    the page in their window though never emailed, stay the alert, as
+    before; nothing is booked."""
+    svc, rec = _services(auto=True)
+    _queued_by_older_code(svc, monkeypatch, outbox, "7f23859")
+    monday = load_state()["last_report"]
+    _older_recompute("7f23859", "2026-11-09 18:00", 1.5)
+    more = {**load_state()["last_report"], "generated_at": "2026-11-09T18:10:00-05:00"}
+    _sent_by_older_codes_retry("2026-11-10 15:35")                 # after the window
+    st = load_state()
+    v = st["pending_fills"]["ledger_version"]
+    st["last_alert"] = {"report": more, "ledger_version": v, "email": "sent",
+                        "id": "57a45c1" + "1" * 25}
+    st["last_report"] = {**monday, "generated_at": "2026-11-10T15:45:00-05:00"}
+    st["last_report_meta"] = {"ledger_version": v, "email": "recomputed",
+                              "id": "57a45c1" + "2" * 25}
+    state_mod.save_state(st)
+    held = _held(svc)
+    client = _client(monkeypatch, svc)
+    for at in ("2026-11-10 15:48", "2026-11-10 15:52"):            # before the first run, after
+        if at > "2026-11-10 15:50":
+            rec["t"] = et("2026-11-10 15:50")
+            assert jobs.run_daily(svc, now=et("2026-11-10 15:50"))["status"] == "up_to_date"
+        _pin(monkeypatch, at)
+        page = _page(client)
+        assert (_as_read(page), _too_late_notes(page)) == (
+            (MONDAY, "sent", (MORE, "recomputed", False, False, False)),
+            [jobs._too_late_note(S, False)])
+    st = load_state()
+    assert st["last_report_meta"]["email"] == "sent"
+    assert jobs.read_older_records(copy.deepcopy(st)) == st         # read once, and kept
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close
+    assert _held(svc) == held                                        # too late: none booked
     svc.ledger.close()

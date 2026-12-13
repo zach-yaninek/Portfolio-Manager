@@ -978,7 +978,7 @@ def _armed_on_delivery(state: dict, batch: dict) -> bool:
 def _saved_status(state: dict, key: str) -> str | None:
     """The email status saved with the signal at ``key`` (last_report_meta,
     last_alert) — as older code's records read too. One it saved without
-    a status (bbab40b to 4fc071a kept none) is "queued" while an email in the
+    a status (bbab40b to 7f23859 kept none) is "queued" while an email in the
     retry queue carries its orders (_carries). Else, if the last trade alert
     that went out was for its session and kind: "sent" if it carried its
     orders, "recomputed" if it carried others (_email_carried: these were
@@ -1134,22 +1134,27 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     too, if any (none says nothing yet: an email older code queued, sent
     from here, may). Its orders put back by a recompute, saved as not
     emailed by code before 214cc1f, take the alert's email, as judged,
-    and id (_put_back). And whether orders older code saved came too late to
-    place is judged once, while its email log says when their email went
-    out (_older_late), and kept with the alert — and an alert kept as too
-    late, though the log says the email that carried them went out in their
-    window (7502033 to 9f1861d flagged so the orders older code emailed in
-    time, found again by their Recompute after the window), was offered in
-    time: sent, and the note kept with them (066d733 on), that they came
-    too late to place, goes. Orders that read too late aren't auto-record's
-    to book — this version arms none such — so the batch older code armed
-    with them goes: the last alert's, judged so or kept (older code's flag,
-    or this version's: a recompute here past the window that found the
-    orders older code emailed again, nothing saying when that email went out
-    — its own alerts armed none that came too late), or those of the latest
-    report older code saved (no email status) though it isn't that alert —
-    and the batch it armed as a late email went out, whatever its orders
-    (_armed_on_delivery). This version's own records it leaves as they
+    and id (_put_back). Orders older code's Recompute found again after the
+    email that carried them went out, saved as the latest report only,
+    beside an alert with others — no alert took them: 57a45c1 to c301356
+    sent that email after its window — read sent, judged, where the batch
+    or the log says the email carried them, and too late to place (noted
+    so) if the log says it went out after their window. And whether orders
+    older code saved came too late to place is judged once, while its email
+    log says when their email went out (_older_late), and kept with the
+    alert — and an alert kept as too late, though the log says the email that
+    carried them went out in their window (7502033 to 9f1861d flagged so the
+    orders older code emailed in time, found again by their Recompute after
+    the window), was offered in time: sent, and the note kept with them
+    (066d733 on), that they came too late to place, goes. Orders that read too
+    late aren't auto-record's to book — this version arms none such — so the
+    batch older code armed with them goes: the last alert's, judged so or kept
+    (older code's flag, or this version's: a recompute here past the window
+    that found the orders older code emailed again, nothing saying when that
+    email went out — its own alerts armed none that came too late), or those
+    of the latest report older code saved (no email status) though it isn't
+    that alert — and the batch it armed as a late email went out, whatever its
+    orders (_armed_on_delivery). This version's own records it leaves as they
     are."""
     meta = state.get("last_report_meta") or {}
     if (meta.get("email") == "unconfirmed" and meta.get("judged") and not meta.get("id")
@@ -1200,6 +1205,17 @@ def _older_records(state: dict, quiet: bool = False) -> None:
         # turn unconfirmed once the batch that said so goes
         state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"),
                                          **({"judged": True} if alert.get("judged") else {}))
+    meta = state.get("last_report_meta") or {}
+    if (meta.get("email") == "recomputed" and meta.get("id") and not meta.get("judged")
+            and report and report.get("trades") and _email_carried(state, report)):
+        # older code's Recompute back to the orders its email carried, saved
+        # as the latest report only, beside an alert with others: no alert
+        # took them (57a45c1 to c301356 sent that email after its window) —
+        # sent, and too late to place if the log says it went out so
+        meta.update(email="sent", judged=True)
+        if _emailed_late(state, report) and not any(
+                "came too late to place" in n for n in report.get("notes") or []):
+            report.setdefault("notes", []).append(_too_late_note(report["session"], False))
     older = report if report and "email" not in (state.get("last_report_meta") or {}) else None
     if older is not None and (email := _saved_status(state, "last_report_meta")) is not None:
         # its email's status (older code kept none) judged once — while the
@@ -1267,7 +1283,10 @@ def _delivered_alert(state: dict, quiet: bool = False) -> None:
     newer alert, nor one issued for the session (ISSUED, as judged): a saved
     signal of older code's, with other orders, is a recompute's. No last
     alert saved (bbab40b to 7f23859), the latest report that carries them
-    is made the alert (_older_records)."""
+    is made the alert (_older_records). A note older code kept with the
+    latest report that carries them, that they came too late to place
+    (066d733 to 913c8b1's Recompute back to them after the window), goes:
+    their email carried them in it."""
     sent = _last_alert_email(state)
     session, kind = sent.get("session"), sent.get("kind")
     if not (session and sent.get("at")) or datetime.fromisoformat(
@@ -1291,6 +1310,13 @@ def _delivered_alert(state: dict, quiet: bool = False) -> None:
                             session)
             _adopt_as_alert(state, session, kind, batch["trades"], batch.get("ledger_version"),
                             _computed_at(state, batch))
+            # older code's Recompute back to them after the window (066d733
+            # to 913c8b1) noted on the latest report that they came too late
+            # to place: their email carried them in it — the note goes
+            report = state.get("last_report") or {}
+            if report.get("notes") and (report.get("session"), report.get("kind"),
+                                        _order_set(report.get("trades"))) == (session, kind, orders):
+                report["notes"] = [n for n in report["notes"] if "came too late to place" not in n]
         return
 
 
