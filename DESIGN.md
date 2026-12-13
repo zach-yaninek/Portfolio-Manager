@@ -1051,9 +1051,17 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   that email waited — 1fd8331's fills, without a ledger version, beside a later
   version's Recompute among them), or one the first email versions armed with the
   orders they computed last, which no email carried in time: this version arms
-  none such. What that email carried, where the batch armed as it went out says
-  (older code logged no orders), stays in the log once the batch goes: a recompute
-  here that finds those orders again reads them sent, too late to place. One the
+  none such. So does one an earlier email armed in time, where older code's
+  `pfm daily --force` sent a second alert email for the session late (1fd8331 and
+  the first email versions emailed a session they computed again): 1fd8331 armed
+  nothing after the close, keeping the first email's batch, but the first versions
+  armed the late orders, and nothing tells the two apart. What that email carried,
+  where the batch armed as it went out says (older code logged no orders), stays in
+  the log once the batch goes: a recompute here that finds those orders again reads
+  them sent, too late to place. The first email versions' batch beside a report
+  1fd8331's Recompute saved after theirs (it armed nothing) reads as armed so, like
+  1fd8331's fills there: its orders are kept, though that email may not have
+  carried them (below). One the
   log says was emailed in time stays armed, whenever a recompute stamped it since:
   only orders older code saved without saying whether they came too late are
   judged so (from 57a45c1 it kept a report id, but said nothing of it before
@@ -1096,21 +1104,30 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   orders, found again by such a Recompute after it and saved as the latest report
   only, read sent, noted too late to place (57a45c1 to c301356 sent such an email:
   the page had said they weren't emailed). But 1fd8331's fills, without a ledger
-  version, beside a report a later version's Recompute saved (57a45c1 on, with
+  version, beside a report a later version's Recompute saved (7f23859 on, with
   one), leave no such trace: nothing tells them from a batch the first email
   versions armed with the orders they computed last, so nothing says which orders
   that email carried. The Recompute's orders stay the alert, recomputed
   (pre-selected if offered in their window), and the email's, found again by such a
   Recompute, read recomputed too (one of 066d733's to 913c8b1's after the window
-  noted that they came too late to place); auto-record books the batch at the close
-  if the email went out in time, which the page doesn't say before it does — late,
-  the batch goes (above). One the first
+  noted that they came too late to place) — 7f23859 saved no alert: its
+  Recompute's orders show as the latest report, recomputed, and the email's, found
+  again in their window, read unconfirmed, beside the note that auto-record books
+  them.
+  Auto-record books the batch at the close if the email went out in time, which,
+  beside the Recompute's orders, the page doesn't say before it does — late, the
+  batch goes (above). One the first
   email versions queued, sent by them or by 913c8b1, 3fb74c6 or 1379039, leaves no
   such trace — the first versions armed every report's orders, and the batch left
   is their Recompute's — so nothing says which orders it carried: that batch is
   booked if the email went out in time (late, it goes: either reading says so),
   and the page shows the Recompute's orders as unconfirmed, beside the note that
-  auto-record books them. One bc245b5 or 2a3a7fd sent from their retry queue left less: they
+  auto-record books them. Beside a report 1fd8331's Recompute saved after theirs
+  (it armed nothing; 1fd8331 or 57a45c1 sending the email), that batch reads as
+  1fd8331's fills, armed as the email went out — nothing tells them apart: in
+  their window its orders are the alert, sent, and auto-record books them, though
+  the email carried the orders it was queued with; late, they're kept in the log
+  as what it carried (above). One bc245b5 or 2a3a7fd sent from their retry queue left less: they
   dropped that batch and logged only the email's dollars, so its orders are
   neither on the page nor booked, and the Recompute's read recomputed.
 - **Credentials.** SMTP settings live in `data/notify.env` (gitignored, mode 600);

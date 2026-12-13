@@ -964,7 +964,10 @@ def _armed_on_delivery(state: dict, batch: dict) -> bool:
     email's text: _arm_carried) if the latest report, saved before ledger
     versions (none with it: by the first email versions or 1fd8331) for its
     session and actionable, carries other orders: theirs would carry the
-    batch's (a later version's recompute says nothing of it)."""
+    batch's (a later version's recompute says nothing of it) — but for
+    1fd8331's Recompute after the first email versions' (it armed nothing):
+    their batch reads so then too, its orders whatever they computed last,
+    and nothing tells the two apart."""
     if batch.get("ledger_version") is not None:
         return True
     report = state.get("last_report") or {}
@@ -1156,7 +1159,8 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     that alert — and every batch armed for the session of an alert email that
     went out after its window, whatever its orders (_drop_batches), the orders
     that email carried kept in the log where the batch armed as it went out
-    says (_email_carried). This version's own records it leaves as they are."""
+    says (_armed_on_delivery, _email_carried). This version's own records it
+    leaves as they are."""
     meta = state.get("last_report_meta") or {}
     if (meta.get("email") == "unconfirmed" and meta.get("judged") and not meta.get("id")
             and (state.get("last_report") or {}).get("kind") not in ("rebalance", "urgent")):
@@ -1236,7 +1240,10 @@ def _older_records(state: dict, quiet: bool = False) -> None:
         # the orders that email carried, which only the batch armed as it went
         # out says (older code logged none): the log keeps them, as this
         # version's own, once that batch goes below (_email_carried — a
-        # recompute here that finds them again reads them sent)
+        # recompute here that finds them again reads them sent). The first
+        # email versions' batch beside 1fd8331's Recompute reads as armed so
+        # too (_armed_on_delivery): its orders are kept, though that email
+        # may not have carried them
         state["last_alert_email"] = {**sent, "orders": _order_set(armed[0]["trades"])}
     # an alert with a report id that says whether it came too late — this
     # version's, and older code's from 066d733 on — isn't judged again (but
@@ -1269,8 +1276,12 @@ def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None,
     armed for it: one armed as that email went out (_armed_on_delivery: with
     a ledger version, or 1fd8331's fills, without — though a later
     version's Recompute beside it says nothing of which), or one the first
-    email versions armed with the orders they computed last, email or not.
-    Its orders came too late to place, or no email carried them in time."""
+    email versions armed with the orders they computed last, email or not —
+    or one an earlier email armed in time, where older code's forced run
+    (`pfm daily --force`) sent a second one late: 1fd8331 armed nothing
+    after the close, but nothing tells its batch from the first versions',
+    armed with the late orders. Its orders came too late to place, or no
+    email carried them in time — but for that last."""
     kept = [b for b in _batches(state)
             if not (b["alert_session"] == session
                     and (orders is None or _order_set(b["trades"]) == orders))]
