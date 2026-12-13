@@ -1001,11 +1001,12 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   reads its own, and that email's outcome lands on them; where the batch armed as
   that email went out holds them, or the log says so, they read sent (judged once,
   and kept: the page had said they weren't emailed) — orders older code flagged too
-  late, as flagged unless the log says that email went out in their window
-  (below); found again by a Recompute after the window, nothing saying
-  which, they read too late (nothing pre-selected, but you can still tick them) —
-  as orders its Recompute found after the window, which no email carried, must. Or — the
-  log having moved on to a later email, or saying (it or a batch) that email
+  late too (7502033 to bbd97ee, reading no batch, saved them as recomputed; 2a3a7fd
+  to 9f1861d, reading it, as sent), the flag kept unless the log says that email
+  went out in their window (below); found again by a Recompute after the window,
+  nothing saying which, they read too late (nothing pre-selected, but you can
+  still tick them) — as orders its Recompute found after the window, which no
+  email carried, must. Or — the log having moved on to a later email, or saying (it or a batch) that email
   carried other orders, or having none (alerts paused) — as the page offered them:
   7502033 kept which orders it offered in their window, as this version does, so
   orders its Recompute put back after the window, unflagged, read in time — but on
@@ -1072,7 +1073,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   place, beside any a recompute here offered in it). So are those of an
   email older code sent itself in their window, from 1fd8331 on, after its
   Recompute replaced them (fcb279c's replaced its last alert too: those orders read
-  recomputed):
+  recomputed; 57a45c1 to 913c8b1, sending one from their retry queue after their
+  Recompute had saved others as the last alert, marked those sent and kept them,
+  and a Recompute of theirs back to the email's orders after it saved them as the
+  latest report only, which reads as the alert's — the page had said they weren't
+  emailed, offering the others pre-selected, while auto-record booked them):
   the batch it armed on delivery holds them, and the log, if it has their orders,
   agrees — sent after their window, that batch goes instead (above). One the first
   email versions queued, sent by them or by 913c8b1, 3fb74c6 or 1379039, leaves no

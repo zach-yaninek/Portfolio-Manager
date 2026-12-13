@@ -1008,12 +1008,14 @@ def _saved_status(state: dict, key: str) -> str | None:
     orders than the report before them, which may have been another
     Recompute's — is "queued" while the email in the retry queue carries
     them (_carries), and "sent" where the batch or the log says the email
-    carried them (_email_carried), unless older code flagged them too late
-    (as flagged, then — unless the log says that email went out in their
-    window: _older_records): its Recompute found that email's orders again
-    after others. Nothing saying, it stays. This version's own records carry
-    a report id (a batch holds the orders their email carried), or were
-    judged here (_older_records)."""
+    carried them (_email_carried): its Recompute found that email's orders
+    again after others. Flagged too late or not: 7502033 to bbd97ee, reading
+    no batch, flagged so as "recomputed" the orders their Recompute found
+    again after the window, and 2a3a7fd to 9f1861d, reading it, as "sent" —
+    whether they came too late is the flag's to say, or the log's
+    (_older_records). Nothing saying, it stays. This version's own records
+    carry a report id (a batch holds the orders their email carried), or
+    were judged here (_older_records)."""
     meta = state.get(key) or {}
     report = (state.get("last_report") if key == "last_report_meta" else meta.get("report")) or {}
     if meta.get("email") is not None:
@@ -1021,7 +1023,7 @@ def _saved_status(state: dict, key: str) -> str | None:
             pending = state.get("pending_email")
             if pending and _carries(state, key, pending):
                 return "queued"      # that email still waits in the retry queue
-            if not meta.get("late") and _email_carried(state, report):
+            if _email_carried(state, report):
                 return "sent"        # older code's Recompute back to the orders it carried
         if meta["email"] != "sent" or meta.get("judged"):
             return meta["email"]
@@ -1117,11 +1119,12 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     others): sent — read as queued, unjudged, while the email in the retry
     queue carries them (its outcome lands on it). An
     email older code sent after its Recompute replaced the
-    orders it carried (cash added) left them on no saved signal: the batch
-    it armed on delivery holds them, and if the log says it went out in
-    their window, they're the alert, "sent" (_delivered_alert), as when this
-    version sends one older code queued. Older code saved no last alert
-    (bbab40b to 4fc071a): the latest report, if its trade alert went out,
+    orders it carried (cash added) left them on no saved alert (57a45c1 to
+    913c8b1's Recompute back to them after it, on the latest report only):
+    the batch it armed on delivery holds them, and if the log says it went
+    out in their window, they're the alert, "sent" (_delivered_alert), as
+    when this version sends one older code queued. Older code saved no last alert
+    (bbab40b to 7f23859): the latest report, if its trade alert went out,
     may have — an alert email for its session went out, carrying it or
     others ("unconfirmed": never pre-selected) — or still waits in the retry
     queue, is that alert — kept as this version keeps its own, so a
@@ -1251,15 +1254,20 @@ def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None,
 
 def _delivered_alert(state: dict, quiet: bool = False) -> None:
     """The orders of the last alert email that went out, in their window (as
-    the log says: _emailed_late), are the alert on the page if no saved
-    signal carries them, and the batch auto-record was armed with as it went
-    out holds them (_armed_on_delivery): older code sent it after its
+    the log says: _emailed_late), are the alert on the page if the last
+    alert doesn't carry them, and the batch auto-record was armed with as it
+    went out holds them (_armed_on_delivery): older code sent it after its
     Recompute, cash added, replaced the report — and, from fcb279c, the
     last alert — it carried, and kept no record of them but that batch (the
-    log's orders, where this version or bc245b5 on logged them, agreeing).
-    Not over a newer alert, nor one issued for the session (ISSUED, as
-    judged): a saved signal of older code's, with other orders, is a
-    recompute's."""
+    log's orders, where this version or bc245b5 on logged them, agreeing);
+    or 57a45c1 to 913c8b1 sent it from their retry queue after their
+    Recompute had saved others as the last alert, marking those sent, and
+    their Recompute back to the email's orders after it saved them as the
+    latest report only (it reads as the alert's: _put_back). Not over a
+    newer alert, nor one issued for the session (ISSUED, as judged): a saved
+    signal of older code's, with other orders, is a recompute's. No last
+    alert saved (bbab40b to 7f23859), the latest report that carries them
+    is made the alert (_older_records)."""
     sent = _last_alert_email(state)
     session, kind = sent.get("session"), sent.get("kind")
     if not (session and sent.get("at")) or datetime.fromisoformat(
@@ -1270,15 +1278,15 @@ def _delivered_alert(state: dict, quiet: bool = False) -> None:
             issued.get("session") == session and _saved_status(state, "last_alert") in ISSUED):
         return
     logged = sent.get("orders")
+    shown = issued if state.get("last_alert") else state.get("last_report") or {}
     for batch in _batches(state):
         orders = _order_set(batch["trades"])
         if (batch["alert_session"] != session or not _armed_on_delivery(state, batch)
                 or (logged is not None and sorted(tuple(o) for o in logged) != orders)):
             continue
-        if not any(r.get("session") == session and _order_set(r.get("trades")) == orders
-                   for r in (issued, state.get("last_report") or {})):
+        if not (shown.get("session") == session and _order_set(shown.get("trades")) == orders):
             if not quiet:
-                log.warning("the %s alert's email carried orders no saved signal did (an "
+                log.warning("the %s alert's email carried orders the saved alert doesn't (an "
                             "earlier version's recompute replaced them): they're the alert",
                             session)
             _adopt_as_alert(state, session, kind, batch["trades"], batch.get("ledger_version"),
