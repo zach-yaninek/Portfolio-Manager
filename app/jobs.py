@@ -1153,9 +1153,10 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     that found the orders older code emailed again, nothing saying when that
     email went out — its own alerts armed none that came too late), or those
     of the latest report older code saved (no email status) though it isn't
-    that alert — and the batch it armed as a late email went out, whatever its
-    orders (_armed_on_delivery). This version's own records it leaves as they
-    are."""
+    that alert — and every batch armed for the session of an alert email that
+    went out after its window, whatever its orders (_drop_batches), the orders
+    that email carried kept in the log where the batch armed as it went out
+    says (_email_carried). This version's own records it leaves as they are."""
     meta = state.get("last_report_meta") or {}
     if (meta.get("email") == "unconfirmed" and meta.get("judged") and not meta.get("id")
             and (state.get("last_report") or {}).get("kind") not in ("rebalance", "urgent")):
@@ -1226,6 +1227,17 @@ def _older_records(state: dict, quiet: bool = False) -> None:
         meta = state.get("last_report_meta") or {
             "ledger_version": state.get("last_report_ledger_version")}
         state["last_report_meta"] = {**meta, "email": email, "judged": True}
+    sent = _last_alert_email(state)
+    late_email = bool(sent.get("at") and sent.get("session") and datetime.fromisoformat(
+        sent["at"]) > alert_deadline(sent["session"], sent.get("kind")))
+    armed = [b for b in _batches(state) if b["alert_session"] == sent.get("session")]
+    if late_email and sent.get("orders") is None and armed and _armed_on_delivery(
+            state, armed[0]):
+        # the orders that email carried, which only the batch armed as it went
+        # out says (older code logged none): the log keeps them, as this
+        # version's own, once that batch goes below (_email_carried — a
+        # recompute here that finds them again reads them sent)
+        state["last_alert_email"] = {**sent, "orders": _order_set(armed[0]["trades"])}
     # an alert with a report id that says whether it came too late — this
     # version's, and older code's from 066d733 on — isn't judged again (but
     # by an email the log says carried it in its window: above); one
@@ -1245,22 +1257,23 @@ def _older_records(state: dict, quiet: bool = False) -> None:
                               else _older_late(state, saved, record.get("email")))
         if record["late"]:
             _drop_batches(state, saved["session"], _order_set(saved["trades"]), quiet)
-    sent = _last_alert_email(state)
-    if sent.get("at") and sent.get("session") and datetime.fromisoformat(
-            sent["at"]) > alert_deadline(sent["session"], sent.get("kind")):
+    if late_email:
         _drop_batches(state, sent["session"], quiet=quiet)
 
 
 def _drop_batches(state: dict, session: str, orders: list[tuple] | None = None,
                   quiet: bool = False) -> None:
     """Drop the batches armed for ``session`` with these ``orders``
-    (_order_set) — or, none given, those armed as its alert email went out
-    (_armed_on_delivery): their orders came too late to place
-    (_older_records)."""
+    (_order_set): their orders came too late to place (_older_records). Or,
+    none given — its alert email went out after its window — every batch
+    armed for it: one armed as that email went out (_armed_on_delivery: with
+    a ledger version, or 1fd8331's fills, without — though a later
+    version's Recompute beside it says nothing of which), or one the first
+    email versions armed with the orders they computed last, email or not.
+    Its orders came too late to place, or no email carried them in time."""
     kept = [b for b in _batches(state)
             if not (b["alert_session"] == session
-                    and (_order_set(b["trades"]) == orders if orders is not None
-                         else _armed_on_delivery(state, b)))]
+                    and (orders is None or _order_set(b["trades"]) == orders))]
     if len(kept) < len(_batches(state)):
         if not quiet:
             log.warning("dropping the auto-record batch older code armed for the %s alert: "

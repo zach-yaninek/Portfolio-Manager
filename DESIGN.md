@@ -1045,9 +1045,15 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   can still tick them). Else by when they were computed. Orders whose
   email went out after the window they name (older code sent and armed until
   the close) read too late to place, and the batch it armed with them goes,
-  kept as the alert or not — and so does the batch it armed as a late email went
-  out, whatever its orders (they may not be the saved ones: its Recompute's
-  replaced them while that email waited): this version arms none such. One the
+  kept as the alert or not — and so does every batch armed for the session of an
+  alert email that went out late, whatever its orders: the one older code armed as
+  it went out (they may not be the saved ones: its Recompute's replaced them while
+  that email waited — 1fd8331's fills, without a ledger version, beside a later
+  version's Recompute among them), or one the first email versions armed with the
+  orders they computed last, which no email carried in time: this version arms
+  none such. What that email carried, where the batch armed as it went out says
+  (older code logged no orders), stays in the log once the batch goes: a recompute
+  here that finds those orders again reads them sent, too late to place. One the
   log says was emailed in time stays armed, whenever a recompute stamped it since:
   only orders older code saved without saying whether they came too late are
   judged so (from 57a45c1 it kept a report id, but said nothing of it before
@@ -1089,7 +1095,16 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   agrees — sent after their window, that batch goes instead (above), and those
   orders, found again by such a Recompute after it and saved as the latest report
   only, read sent, noted too late to place (57a45c1 to c301356 sent such an email:
-  the page had said they weren't emailed). One the first
+  the page had said they weren't emailed). But 1fd8331's fills, without a ledger
+  version, beside a report a later version's Recompute saved (57a45c1 on, with
+  one), leave no such trace: nothing tells them from a batch the first email
+  versions armed with the orders they computed last, so nothing says which orders
+  that email carried. The Recompute's orders stay the alert, recomputed
+  (pre-selected if offered in their window), and the email's, found again by such a
+  Recompute, read recomputed too (one of 066d733's to 913c8b1's after the window
+  noted that they came too late to place); auto-record books the batch at the close
+  if the email went out in time, which the page doesn't say before it does — late,
+  the batch goes (above). One the first
   email versions queued, sent by them or by 913c8b1, 3fb74c6 or 1379039, leaves no
   such trace — the first versions armed every report's orders, and the batch left
   is their Recompute's — so nothing says which orders it carried: that batch is
