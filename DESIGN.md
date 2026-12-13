@@ -910,14 +910,27 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   first), and the page turns from expired to withdrawn: both unsent, neither booked
   nor checked, nothing waiting for either. The first
   email versions armed auto-record with an alert's orders when they computed it,
-  email or not: dropped unsent, the alert takes that batch with it (not if an alert
-  email for its session went out before — the last trade alert sent is logged apart
-  from later emails: they emailed a recompute too, and armed its orders in place of
-  the first's, perhaps the very ones it carried, found again); where e59ec07 to
-  e015f5a's retry dropped it and left the batch, the first run here drops that, its
-  session's saved signal saying expired (a Recompute of theirs since that found
-  other orders, or a hold with no alert of theirs saved, left nothing to say so:
-  that batch is booked). Until its email goes out in time the page
+  email or not: dropped unsent, the alert takes that batch with it — as does the
+  email a later version's `pfm daily --force` queued in its place, with fills (from
+  1fd8331 on, older code armed only on delivery). Not if an alert email for its
+  session went out before — the last trade alert sent is logged apart from later
+  emails: they emailed a recompute too, and armed its orders in place of the
+  first's, perhaps the very ones it carried, found again, or others, which are
+  booked though no email carried them in time: nothing tells the two apart. But
+  older code logged only the last email: once its log moved past that alert email
+  (a check-in a forced run emailed for the session, say), nothing says it went
+  out, and the batch goes with the later one — 1fd8331's too, armed as its email
+  went out in time: you record those orders. Where older code's retry dropped the
+  email and left the batch — expired, fcb279c to e015f5a; withdrawn, a trade
+  recorded after its session closed, 214cc1f to e015f5a — the first run here
+  drops that, its session's saved alert signal saying so (a check-in's says
+  nothing of it: one that expired over a weekend leaves the batch to the
+  close). Nothing says so where a Recompute of theirs found other orders after
+  that, or a hold, before or after it, with no alert of theirs saved; nor where
+  7f23859 or 4fc071a dropped it after the close without a word, or where the
+  first versions or 1fd8331, keeping only the last email that failed in the
+  queue, put a later one in its place (a forced run's check-in, say): that
+  batch is booked. Until its email goes out in time the page
   doesn't say auto-record will book them, nor reads orders a recompute finds equal
   to them as emailed — nor, for any batch, beside orders other than the ones it
   holds. Each email is tied to the report it carried by an id (one queued before
@@ -1140,10 +1153,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   (it armed nothing), that batch reads as 1fd8331's fills, armed as the email went
   out — nothing tells them apart. Sent in their window by a version from 1fd8331 to
   1379039, its orders are the alert, sent, and auto-record books them, though the
-  email carried the orders it was queued with; sent late (by 1fd8331 to c301356 —
-  from e59ec07 on it expired unsent: above), they're kept in the log as what it
-  carried (above). While the email still waits in the retry queue, that batch reads
-  as this version's queued alert's: not armed. One bc245b5 to 2a3a7fd sent from
+  email carried the orders it was queued with; sent late (by 1fd8331; by 7f23859 to
+  c301356 before the close, after which they dropped it unsent; from e59ec07 on it
+  expired unsent: above), they're kept in the log as what it carried (above). While
+  the email still waits in the retry queue, that batch reads as this version's
+  queued alert's: not armed. One bc245b5 to 2a3a7fd sent from
   their retry queue left less: they dropped that batch and logged only the email's
   dollars, so its orders are neither on the page nor booked, and the Recompute's
   read recomputed; from 1e1362b on, the version sending it armed auto-record with

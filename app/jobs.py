@@ -845,8 +845,8 @@ def _obsolete(services: Services, state: dict, message: dict) -> tuple[str, str]
 
 def _withdraw(state: dict, message: dict, status: str, why: str) -> None:
     """Withdraw a trade alert unsent and unarmed (_obsolete says why): out
-    of the retry queue if it waits there, its signal marked, and a batch the
-    first email versions armed for it dropped with it (_drop_its_batch).
+    of the retry queue if it waits there, its signal marked, and a batch
+    older code armed for it dropped with it (_drop_its_batch).
     The message says how (``withdrawn``): its sender decides what follows."""
     log.warning("not sending %r: %s", message["subject"], why)
     message["withdrawn"] = status
@@ -967,9 +967,9 @@ def _armed_on_delivery(state: dict, batch: dict) -> bool:
     batch's (a later version's recompute says nothing of it) — but for
     1fd8331's Recompute after the first email versions' (it armed nothing):
     their batch reads so then too, its orders whatever they computed last,
-    and nothing tells the two apart — once that email went out: theirs for
-    an alert whose email still waits in the retry queue isn't armed until it
-    goes out in time (_its_batch), as this version's."""
+    and nothing tells the two apart — once that email went out: a batch for
+    an alert whose email still waits in the retry queue (_its_batch) isn't
+    armed until it goes out in time, as this version's."""
     if batch.get("ledger_version") is not None:
         return True
     pending = state.get("pending_email")
@@ -1507,13 +1507,18 @@ def _flush_pending_email(services: Services, state: dict, clock,
 
 
 def _its_batch(state: dict, message: dict) -> str | None:
-    """The session of the batch a trade alert the first email versions
-    queued takes with it when it is dropped unsent, if any. It carries no
-    fills: they armed auto-record with its orders when they computed them,
-    email or not (a batch without a ledger version, for its session). Not
-    if an alert email for that session went out before: they emailed a
-    recompute too, re-arming its orders, and the first reached you."""
-    if message.get("fills") or _priority(message) != 3:
+    """The session of the batch older code armed that a trade alert waiting
+    in the retry queue takes with it when it is dropped unsent, if any: one
+    without a ledger version, for its session. The first email versions
+    armed auto-record with an alert's orders when they computed them, email
+    or not — and one of theirs stays beside the email a later version's
+    `pfm daily --force` queued in its place, with fills (from 1fd8331 on,
+    they armed only on delivery). Not if an alert email for that session
+    went out before: they emailed a recompute too, re-arming its orders, and
+    the first reached you (1fd8331's batch, armed as it went out, reads the
+    same: once older code's log moved past that email, nothing tells the
+    batch from theirs, and it goes too)."""
+    if _priority(message) != 3:
         return None
     session = message.get("session")
     if _last_alert_email(state).get("session") == session:
@@ -1525,10 +1530,10 @@ def _its_batch(state: dict, message: dict) -> str | None:
 
 def armed_alerts(state: dict) -> set[str]:
     """The sessions of the alerts auto-record is armed with, as the page
-    says it: not a batch the first email versions armed for an alert still
-    waiting in the retry queue — like one this version queues, it is armed
-    only once the email goes out in time, and goes with it otherwise
-    (_its_batch)."""
+    says it: not a batch older code armed for an alert whose email still
+    waits in the retry queue (_its_batch) — like one this version queues, it
+    is armed only once the email goes out in time, and goes with it
+    otherwise."""
     armed = {b["alert_session"]
              for b in [state.get("pending_fills"), *state.get("queued_fills", [])] if b}
     pending = state.get("pending_email")
@@ -1551,20 +1556,27 @@ def _drop_its_batch(state: dict, message: dict) -> None:
 
 
 def _drop_unsent_batches(state: dict, quiet: bool = False) -> None:
-    """Drop the batch the first email versions armed for an alert whose email
-    older code's retry queue dropped unsent, its deadline passed: a saved
-    signal of its session says "expired" (the last alert's, or the latest
-    report's), and no alert email for that session is logged (_its_batch).
-    e59ec07 to e015f5a left that batch for auto-record to book, though no
-    email carried its orders; 913c8b1 on took it with the email, as this
-    version's retry does (_drop_its_batch). (A Recompute of theirs after
-    that, finding other orders — or a hold, with no alert of their own saved
-    — left nothing to say the email expired: that batch is still booked.)"""
+    """Drop the batch older code armed for an alert whose email its retry
+    queue dropped unsent: a saved trade alert signal of its session (the last
+    alert's, or the latest report's) says so — "expired", its deadline passed
+    (fcb279c to e015f5a); "withdrawn", a trade recorded after its session
+    closed (214cc1f to e015f5a) — and no alert email for that session is
+    logged (_its_batch). Those versions left that batch for auto-record to
+    book, or to hold for you to reconcile, though no email carried its
+    orders; 913c8b1 on took it with the email, as this version's retry does
+    (_drop_its_batch). Another email's signal says nothing of the alert's:
+    a check-in for its session that expired over a weekend, before the
+    close that books the batch, leaves it. (A Recompute of theirs that found
+    other orders after that — or a hold, before or after it, with no alert
+    of their own saved — left nothing to say so, nor did older code that
+    dropped the email without a mark, or put another in its place in the
+    queue: that batch is still booked.)"""
     alert = state.get("last_alert") or {}
     expired = {saved.get("session") for record, saved in (
                    (alert, alert.get("report") or {}),
                    (state.get("last_report_meta") or {}, state.get("last_report") or {}))
-               if record.get("email") == "expired"}
+               if record.get("email") in ("expired", *WITHDRAWN)
+               and saved.get("kind") in ("rebalance", "urgent")}
     expired -= {None, _last_alert_email(state).get("session")}
     for session in sorted(expired):
         kept = [b for b in _batches(state)
