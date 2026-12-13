@@ -347,12 +347,15 @@ def _shown_in_time(state: dict, session: str) -> list[list]:
     puts back orders you could place. Those on the list of them, where one
     says (_offered), and the orders on the page, taken as offered then
     unless they came too late (alert_late, as judged: _older_records) or
-    that session's run did (undecided) — on that list or not. This
+    that session's run decided nothing (undecided: it came too late, or
+    its alert was withdrawn as unfunded) — on that list or not. This
     version's holds them, but code before 7502033 kept none, one 7502033's
-    to 4af1538's may hold orders it never checked, and one 066d733's to
-    bc245b5's, begun after the window, is empty though an email offered
-    the orders on the page in it (they flagged them too late; the email
-    log says otherwise)."""
+    to 4af1538's may hold orders it never checked, and one 7502033's to
+    9f1861d's, begun after the window, may lack the orders on the page
+    though an email offered them in it: they flagged them too late — or,
+    066d733 to bc245b5, beginning it empty, read them as computed after it,
+    fcb279c's Recompute having found them again then and stamped them anew.
+    The email log says otherwise."""
     offered = _offered(state, session) or []
     alert = state.get("last_alert") or {}
     if (alert.get("report") or {}).get("session") == session and not (
@@ -919,7 +922,7 @@ def _put_back(state: dict) -> bool:
     """Whether the latest report is the last alert's orders put back by a
     recompute that code before 214cc1f saved as not emailed, under an id of
     their own: they read as the alert's email (and the next run gives them
-    its status and id: _older_records)."""
+    its status, as judged, and id: _older_records)."""
     meta, alert = state.get("last_report_meta") or {}, state.get("last_alert") or {}
     report, issued = state.get("last_report") or {}, alert.get("report") or {}
     return bool(meta.get("email") == "recomputed" and issued
@@ -1000,12 +1003,19 @@ def _saved_status(state: dict, key: str) -> str | None:
     orders ("recomputed"): 57a45c1 to 913c8b1 marked one queued before
     report ids on the records of its session and kind, by those alone —
     and a rebuild of theirs that found the same orders kept the mark under
-    an id of its own. This version's own records carry a report id (a batch
-    holds the orders their email carried), or were judged here
-    (_older_records)."""
+    an id of its own. A "recomputed" fcb279c saved — other orders than the
+    report before them, which may have been another Recompute's of its own
+    — is "sent" where the batch or the log says the email carried them
+    (_email_carried): its Recompute found that email's orders again after
+    others; nothing saying, it stays. This version's own records carry a
+    report id (a batch holds the orders their email carried), or were
+    judged here (_older_records)."""
     meta = state.get(key) or {}
     report = (state.get("last_report") if key == "last_report_meta" else meta.get("report")) or {}
     if meta.get("email") is not None:
+        if (meta["email"] == "recomputed" and not meta.get("judged")
+                and _kept_by_fcb279c(state, key) and _email_carried(state, report)):
+            return "sent"        # fcb279c's Recompute back to the orders its email carried
         if meta["email"] != "sent" or meta.get("judged"):
             return meta["email"]
         carried = _email_carried(state, report)
@@ -1077,7 +1087,9 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     it changes). A "sent" older code marked without a report id is judged once,
     while the log and the batch say what they do (_saved_status), and kept
     so (judged) — and one with an id, if the batch says its email carried
-    others. An email older code sent after its Recompute replaced the
+    others; and a "recomputed" fcb279c saved, if they say its email carried
+    those orders (its Recompute found them again after others): sent. An
+    email older code sent after its Recompute replaced the
     orders it carried (cash added) left them on no saved signal: the batch
     it armed on delivery holds them, and if the log says it went out in
     their window, they're the alert, "sent" (_delivered_alert), as when this
@@ -1091,8 +1103,8 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     it goes, they still read alike; one that isn't keeps the status it reads
     too, if any (none says nothing yet: an email older code queued, sent
     from here, may). Its orders put back by a recompute, saved as not
-    emailed by code before 214cc1f, take the alert's email and id
-    (_put_back). And whether orders older code saved came too late to
+    emailed by code before 214cc1f, take the alert's email, as judged,
+    and id (_put_back). And whether orders older code saved came too late to
     place is judged once, while its email log says when their email went
     out (_older_late), and kept with the alert — and an alert kept as too
     late, though the log says the email that carried them went out in their
@@ -1118,11 +1130,14 @@ def _older_records(state: dict, quiet: bool = False) -> None:
         del meta["judged"]
     for key in ("last_alert", "last_report_meta"):
         meta = state.get(key)
-        if not (meta and meta.get("email") == "sent" and not meta.get("judged")):
+        if not meta or meta.get("judged"):
             continue
-        email = _saved_status(state, key)
-        if not meta.get("id") or email != "sent":   # (a report id's: as a batch says)
-            meta.update(email=email, judged=True)
+        if meta.get("email") == "sent":
+            email = _saved_status(state, key)
+            if not meta.get("id") or email != "sent":   # (a report id's: as a batch says)
+                meta.update(email=email, judged=True)
+        elif meta.get("email") == "recomputed" and _saved_status(state, key) == "sent":
+            meta.update(email="sent", judged=True)      # fcb279c's: as the batch says
     _delivered_alert(state, quiet)
     report = state.get("last_report")
     if (not state.get("last_alert") and report and report.get("trades")
@@ -1151,7 +1166,10 @@ def _older_records(state: dict, quiet: bool = False) -> None:
                     issued["session"], issued.get("kind"), _orders(issued["trades"])):
                 saved["notes"] = [n for n in saved["notes"] if "came too late to place" not in n]
     if _put_back(state):
-        state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"))
+        # the alert's email as judged, if it was: read afresh, "sent" could
+        # turn unconfirmed once the batch that said so goes
+        state["last_report_meta"].update(email=alert.get("email"), id=alert.get("id"),
+                                         **({"judged": True} if alert.get("judged") else {}))
     older = report if report and "email" not in (state.get("last_report_meta") or {}) else None
     if older is not None and (email := _saved_status(state, "last_report_meta")) is not None:
         # its email's status (older code kept none) judged once — while the

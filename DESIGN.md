@@ -978,7 +978,8 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   that run (catch-up's refit holding the job lock, say), the page reads what older
   code saved as it will: which orders are the alert, their email, whether they came
   too late, the batches auto-record books (it saves nothing: the run does). Orders
-  put back that older code saved as not emailed read as the alert's email. A
+  put back that older code saved as not emailed read as the alert's email, as it
+  was judged (so the two still read alike once the batch that said it goes). A
   report older code saved that becomes the alert keeps the status it took as
   the signal's too, so the two read alike once the batch that said it goes — and
   one that doesn't keeps the status it read as well (a recompute's, by the batch
@@ -993,7 +994,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   Recompute stamped anew; for orders it saved as recomputed, only if something says
   that email carried them: they were other orders than the report before them, which
   may have been another recompute's — so they may be the very orders the email
-  carried, found again by a Recompute after the window, and with nothing saying
+  carried, found again. Where the batch armed as that email went out holds them, or
+  the log says so, they read sent too (judged once, and kept: the page had said they
+  weren't emailed); found again by a Recompute after the window, nothing saying
   which, they read too late (nothing pre-selected, but you can still tick them) —
   as orders its Recompute found after the window, which no email carried, must. Or — the
   log having moved on to a later email, or saying (it or a batch) that email
@@ -1015,10 +1018,14 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   the orders of an email made the alert too (389ec6e and bbe6b44 made them so
   beside a list of one entry without adding them). Whatever a list says, a
   recompute here reads the orders on the page as offered in time too, unless
-  they came too late, as for older code that kept no list: this version's list
-  holds them, but older code's may not — orders an email carried in their window
-  that 7502033 to 9f1861d flagged, their Recompute finding them again after it
-  (below), aren't on theirs, which may hold nothing else. Orders a run of
+  they came too late, or their session's run decided nothing (it came too late,
+  or its alert was withdrawn as unfunded), as for older code that kept no list:
+  this version's list holds them, but older code's may not — orders an email
+  carried in their window that 7502033 to 9f1861d flagged, their Recompute
+  finding them again after it (below), aren't on theirs, which may hold nothing
+  else; nor, on one 066d733 to bc245b5 began empty after the window, are those
+  orders unflagged, found again then by fcb279c's Recompute and stamped anew
+  (read as computed after it). Orders a run of
   7502033's to 4af1538's offered in time, then replaced on the page by a
   Recompute of theirs after the window — their email paused or unsent — read
   too late if a recompute here finds them again (nothing pre-selected, but you

@@ -2519,3 +2519,130 @@ def test_orders_7502033_offered_in_their_window_beside_the_email_its_retry_sent_
     alert = _page(client)["alert"]
     assert (_orders(alert["trades"]), alert["email"], alert["late"]) == (MONDAY, "sent", False)
     svc.ledger.close()
+
+
+# ------------------------------------------------------------ the check of 1a68be1
+
+
+@pytest.mark.parametrize("auto", [True, False], ids=["auto-record on", "auto-record off"])
+@pytest.mark.parametrize("again", ["2026-11-09 18:30", "2026-11-10 15:40"],
+                         ids=["found again on Monday evening", "found again after the window"])
+def test_orders_fcb279c_recomputed_back_to_those_its_email_carried_read_sent(
+        outbox, monkeypatch, again, auto):
+    """Check of 1a68be1 (pre-existing, P3): fcb279c emailed Monday's alert
+    ($1,200) at 16:40, in time — auto-record on, armed with them as it went
+    out — and its Recompute at 18:00, cash added, found $1,800 and saved
+    them as the last alert too, "recomputed"; a later Recompute of its own
+    (``again``), the cash back, found the $1,200 again: other orders than
+    the report before them, so "recomputed" too. The Execution page said
+    of them that they were not emailed, beside the batch that says the
+    email carried them: they read sent — judged once, and kept so once
+    that batch is booked — and a Recompute here that finds them again
+    keeps them as the alert (2591de2 flagged them too late, and read them
+    sent again by the email log; 1a68be1 kept "recomputed"). With
+    auto-record off, nothing says which orders that email carried: they
+    read recomputed, and by when they were computed."""
+    svc, rec = _services(auto=auto)
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["emailed"] == REBALANCE_TUE
+    st = load_state()
+    v = st["last_alert"]["ledger_version"]
+    report = {**st["last_report"], "generated_at": et(again).isoformat(timespec="seconds")}
+    left = {**{k: st[k] for k in KEPT if k != "last_report"}, "last_report": report,
+            "last_report_meta": {"ledger_version": v, "email": "recomputed"},
+            "last_alert": {"report": report, "ledger_version": v, "email": "recomputed"},
+            "last_email": {"at": "2026-11-09T16:40:00-05:00", "subject": REBALANCE_TUE,
+                           "kind": "rebalance", "session": S}}
+    if auto:
+        left["pending_fills"] = {"alert_session": S, "trades": report["trades"],
+                                 "ledger_version": v}
+    state_mod.save_state(left)
+    email = "sent" if auto else "recomputed"
+    late = not auto and again > "2026-11-10"
+    client = _client(monkeypatch, svc)
+    for at in ("2026-11-10 15:48", "2026-11-10 15:52"):            # before the first run, after
+        if at > "2026-11-10 15:50":
+            rec["t"] = et("2026-11-10 15:50")
+            jobs.run_daily(svc, now=et("2026-11-10 15:50"))
+        _pin(monkeypatch, at)
+        page = _page(client)
+        alert = page["alert"]
+        assert (_orders(alert["trades"]), page["email"], alert["email"], alert["late"]) == (
+            MONDAY, email, email, late)
+    if not auto:
+        svc.ledger.close()
+        return
+    st = load_state()
+    assert (st["last_alert"]["email"], st["last_alert"].get("judged")) == ("sent", True)
+    _optimizer_finds(svc, 1.0)
+    rec["t"] = et("2026-11-10 15:55")
+    _recompute(client, monkeypatch, "2026-11-10 15:55")             # finds them again
+    assert not [n for n in load_state()["last_report"]["notes"] if "too late" in n]
+    _pin(monkeypatch, "2026-11-10 15:57")
+    page = _page(client)
+    alert = page["alert"]
+    assert (page["email"], alert["email"], alert["late"], alert["auto_record"]) == (
+        "sent", "sent", False, True)
+    st = load_state()                  # the batch booked: the alert's email judged once, kept
+    batch = st.pop("pending_fills")
+    state_mod.save_state(st)
+    assert _page(client)["alert"]["email"] == "sent"
+    st["pending_fills"] = batch
+    state_mod.save_state(st)
+    svc.advance_on_refresh = True
+    rec["t"] = et("2026-11-10 16:40")
+    jobs.run_daily(svc, now=et("2026-11-10 16:40"))                # Tuesday's close books them
+    assert _held(svc) == pytest.approx(BOOKED)
+    svc.ledger.close()
+
+
+def test_orders_put_back_beside_an_alert_fcb279c_emailed_keep_the_alerts_reading(
+        outbox, monkeypatch):
+    """Found checking 1a68be1 (pre-existing, P3): fcb279c emailed Monday's
+    alert ($1,200) at 16:40, in time, arming auto-record with them as it
+    went out. After the upgrade to 066d733 (any version from 57a45c1 to
+    it), its Recompute on Tuesday at 10:00, cash added, found $1,800 — the
+    emailed alert kept — and its Recompute at 10:05, the cash back, found
+    the $1,200 again: put back, saved as not emailed under an id of its
+    own. They read as the alert's email (_put_back): sent, as the batch
+    says — but the alert's reading was judged once and kept, theirs not.
+    Auto-record turned off since, the first run after the upgrade dropped
+    that batch (at Tuesday's close, the TLT's close not in yet: the report
+    stays), and the page then said of the latest signal that an
+    earlier version didn't record which orders the email carried, beside
+    the same orders on the alert, sent — and the next run saved them anew.
+    They take the alert's reading as judged."""
+    svc, rec = _services(auto=True)
+    assert jobs.run_daily(svc, now=et("2026-11-09 16:40"))["emailed"] == REBALANCE_TUE
+    st = load_state()
+    v = st["pending_fills"]["ledger_version"]
+    alert = st["last_report"]
+    report = {**alert, "generated_at": "2026-11-10T10:05:00-05:00"}
+    state_mod.save_state({
+        **{k: st[k] for k in KEPT if k != "last_report"}, "last_report": report,
+        "last_report_meta": {"ledger_version": v, "email": "recomputed",
+                             "id": "066d733" + "0" * 25},
+        "last_alert": {"report": alert, "ledger_version": v, "email": "sent"},
+        "last_email": {"at": "2026-11-09T16:40:00-05:00", "subject": REBALANCE_TUE,
+                       "kind": "rebalance", "session": S},
+        "pending_fills": {"alert_session": S, "trades": alert["trades"], "ledger_version": v}})
+    svc.ledger.set_setting("auto_record_fills", "0")                  # turned off since
+    client = _client(monkeypatch, svc)
+    _pin(monkeypatch, "2026-11-10 16:35")
+    page = _page(client)                                              # before the first run
+    assert (_orders(page["trades"]), page["email"], page["alert"]["email"]) == (
+        MONDAY, "sent", "sent")
+    svc.advance_on_refresh, svc.missing = True, ["TLT"]
+    rec["t"] = et("2026-11-10 16:40")
+    assert jobs.run_daily(svc, now=et("2026-11-10 16:40"))["status"] == "incomplete_closes"
+    assert "pending_fills" not in load_state()                       # dropped: auto-record off
+    _pin(monkeypatch, "2026-11-10 16:45")
+    page = _page(client)
+    assert (_orders(page["trades"]), page["email"], page["alert"]["email"]) == (
+        MONDAY, "sent", "sent")
+    before = load_state()
+    rec["t"] = et("2026-11-10 16:50")
+    jobs.run_daily(svc, now=et("2026-11-10 16:50"))                  # nothing left to judge
+    after = load_state()
+    assert (after["last_report_meta"], after["last_alert"]) == (
+        before["last_report_meta"], before["last_alert"])
+    svc.ledger.close()
