@@ -347,15 +347,16 @@ def _shown_in_time(state: dict, session: str) -> list[list]:
     puts back orders you could place. Those on the list of them, where one
     says (_offered), and the orders on the page, taken as offered then
     unless they came too late (alert_late, as judged: _older_records) or
-    that session's run decided nothing (undecided: it came too late, or
-    its alert was withdrawn as unfunded) — on that list or not. This
-    version's holds them, but code before 7502033 kept none, one 7502033's
-    to 4af1538's may hold orders it never checked, and one 7502033's to
-    9f1861d's, begun after the window, may lack the orders on the page
-    though an email offered them in it: they flagged them too late — or,
-    066d733 to bc245b5, beginning it empty, read them as computed after it,
-    fcb279c's Recompute having found them again then and stamped them anew.
-    The email log says otherwise."""
+    that session's run decided nothing (undecided: it came too late, or its
+    alert's email didn't go — past its deadline or withdrawn on its first
+    send, or withdrawn from the retry queue as unfunded) — on that list or
+    not. This version's holds them, but code before 7502033 kept none, one
+    7502033's to 4af1538's may hold orders it never checked, and one
+    7502033's to 9f1861d's, begun after the window, may lack the orders on
+    the page though an email offered them in it: they flagged them too late
+    — or, 066d733 to bbd97ee, beginning it empty, read them as computed
+    after it, fcb279c's Recompute having found them again then and stamped
+    them anew. The email log says otherwise."""
     offered = _offered(state, session) or []
     alert = state.get("last_alert") or {}
     if (alert.get("report") or {}).get("session") == session and not (
@@ -1003,19 +1004,25 @@ def _saved_status(state: dict, key: str) -> str | None:
     orders ("recomputed"): 57a45c1 to 913c8b1 marked one queued before
     report ids on the records of its session and kind, by those alone —
     and a rebuild of theirs that found the same orders kept the mark under
-    an id of its own. A "recomputed" fcb279c saved — other orders than the
-    report before them, which may have been another Recompute's of its own
-    — is "sent" where the batch or the log says the email carried them
-    (_email_carried): its Recompute found that email's orders again after
-    others; nothing saying, it stays. This version's own records carry a
-    report id (a batch holds the orders their email carried), or were
+    an id of its own. A "recomputed" older code saved (_found_again) — other
+    orders than the report before them, which may have been another
+    Recompute's — is "queued" while the email in the retry queue carries
+    them (_carries), and "sent" where the batch or the log says the email
+    carried them (_email_carried), unless older code flagged them too late
+    (as flagged, then — unless the log says that email went out in their
+    window: _older_records): its Recompute found that email's orders again
+    after others. Nothing saying, it stays. This version's own records carry
+    a report id (a batch holds the orders their email carried), or were
     judged here (_older_records)."""
     meta = state.get(key) or {}
     report = (state.get("last_report") if key == "last_report_meta" else meta.get("report")) or {}
     if meta.get("email") is not None:
-        if (meta["email"] == "recomputed" and not meta.get("judged")
-                and _kept_by_fcb279c(state, key) and _email_carried(state, report)):
-            return "sent"        # fcb279c's Recompute back to the orders its email carried
+        if _found_again(state, key):
+            pending = state.get("pending_email")
+            if pending and _carries(state, key, pending):
+                return "queued"      # that email still waits in the retry queue
+            if not meta.get("late") and _email_carried(state, report):
+                return "sent"        # older code's Recompute back to the orders it carried
         if meta["email"] != "sent" or meta.get("judged"):
             return meta["email"]
         carried = _email_carried(state, report)
@@ -1065,6 +1072,24 @@ def _kept_by_fcb279c(state: dict, key: str) -> bool:
         "ledger_version" in meta and "id" not in (state.get("last_alert") or {}))
 
 
+def _found_again(state: dict, key: str) -> bool:
+    """Whether the signal at ``key`` is a "recomputed" older code saved, not
+    judged here — other orders than the report before them, which may have
+    been another Recompute's: so they may be the very orders their
+    session's alert email carried (_saved_status) — fcb279c's
+    (_kept_by_fcb279c), or a last alert a later version saved under a report
+    id: 57a45c1 to bbd97ee read no batch, nor 57a45c1 to 1379039 the retry
+    queue, and every version to 1a68be1 took the reading of an fcb279c
+    record with the same orders. The latest report's, if it holds the same
+    orders, takes the alert's reading (_put_back). This version's own never
+    carry the orders an email in the retry queue, the log or a batch says
+    that email carried: a recompute here that finds them takes its status
+    (_run_daily)."""
+    meta = state.get(key) or {}
+    return (meta.get("email") == "recomputed" and not meta.get("judged")
+            and (key == "last_alert" or _kept_by_fcb279c(state, key)))
+
+
 def _by_its_time(sent: dict, report: dict) -> str:
     """Whether an alert email older code logged for a report's session and
     kind, nothing else saying which orders it carried, carried the
@@ -1087,8 +1112,10 @@ def _older_records(state: dict, quiet: bool = False) -> None:
     it changes). A "sent" older code marked without a report id is judged once,
     while the log and the batch say what they do (_saved_status), and kept
     so (judged) — and one with an id, if the batch says its email carried
-    others; and a "recomputed" fcb279c saved, if they say its email carried
-    those orders (its Recompute found them again after others): sent. An
+    others; and a "recomputed" older code saved (_found_again), if they say
+    its email carried those orders (its Recompute found them again after
+    others): sent — read as queued, unjudged, while the email in the retry
+    queue carries them (its outcome lands on it). An
     email older code sent after its Recompute replaced the
     orders it carried (cash added) left them on no saved signal: the batch
     it armed on delivery holds them, and if the log says it went out in
@@ -1137,7 +1164,7 @@ def _older_records(state: dict, quiet: bool = False) -> None:
             if not meta.get("id") or email != "sent":   # (a report id's: as a batch says)
                 meta.update(email=email, judged=True)
         elif meta.get("email") == "recomputed" and _saved_status(state, key) == "sent":
-            meta.update(email="sent", judged=True)      # fcb279c's: as the batch says
+            meta.update(email="sent", judged=True)      # found again: as the batch says
     _delivered_alert(state, quiet)
     report = state.get("last_report")
     if (not state.get("last_alert") and report and report.get("trades")
