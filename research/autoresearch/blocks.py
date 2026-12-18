@@ -413,22 +413,3 @@ def resampled_max_sharpe(est: Est, cfg, hurdle: float, allowed: Iterable[str],
         total = total.add(w, fill_value=0.0)
         used += 1
     return total / used if used else None
-
-
-def equal_sharpe_prior(est: Est, hurdle: float, weight: float) -> Est:
-    """Shrink the long-risk assets' means toward an equal-Sharpe prior:
-    mu_i -> (1 - weight) mu_i + weight (hurdle + S vol_i), with S today's
-    average estimated Sharpe ratio across the long-risk assets. The prior
-    keeps the level of expected excess return (so the regime signal still
-    sets how much risk clears the hurdle) and removes the cross-sectional
-    spread in Sharpe ratios, the noisiest part of the estimates. At weight 1
-    the tangency is the maximum-diversification portfolio. Cash and the
-    inverse ETFs keep their estimates."""
-    from dataclasses import replace as _replace
-
-    risk = long_risk(est.mu.index)
-    sharpe = (est.mu[risk] - hurdle) / est.vol[risk]
-    prior = hurdle + float(sharpe.mean()) * est.vol[risk]
-    mu = est.mu.copy()
-    mu[risk] = (1 - weight) * est.mu[risk] + weight * prior
-    return _replace(est, mu=mu)

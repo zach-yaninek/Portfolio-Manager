@@ -283,6 +283,42 @@ candidate for a holdout read.
   with T-bills above 2.5%, so the rule rests on one episode. The years 2023 to today are
   the second, and they are in the holdout.
 
-### Batch B2
+### Batch B2 (named after a literature scan, before its runs)
 
-Named after a literature scan, before its runs.
+The scan ranked ten ideas by evidence, fit to this strategy and cost. Four are run, plus
+two sensitivity rows:
+
+| # | Idea | Parameters | Source |
+|---|---|---|---|
+| R4 | Average over training windows | equal-weight average of #27's targets from the four training windows (fits from 2003, 2005, 2008, 2010); a window without estimates yet sits out; the smart rule prices moves with the members' average mean | Pesaran & Pick (2011), forecasts averaged over estimation windows |
+| R5 | Tangency plus minimum variance | the 75% strategy sleeve is half #27's tangency and half the long-only minimum-variance portfolio of the long-risk assets (same covariance, 40% cap) | Kan & Zhou (2007); Tu & Zhou (2011) for a 50% weight when it can't be estimated |
+| R6 | Resampled efficiency | the average of 500 tangencies, each from 727 simulated daily returns drawn from N(μ, Σ); 727 days is the effective sample of the estimator's 252-day halflife | Michaud (1998); Michaud & Michaud (2008) |
+| R7 | Correlation shrinkage (EPO) | `corr_shrinkage` 0.50 instead of 0.10 | Pedersen, Babu & Levine (2021) |
+| S1, S2 | Hurdle sensitivity | #27 with a fixed hurdle of 1.5% and of 3.5% a year | not candidates |
+
+- **Reading R4.** Under R4 the four 2014-22 cells are nearly one strategy, so "better in 4
+  of 5 cells" mostly asks which single window was luckiest. The keep rule applies
+  unchanged. The report also compares R4's 2014-22 Sharpe with the mean of #27's four
+  cells (0.735).
+- **S1 and S2** measure how much #27 depends on 2.5%, a constant chosen as a simplification
+  in 2026-06 and never tuned. They are not candidates, whatever they score. They count as
+  trials in the deflated Sharpe and the PBO.
+- **Not run:**
+  - **Black-Litterman with regime views** (Shu & Mulvey 2025). It has many free
+    parameters (view confidence, prior, view caps), and the only evidence is the authors'
+    own, on equity factors. DESIGN.md 12.3 found more mean shrinkage worse.
+  - **An equal-Sharpe prior on the means.** It was drafted and dropped before any run, for
+    the same reason. On regime vols it also raises the means of assets in bear regimes,
+    which weakens the signal.
+  - **A larger jump penalty** (backlog #16). The continuous model charges λ for a full
+    switch and λ/4 for a half one, so 35 is mild. But DESIGN.md 12.4 found 20-75 flat, the
+    test needs refits, and the gain is likelier in turnover than in Sharpe.
+  - **Rolling 11-year training windows, a risk-parity anchor, multi-period MPC.** Each has
+    weak or unreplicated evidence, or needs refits.
+- **Holdout reads, named now.** Two at most:
+  - **R1.** It shows what the live hurdle would have done in 2023-2026, the one long
+    stretch with T-bills above 2.5%.
+  - **The best passing candidate.** That is the R4-R7 row with the highest dev score that
+    passes the keep rule, if one does.
+
+  No other round-2 row gets a holdout read.
