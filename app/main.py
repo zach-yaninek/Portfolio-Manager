@@ -43,6 +43,7 @@ from app.jobs import (
     open_holds,
     read_older_records,
     record_as_executed,
+    recorded_legs,
     recorded_since_computed,
     resolved_key,
     run_daily,
@@ -626,7 +627,12 @@ def latest_signal():
                            # (cash_set_unknown)
                            "cash_set_after": cash_set_after(services.ledger, session,
                                                             alert_cash),
-                           "cash_set_unknown": services.ledger.cash_set_at() is None}
+                           "cash_set_unknown": services.ledger.cash_set_at() is None,
+                           # its orders recorded as executed so far (the page
+                           # marks them done): those recorded after it was
+                           # computed — a recompute's are another set
+                           "executed": recorded_legs(services.ledger, session,
+                                                     alert.get("ledger_version"))}
     # what a fill form is filled against (Record as executed sends them back),
     # and the cash it shows beside them
     report["ledger_version"] = current

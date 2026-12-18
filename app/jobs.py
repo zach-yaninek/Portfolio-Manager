@@ -1799,6 +1799,36 @@ def recorded_key(alert: str) -> str:
     return f"alert_recorded:{alert}"
 
 
+def legs_key(alert: str) -> str:
+    """The ledger setting listing the alert's legs recorded as executed —
+    each order the Execution page marks done — written with the fills, in
+    their transaction: symbol, side, shares, price, the fills' date, and the
+    ledger version its record took the trades to (``through``). It only
+    shows which orders were recorded: auto-record reads the marker
+    (recorded_key), never this."""
+    return f"alert_legs:{alert}"
+
+
+def _legs(raw: str | None) -> list[dict]:
+    """A legs_key list as written (unreadable: none)."""
+    try:
+        legs = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    return [leg for leg in legs if isinstance(leg, dict)] if isinstance(legs, list) else []
+
+
+def recorded_legs(ledger, alert: str, since: int | None = None) -> list[dict]:
+    """The alert's legs recorded as executed (legs_key), in the order they
+    were booked, without their ledger versions — those recorded after
+    version ``since``, the one the alert's orders were computed at: orders
+    recomputed for the same session after a leg was recorded are another
+    set, none of them executed yet."""
+    return [{k: v for k, v in leg.items() if k != "through"}
+            for leg in _legs(ledger.get_setting(legs_key(alert)))
+            if since is None or leg.get("through", 0) > since]
+
+
 # what a chain of records for an alert can't vouch for the cash on, the most
 # telling first (_unknown_why says it): the ledger changed otherwise too since
 # the alert; part of it was recorded by older code, whose records say neither
@@ -1919,8 +1949,10 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
     cash now instead (``cash``: set with the fills, settling what's owed and
     any shortfall kept), or moves none (neither given).
 
-    For an alert's orders it writes the marker that settles them for
-    auto-record (recorded_key) in the same transaction: the ledger versions
+    For an alert's orders it adds the legs it recorded to the alert's list
+    (legs_key: the Execution page marks those orders executed), and writes
+    the marker that settles them for
+    auto-record (recorded_key), in the same transaction: the ledger versions
     its records went from and to, chained across records for one alert, so
     whatever else changed the ledger since the alert — before a record,
     between two, or after — shows (_recorded); so does a record that moved
@@ -1962,8 +1994,15 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
                 "through": base + len(rows), "shares": shares}
         if vouched:
             mark["cash"] = True
-        settings = {key: json.dumps(mark)}
-        expected = {key: prior}
+        # ...and the legs it recorded, added to the alert's list (legs_key)
+        lkey = legs_key(alert)
+        listed = ledger.get_setting(lkey)
+        legs = _legs(listed) + [
+            {"symbol": symbol, "side": side, "quantity": quantity, "price": price,
+             "at": at, "through": base + len(rows)}
+            for symbol, side, quantity, price, at, *_ in rows]
+        settings = {key: json.dumps(mark), lkey: json.dumps(legs)}
+        expected = {key: prior, lkey: listed}
     since_set = alert_cash_version if alert and cash_delta is not None else None
     return ledger.record_trades(rows, source="suggestion", cash_delta=cash_delta, cash=cash,
                                 expected_version=base, settings=settings,

@@ -94,8 +94,11 @@ After that:
     those trades are booked as that version would have booked them (the Execution page
     says which, beside them).
   - **One click:** Execution shows the latest alert's orders (the same ones as the
-    email); adjust to your actual fills → **Record as executed** (cash updates
-    automatically, in one go or leg by leg in any order, with the same result: cash
+    email); adjust to your actual fills → **Record as executed**, or press **Mark
+    executed** on each order's row as you make it, which records that fill alone and
+    checks the order off (✓ Executed; nothing un-marks one, so a fill marked by
+    mistake is put right by a brokerage sync) — cash updates automatically, in one go
+    or leg by leg in any order, with the same result (cash
     stops at $0, and what a buy costs beyond it is owed until its sale is recorded —
     within rounding in the alert's fill prices it isn't owed, but the alert's sale
     still pays it; the header shows what's owed meanwhile, and the portfolio's value

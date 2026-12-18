@@ -273,6 +273,22 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   with the date each one ages out; queued trades that *would* create a 4th day trade
   are blocked with an explanation (Section 10).
 - Fill logging → implementation-shortfall tracking vs arrival price.
+- **Mark executed:** each of the alert's orders has a button of its own. It records
+  that fill alone — Record as executed for one leg (section 13), at the shares and
+  price on its row, moving the cash by it; or, once your cash was set after the
+  alert's trading day opened, saved with the cash your brokerage shows now, asked for
+  first — and the row then reads ✓ Executed. Which of the alert's legs were recorded
+  is written with the fills, in their transaction (`alert_legs:<session>`: symbol,
+  side, shares, price, the fills' date, and the ledger version the record took the
+  trades to), and `/api/signals/latest` hands the page those recorded after the
+  alert was computed (`alert.executed`): orders recomputed for the same session
+  after a leg was recorded are another set, none of them executed. An order marked
+  executed isn't sent again (by its button or ticked), an older alert's orders stay
+  on the page until every one is marked, and your edits to the others stay too.
+  Marking one says the alert's other orders weren't made, as Record as executed
+  always has (its marker, not this list, is what auto-record reads), so auto-record
+  leaves all of them to you. Nothing un-marks an order: a fill recorded by mistake is
+  put right like any other, by a brokerage sync.
 
 ### Whether to trade: the smart trading rule
 

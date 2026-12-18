@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fmtDateTime, fmtNum, fmtPct, fmtUsd, get, post, put } from "../api.js";
+import { fmtDateTime, fmtPct, fmtUsd, get, post, put } from "../api.js";
 
 const RECOMPUTE_MSG = {
   processed: (r) => `Recomputed the ${r.session} signal: ${r.kind}.`,
@@ -181,44 +181,77 @@ function Alerts({ onRecomputed, onCashSaved, refresh }) {
   );
 }
 
-function FillTable({ trades, fills, setFill }) {
+// shares as entered: no padding zeros (15, 1.7, 0.123456)
+const fmtShares = (x) => x.toLocaleString("en-US", { maximumFractionDigits: 6 });
+
+// an order's fills recorded as executed for its alert (alert.executed): its
+// shares, and their average price
+function executedFill(executed, t) {
+  const legs = (executed ?? []).filter((l) => l.symbol === t.symbol && l.side === t.side);
+  if (!legs.length) return null;
+  const shares = legs.reduce((n, l) => n + l.quantity, 0);
+  return { shares, price: legs.reduce((n, l) => n + l.quantity * l.price, 0) / shares };
+}
+
+// markBlocked: why an order can't be marked executed on its own right now
+// (null: it can) — said on its disabled button
+function FillTable({ trades, fills, setFill, executed, onMark, markBlocked, busy }) {
   return (
     <table>
       <thead>
         <tr>
           <th></th><th>Side</th><th>Symbol</th><th className="num">Amount</th>
           <th className="num">Shares filled</th><th className="num">Fill price</th>
-          <th className="num">Now → target</th><th>PDT</th>
+          <th className="num">Now → target</th><th>PDT</th><th></th>
         </tr>
       </thead>
       <tbody>
-        {trades.map((t) => (
-          <tr key={t.symbol} style={{ opacity: t.pdt?.allowed === false ? 0.5 : 1 }}>
-            <td>
-              <input type="checkbox" checked={!!fills[t.symbol]?.on}
-                onChange={(e) => setFill(t.symbol, { on: e.target.checked })} />
-            </td>
-            <td><span className={`pill ${t.side}`}>{t.side}</span></td>
-            <td><strong>{t.symbol}</strong></td>
-            <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
-            <td className="num">
-              <input className="cell" type="number" step="any" min="0"
-                value={fills[t.symbol]?.quantity ?? ""}
-                onChange={(e) => setFill(t.symbol, { quantity: e.target.value })} />
-            </td>
-            <td className="num">
-              <input className="cell" type="number" step="any" min="0"
-                value={fills[t.symbol]?.price ?? ""}
-                onChange={(e) => setFill(t.symbol, { price: e.target.value })} />
-            </td>
-            <td className="num muted">
-              {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
-            </td>
-            <td className="muted" style={{ maxWidth: 200 }}>
-              {t.pdt?.is_day_trade ? t.pdt.reason : "—"}
-            </td>
-          </tr>
-        ))}
+        {trades.map((t) => {
+          const done = executedFill(executed, t);
+          return (
+            <tr key={t.symbol} className={done ? "executed" : undefined}
+              style={{ opacity: !done && t.pdt?.allowed === false ? 0.5 : 1 }}>
+              <td>
+                <input type="checkbox" checked={!done && !!fills[t.symbol]?.on}
+                  disabled={!!done} aria-label={`Select ${t.side} ${t.symbol}`}
+                  onChange={(e) => setFill(t.symbol, { on: e.target.checked })} />
+              </td>
+              <td><span className={`pill ${t.side}`}>{t.side}</span></td>
+              <td><strong>{t.symbol}</strong></td>
+              <td className="num">{fmtUsd(Math.abs(t.dollars))}</td>
+              <td className="num">
+                {done ? fmtShares(done.shares) : (
+                  <input className="cell" type="number" step="any" min="0"
+                    value={fills[t.symbol]?.quantity ?? ""}
+                    onChange={(e) => setFill(t.symbol, { quantity: e.target.value })} />
+                )}
+              </td>
+              <td className="num">
+                {done ? fmtUsd(done.price) : (
+                  <input className="cell" type="number" step="any" min="0"
+                    value={fills[t.symbol]?.price ?? ""}
+                    onChange={(e) => setFill(t.symbol, { price: e.target.value })} />
+                )}
+              </td>
+              <td className="num muted">
+                {fmtPct(t.current_weight)} → {fmtPct(t.target_weight)}
+              </td>
+              <td className="muted" style={{ maxWidth: 200 }}>
+                {t.pdt?.is_day_trade ? t.pdt.reason : "—"}
+              </td>
+              <td>
+                {done ? <span className="pill done">✓ Executed</span> : (
+                  <button className="ghost row" disabled={busy || !!markBlocked}
+                    title={markBlocked ?? `Record this ${t.side} as executed, at the shares ` +
+                      "and price shown"}
+                    onClick={() => onMark(t.symbol)}>
+                    Mark executed
+                  </button>
+                )}
+              </td>
+            </tr>
+          );
+        })}
       </tbody>
     </table>
   );
@@ -333,16 +366,23 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   const setFill = (sym, patch) => setFills((f) => ({ ...f, [sym]: { ...f[sym], ...patch } }));
 
   // how: "net" moves your cash by the fills' net; "cash" saves the cash your
-  // brokerage shows now with them; "shares" leaves your cash as it is
-  const recordFills = async (how) => {
+  // brokerage shows now with them; "shares" leaves your cash as it is.
+  // only: one order's symbol — Mark executed on its row records that fill
+  // alone, ticked or not; the page then stays, your edits to the others kept.
+  // An order already recorded as executed for the alert is never sent again.
+  const recordFills = async (how, only = null) => {
+    const executed = signal?.alert?.executed;
     const trades = (signal?.alert?.trades ?? [])
-      .filter((t) => fills[t.symbol]?.on)
+      .filter((t) => (only ? t.symbol === only : fills[t.symbol]?.on) &&
+                     !executedFill(executed, t))
       .map((t) => ({ symbol: t.symbol, side: t.side,
-                     quantity: Number(fills[t.symbol].quantity),
-                     price: Number(fills[t.symbol].price) }));
+                     quantity: Number(fills[t.symbol]?.quantity),
+                     price: Number(fills[t.symbol]?.price) }));
     if (!trades.length) return;
     if (trades.some((t) => !(t.quantity > 0) || !(t.price > 0))) {
-      setRecorded("Every selected fill needs shares and a price above zero.");
+      setRecorded(only ? `Enter the shares and price of your ${only} fill (above zero) to ` +
+                         "mark it executed."
+                       : "Every selected fill needs shares and a price above zero.");
       return;
     }
     setRecording(true);
@@ -362,9 +402,24 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
         // ...and the cash revision they were computed at: a newer alert may
         // replace it on the server while this page is open
         alert_cash_version: signal?.alert?.cash_version ?? null });
-      // remounts the page with the recorded state; cash stops at $0, and
-      // what buys cost beyond it is owed until a sale recorded here pays it
-      onCashChange?.(res.cash, res.cash_owed);
+      if (only) {
+        // one order marked executed: the page stays, your edits to the
+        // others too, while the header's cash, the orders as recorded (and
+        // the ledger version the next one is checked against) and what the
+        // Alerts section says reload. Cash stops at $0, and what buys cost
+        // beyond it is owed until a sale recorded here pays it
+        onCashLoaded?.(res.cash, res.cash_owed);
+        if (how === "cash") setBrokerCash("");   // the next one asks afresh
+        await load(true);
+        setAlertsShown((n) => n + 1);
+        const [t] = trades;
+        setRecorded(`Recorded: ${t.side === "sell" ? "sold" : "bought"} ${fmtShares(t.quantity)} ` +
+                    `${t.symbol} at ${fmtUsd(t.price)}.`);
+      } else {
+        // remounts the page with the recorded state; cash stops at $0, and
+        // what buys cost beyond it is owed until a sale recorded here pays it
+        onCashChange?.(res.cash, res.cash_owed);
+      }
     } catch (err) {
       // nothing was booked (all or nothing): keep the edits so the row can be fixed
       const was = signal?.alert?.session;
@@ -427,10 +482,15 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
     (signal?.trades ?? []).length > 0;
   const alert = signal?.alert;
   const orders = alert?.trades ?? [];
+  // its orders recorded as executed so far, each marked done on its row
+  const marked = orders.filter((t) => executedFill(alert?.executed, t));
   // the last alert's orders: until fills are recorded (then only while it's
-  // still the newest signal, to show what was booked)
-  const showOrders = orders.length > 0 && (!alert.recorded || alert.session === signal.session);
-  const selected = orders.filter((t) => fills[t.symbol]?.on).length;
+  // still the newest signal, to show what was booked) — or, while you mark
+  // them executed one by one, until every one of them is
+  const showOrders = orders.length > 0 && (!alert.recorded || alert.session === signal.session ||
+    (marked.length > 0 && marked.length < orders.length));
+  const selected = orders.filter((t) => fills[t.symbol]?.on &&
+                                        !executedFill(alert?.executed, t)).length;
   // your cash set after this alert's trading day opened (or maybe: an earlier
   // version of the app set it and noted no time) may already include its
   // fills: they're recorded with the cash your brokerage shows now, or as
@@ -438,6 +498,13 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   const reconciled = !!alert?.cash_set_after;
   const brokerValue = brokerCash.trim() === "" ? NaN : Number(brokerCash);
   const brokerValid = Number.isFinite(brokerValue) && brokerValue >= 0;
+  // an order marked executed on its own moves your cash by its fill — or,
+  // your cash set since the alert, saves the cash your brokerage shows now
+  // with it (asked for below first)
+  const markBlocked = reconciled && !brokerValid
+    ? "Enter the cash your brokerage shows now (below) first: your cash was set after " +
+      "this alert's trading day opened, so it may already include this fill"
+    : null;
 
   return (
     <>
@@ -478,7 +545,16 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
               were for the next session: record what you actually executed.
             </div>
           )}
-          {alert.recorded && (
+          {marked.length > 0 ? (
+            <div className="sub" style={{ marginBottom: 8 }}>
+              {marked.length === orders.length
+                ? "Every one of these orders is recorded as executed."
+                : <>✓ marks the orders recorded as executed so far. Mark each of the others
+                  as you make it
+                  {(alert.auto_record || alert.auto_record_held) &&
+                    ": auto-record now leaves all of them to you"}.</>}
+            </div>
+          ) : alert.recorded && (
             <div className="sub" style={{ marginBottom: 8 }}>
               Fills after this alert are already in the ledger — nothing is pre-selected.
             </div>
@@ -497,8 +573,8 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
           {!alert.recorded && alert.auto_record && (
             <div className="sub" style={{ marginBottom: 8 }}>
               Auto-record will book these at the {alert.execution_date} closes, so nothing
-              is pre-selected. Record them here only to use your own fill prices (auto-record
-              then leaves them to you).
+              is pre-selected. Record them here — or mark one executed — only to use your own
+              fill prices (auto-record then leaves all of them to you).
             </div>
           )}
           {!alert.recorded && alert.auto_record_held && (
@@ -529,7 +605,9 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
               record the shares only and keep your cash as it is.
             </div>
           )}
-          <FillTable trades={orders} fills={fills} setFill={setFill} />
+          <FillTable trades={orders} fills={fills} setFill={setFill}
+            executed={alert.executed} busy={recording} markBlocked={markBlocked}
+            onMark={(symbol) => recordFills(reconciled ? "cash" : "net", symbol)} />
           <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14,
                         flexWrap: "wrap" }}>
             <label className="sub">
@@ -560,8 +638,9 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
                   {recording ? "Recording…" : `Record ${selected} as executed`}
                 </button>
                 <span className="sub">
-                  Sells are listed first — their proceeds fund the buys. Adjust shares and
-                  price to your actual fills; cash updates automatically.
+                  Mark each order executed as you make it, or tick several and record them
+                  together. Sells are listed first — their proceeds fund the buys. Adjust
+                  shares and price to your actual fills; cash updates automatically.
                 </span>
               </>
             )}
