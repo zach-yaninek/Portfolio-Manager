@@ -658,6 +658,21 @@ intraday/pre-close alerts (next-session fills cost ~0.1%/yr, 12.5). Worth trying
 next: paper-faithful GBT labels (12.4); a rolling rather than anchored training
 window, to see whether the 2008 advantage is about *recency* rather than luck.
 
+### 12.8 Autoresearch follow-up (2026-12-18)
+
+A logged search of 27 trials, mostly Mulvey-group ideas, is in
+`research/autoresearch/REPORT.md`. Each trial was scored on all four training windows
+plus 2007–2013. Nothing in production was changed. The findings:
+
+- **Paper-faithful JM-XGB forecasts** (DAA §3, the "worth trying next" above) lost
+  to persistence again.
+- **Inverse ETFs.** Under the current configuration, dropping SH and PSQ *improves*
+  pooled Sharpe: +0.04 on 2007–2022 and +0.16 on the 2023–2026 holdout. This reverses 12.2's
+  0.80 → 0.77, which was measured on the 2026-06 operating point. The hedge's value in a
+  2008-style bear market is untested, since SH and PSQ enter the backtests in 2010.
+- **Consensus de-risk overlay.** It cuts the worst drawdown from −21.5% to −12.0%, at
+  about 1.4 points a year of return and twice the trading. It is an option, not a default.
+
 ## 13. Unattended operation & email alerts
 
 *Added 2026-12-01.* The app was only useful while someone remembered to start two
