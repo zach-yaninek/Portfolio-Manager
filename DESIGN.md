@@ -694,6 +694,32 @@ How the inverse ETFs were dropped:
   it reproduces trial 1. `scripts/strategy_review.py` is unchanged and still holds them,
   so it keeps reproducing 12.1–12.7.
 
+### 12.9 The risk-free hurdle: live and backtests differ (open)
+
+Round 2 of the autoresearch (`research/autoresearch/REPORT.md`) found one more gap of the
+kind 12.1 fixed. The live app's max-Sharpe hurdle is the 13-week T-bill yield at the signal
+close (`Services.rf_daily`). Every backtest used a fixed 2.5% a year: the research harness,
+`scripts/strategy_review.py` and `scripts/backtest_sweeps.py`. Every validated number in this
+section assumed 2.5%.
+
+- **The size of the gap.** With the live hurdle, the strategy PR 4 adopts scores 0.580
+  instead of 0.711 on 2007–2022, worse in all five cells. On the 2023–2026 holdout it does
+  better, 0.857 against 0.795. That gain is a pooled Sharpe of +0.05, with a 90% interval
+  of −0.13 to +0.21, and comes with more volatility: 9.3% against 7.1%.
+- **The cause: BIL inside the tangency.** Its expected return is a trailing estimate, about
+  last year's yield. Whenever that differs from the hurdle, the optimizer sees a nearly
+  riskless asset with a non-zero excess return and fills it to the 40% cap.
+  - With the live hurdle this happens after rate cuts. Cash averaged 24% in 2009–15 and
+    32% in 2020–21.
+  - With 2.5% it happens whenever BIL's trailing return exceeds 2.5%: 2007–08, and 2023 to
+    today, at about 30% of the portfolio. That cash cushioned 2008.
+- **The hurdle's level is also a risk dial.** A higher hurdle moves the tangency up the
+  frontier. Fixed hurdles of 1.5%, 2.5% and 3.5% score 0.668, 0.711 and 0.702.
+- **Decision: open.** The rule named before the test was to run the fixed 2.5% live, so the
+  app runs what was validated. That change needs the owner's go-ahead. The cleaner fix is
+  to value BIL at the current T-bill yield, which removes its artificial edge under either
+  hurdle. That fix is untested.
+
 ## 13. Unattended operation & email alerts
 
 *Added 2026-12-01.* The app was only useful while someone remembered to start two
