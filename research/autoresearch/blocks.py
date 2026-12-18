@@ -348,3 +348,87 @@ def ex_cash(symbols: Iterable[str]) -> list[str]:
     """The tangency's universe without the cash sleeves (BIL, SHY) or the
     inverse ETFs: cash is the risk-free asset, not a risky one."""
     return [s for s in symbols if s not in INVERSE + CASH_LIKE]
+
+
+def window_contexts(ctx: Context) -> list[Context]:
+    """The run's data as each training window (prepare.WINDOWS) sees it: that
+    window's returns and walk-forward regime paths, on ctx's universe and
+    cash, cut where ctx is cut. A model-averaging strategy builds one
+    production strategy per window and averages their targets; a window whose
+    models have not started yet has no estimates and sits out."""
+    from dataclasses import replace as _replace
+
+    from research.autoresearch.prepare import WINDOWS, load_close, regime_paths, window_returns
+    close = load_close()
+    end = ctx.rets.index[-1]
+    out = []
+    for w in WINDOWS:
+        rets, mkt = window_returns(close, w)
+        rets = rets[[s for s in ctx.rets.columns if s in rets]].loc[:end]
+        market, assets = regime_paths(close, w, compute=False)
+        paths = (market.loc[:end],
+                 {s: p.loc[:end] for s, p in assets.items() if s in rets.columns})
+        out.append(_replace(ctx, window=w, rets=rets, mkt=mkt.loc[:end], paths=paths))
+    return out
+
+
+def min_variance(est: Est, cfg, allowed: Iterable[str]) -> pd.Series:
+    """Long-only global minimum variance over ``allowed`` (max weight
+    cfg.max_weight) on the production covariance: no means at all."""
+    keep = set(allowed)
+    syms = [s for s in est.corr.index if s in keep]
+    cov = est.sigma.loc[syms, syms].to_numpy()
+    w = cp.Variable(len(syms), nonneg=True)
+    cons = [cp.sum(w) == 1]
+    if cfg.max_weight is not None:
+        cons.append(w <= cfg.max_weight)
+    cp.Problem(cp.Minimize(cp.quad_form(w, cp.psd_wrap(cov))), cons).solve(solver=cp.CLARABEL)
+    x = np.maximum(np.asarray(w.value, dtype=float), 0.0)
+    return pd.Series(x / x.sum(), index=syms)
+
+
+def resampled_max_sharpe(est: Est, cfg, hurdle: float, allowed: Iterable[str],
+                         n: int, t_obs: int, seed: int) -> pd.Series | None:
+    """Resampled efficiency (Michaud): draw ``t_obs`` daily returns from
+    N(mu, Sigma) over ``allowed``, re-estimate the sample mean and covariance,
+    solve the production max-Sharpe (cap cfg.max_weight; cash when nothing
+    clears the hurdle), repeat ``n`` times and average the weights. ``seed``
+    fixes the draws, so a date's target is reproducible."""
+    keep = set(allowed)
+    syms = [s for s in est.corr.index if s in keep]
+    mu = est.mu.reindex(syms).to_numpy()
+    cov = est.sigma.loc[syms, syms].to_numpy()
+    rng = np.random.default_rng(seed)
+    total = pd.Series(dtype=float)
+    used = 0
+    for _ in range(n):
+        x = rng.multivariate_normal(mu, cov, size=t_obs, method="cholesky")
+        m = pd.Series(x.mean(axis=0), index=syms)
+        c = pd.DataFrame(np.cov(x, rowvar=False), index=syms, columns=syms)
+        w = max_sharpe_long_only(m, c, hurdle, cfg.max_weight)
+        if w is None:
+            if cfg.cash_symbol not in est.mu:
+                continue
+            w = pd.Series({cfg.cash_symbol: 1.0})
+        total = total.add(w, fill_value=0.0)
+        used += 1
+    return total / used if used else None
+
+
+def equal_sharpe_prior(est: Est, hurdle: float, weight: float) -> Est:
+    """Shrink the long-risk assets' means toward an equal-Sharpe prior:
+    mu_i -> (1 - weight) mu_i + weight (hurdle + S vol_i), with S today's
+    average estimated Sharpe ratio across the long-risk assets. The prior
+    keeps the level of expected excess return (so the regime signal still
+    sets how much risk clears the hurdle) and removes the cross-sectional
+    spread in Sharpe ratios, the noisiest part of the estimates. At weight 1
+    the tangency is the maximum-diversification portfolio. Cash and the
+    inverse ETFs keep their estimates."""
+    from dataclasses import replace as _replace
+
+    risk = long_risk(est.mu.index)
+    sharpe = (est.mu[risk] - hurdle) / est.vol[risk]
+    prior = hurdle + float(sharpe.mean()) * est.vol[risk]
+    mu = est.mu.copy()
+    mu[risk] = (1 - weight) * est.mu[risk] + weight * prior
+    return _replace(est, mu=mu)
