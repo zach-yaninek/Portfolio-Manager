@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ProcessPoolExecutor
-from typing import Callable
+from typing import Callable, Iterable
 
 import numpy as np
 import pandas as pd
@@ -102,6 +102,7 @@ def make_regime_target_fn(
     forecast_fn: Callable[[pd.Timestamp, pd.DataFrame], pd.Series] | None = None,
     paths: tuple[pd.DataFrame, dict[str, pd.DataFrame]] | None = None,
     estimates_cache: dict | None = None,
+    never_hold: Iterable[str] = (),
 ) -> Callable[[pd.Timestamp], pd.Series | None]:
     """Build target_fn for run_backtest.
 
@@ -111,7 +112,11 @@ def make_regime_target_fn(
     estimates_cache: share a dict across target_fns to reuse per-date moment
     estimates — valid only while estimation params (halflife, shrinkage,
     forecast_fn) are held fixed; optimizer/engine knobs may vary freely.
+    never_hold: symbols kept in the estimates but given zero weight — what
+    the live app does for cfg.never_hold_categories (pass
+    core.config.never_hold_symbols(cfg, universe) to match it).
     """
+    never = set(never_hold)
     if paths is None:
         paths = precompute_regime_paths(asset_returns, market_returns, cfg, refit_freq, min_history)
     market_probs, asset_probs = paths
@@ -161,6 +166,9 @@ def make_regime_target_fn(
         symbols = list(mu)
         sigma = regime_covariance(corr, pd.Series(vol))
         mu_ser = pd.Series(mu).reindex(corr.index)
+        if never:
+            allowed = [s for s in corr.index if s not in never]
+            mu_ser, sigma = mu_ser[allowed], sigma.loc[allowed, allowed]
         if cfg.objective == "target_vol":
             weights = max_return_target_vol(
                 mu_ser, sigma, cfg.target_vol_annual / np.sqrt(252), cfg.max_weight

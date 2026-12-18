@@ -122,7 +122,7 @@ specification was re-checked against the paper before batch 1. "Tested" refers t
 | 2 | Breadth-to-cash: if 25% or fewer of the assets are bullish, move to cash | overlay | DAA §4.2-4.4 | rows 4, 5 (with 1): fail |
 | 3 | Mean-variance utility with partial cash (no full-investment constraint) | optimizer | DAA §4.3 | row 6: fail |
 | 4 | Drawdown-controlled risk aversion (cushion) | overlay | Nystrup et al. 2019 | not run (needs a shadow NAV) |
-| 5 | Progressive consensus de-risk: sleeve exposure falls as the share of bearish assets rises | overlay | Li & Mulvey 2026 (secondary) | rows 7, 17-19: row 18 passed, adopted |
+| 5 | Progressive consensus de-risk: sleeve exposure falls as the share of bearish assets rises | overlay | Li & Mulvey 2026 (secondary) | rows 7, 17-19: row 18 passed, adopted as the search's reference (not in production) |
 | 6 | Paper-faithful JM-XGB forecasts (in-sample JM labels, XGBoost, probability smoothing) | forecast | DAA §3 | rows 20-22: fail |
 | 7 | Return-optimal hindsight labels plus pooled GBT | forecast | Li & Mulvey 2026 (secondary) | not run |
 | 8 | Dual-regime universes: defensive set in a market bear, growth set in a bull | constraint | Luo & Mulvey 2026 (abstract) | row 16: fail |
@@ -148,7 +148,7 @@ share counts. Thresholds and every other setting stay as they are.
 
 | # | Idea | Source | Status |
 |---|---|---|---|
-| U1 | Drop the inverse ETFs (SH, PSQ) | DESIGN.md 12.2 (one window: 0.80 -> 0.77) | row 23 (on #18): fail; row 27 (on production): attribution |
+| U1 | Drop the inverse ETFs (SH, PSQ) | DESIGN.md 12.2 (one window: 0.80 -> 0.77) | row 23 (on #18): fail; row 27 (on production): attribution. Adopted in production 2026-12-18 (`never_hold_categories`, REPORT.md) |
 | U2 | One ETF per asset class: SPY IWM EFA EEM VNQ TLT IEF LQD HYG GLD DBC + cash | | row 24: fail |
 | U3 | DAA's 12 asset classes: U2 with MDY and AGG for TLT | DAA | row 25: fail |
 | U4 | The 21 ETFs plus MDY and AGG | DAA | row 26: fail |

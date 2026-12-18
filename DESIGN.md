@@ -90,7 +90,9 @@ Seeded from current holdings + watchlist, plus diversifiers:
   inverse (SDS/SQQQ): daily-rebalanced leverage decay makes them poison for multi-day
   holds. Even SH/PSQ carry negative long-run drift — they should only ever be selected
   by the optimizer in high-probability bear regimes, which is exactly what the
-  regime-conditional estimates encode.*
+  regime-conditional estimates encode.* Since 2026-12-18 they stay modeled but are never
+  held (`never_hold_categories: [inverse]`). In backtests the optimizer held them mostly
+  through rebounds, not bear markets (section 12.8).
 - **Individual stocks (current holdings):** NVDA, AAPL, COST, PLTR, GS, MS
 - **Individual stocks (watchlist):** V, AXP, XOM, BAC
 - **Individual stocks (balance the tech/financials tilt):** MSFT, WMT, JNJ, BRK-B
@@ -482,6 +484,7 @@ subtle full-width banner tint rather than alarm-red UI.
 | Operating point v2 | **Monthly decisions, smart-rule horizon 21d, smart_band 1%, cap 0.40** — beats the 2026-06 configuration in all four training windows (excess Sharpe 0.56→0.74, 0.60→0.69, 0.76→0.81, 0.58→0.65) and over 2007–2026 (0.50→0.62, maxDD −23%→−20% vs 60/40 0.62 / −31%); ~6 trade days/yr (section 12.7) | 2026-12-01 |
 | Expectations | Value = drawdown control, not beating 60/40 on return; single-backtest Sharpe gaps <0.1 are noise (section 12.6) | 2026-12-01 |
 | Operations | Unattended: login service, after-close email alerts, sleep catch-up, Robinhood CSV import / auto-record for the ledger (section 13) | 2026-12-01 |
+| Inverse ETFs | Modeled but never held (`never_hold_categories: [inverse]`): pooled excess Sharpe +0.04 over 2007–2022 (4 of 5 cells) and +0.16 on the 2023–2026 holdout (4 of 4). A 2008-style bear market is untested. The consensus de-risk overlay was not adopted; it is a drawdown dial (section 12.8) | 2026-12-18 |
 
 ## 12. Strategy review (2026-12-01)
 
@@ -538,7 +541,8 @@ add nothing (0.80 → 0.80 at a 25% average stock weight); the hindsight list's
 1.00 is selection bias — equal-weighting today's 14 names returned 23.2%/yr over
 2014–2026 vs 14.5% for 2013's actual top 15. Decision: `exclude_categories:
 [stock]`; held stock positions stay as an outside sleeve that is never auto-sold
-(tax lots are yours to time).
+(tax lots are yours to time). The "− inverse" row reverses under the December
+configuration, and the inverse ETFs are no longer held (12.8).
 
 ### 12.3 Estimation & mid/long-term allocation
 
@@ -662,16 +666,33 @@ window, to see whether the 2008 advantage is about *recency* rather than luck.
 
 A logged search of 27 trials, mostly Mulvey-group ideas, is in
 `research/autoresearch/REPORT.md`. Each trial was scored on all four training windows
-plus 2007–2013. Nothing in production was changed. The findings:
+plus 2007–2013. One change was adopted: the inverse ETFs are no longer held. The
+findings:
 
 - **Paper-faithful JM-XGB forecasts** (DAA §3, the "worth trying next" above) lost
   to persistence again.
-- **Inverse ETFs.** Under the current configuration, dropping SH and PSQ *improves*
-  pooled Sharpe: +0.04 on 2007–2022 and +0.16 on the 2023–2026 holdout. This reverses 12.2's
-  0.80 → 0.77, which was measured on the 2026-06 operating point. The hedge's value in a
-  2008-style bear market is untested, since SH and PSQ enter the backtests in 2010.
-- **Consensus de-risk overlay.** It cuts the worst drawdown from −21.5% to −12.0%, at
-  about 1.4 points a year of return and twice the trading. It is an option, not a default.
+- **Inverse ETFs: adopted.** Under the current configuration, dropping SH and PSQ
+  *improves* pooled Sharpe: +0.04 on 2007–2022 and +0.16 on the 2023–2026 holdout. This
+  reverses 12.2's 0.80 → 0.77, which was measured on the 2026-06 operating point. The
+  hedge's value in a 2008-style bear market is untested, since SH and PSQ enter the
+  backtests in 2010.
+- **Consensus de-risk overlay: not adopted.** It cuts the worst drawdown from −21.5% to
+  −12.0%, at about 1.4 points a year of return and twice the trading. It is an option,
+  not a default.
+
+How the inverse ETFs were dropped:
+
+- **`never_hold_categories: [inverse]`.** SH and PSQ stay in the estimates: their
+  regimes, moments and correlations. The optimizer gives them zero weight, so a held
+  position gets a sell order at the next rebalance. This is the change trial 27 tested.
+- **Not `exclude_categories`.** That setting removes a category from the model
+  universe. A held SH or PSQ would then join the "outside the strategy" sleeve and never
+  be sold, and the estimates would differ from what was tested.
+- **Backtests.** `make_regime_target_fn(..., never_hold=...)` applies the same rule, and
+  `scripts/backtest_sweeps.py` passes the config's list. With it, the production target
+  function reproduces trial 27 exactly in all eight dev runs; with the setting cleared,
+  it reproduces trial 1. `scripts/strategy_review.py` is unchanged and still holds them,
+  so it keeps reproducing 12.1–12.7.
 
 ## 13. Unattended operation & email alerts
 

@@ -7,8 +7,8 @@ trial is a row in [results.tsv](results.tsv).
 
 ## Bottom line
 
-1. **Drop the two inverse ETFs (SH, PSQ).** This is the best-supported change, and it also
-   simplifies the universe.
+1. **Drop the two inverse ETFs (SH, PSQ).** This is the best-supported change, and the one
+   adopted (below).
    - Dev data: pooled Sharpe +0.04 over production, better in 4 of 5 cells,
      P(no gain) = 0.10.
    - 2023-2026 holdout: pooled Sharpe +0.16, better in all 4 cells, 90% interval
@@ -32,9 +32,16 @@ trial is a row in [results.tsv](results.tsv).
 
    Several of these lost 0.1-0.25 of Sharpe.
 
-Nothing in production has been changed. Dropping the inverse ETFs should take one line in
-`config/strategy.yaml`, `exclude_categories: [stock, inverse]`. That line has not been made or
-tested in the app.
+**Adopted 2026-12-18: item 1 only.** `config/strategy.yaml` sets
+`never_hold_categories: [inverse]`.
+- SH and PSQ stay in the estimates (regimes, moments, correlations) and get zero weight, so the
+  next rebalance sells a held position.
+- That is what #27 tested. With the setting, the production target function
+  (`core.backtest.make_regime_target_fn`) reproduces #27 bit for bit in all eight dev runs.
+- The first version of this report suggested `exclude_categories: [stock, inverse]` instead.
+  That would also drop them from the estimates, and a held position would sit outside the
+  strategy, never sold.
+- The overlay (#18) was not adopted.
 
 ## How the search worked
 

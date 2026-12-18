@@ -50,6 +50,10 @@ class StrategyConfig:
     # universe categories the optimizer ignores (still shown in analytics);
     # held positions in them form an "outside the strategy" sleeve, never auto-sold
     exclude_categories: tuple[str, ...] = ()
+    # categories the strategy models but never holds: they stay in the estimates
+    # (regimes, moments, correlations) and get zero target weight, so a held
+    # position is sold by the strategy (unlike exclude_categories)
+    never_hold_categories: tuple[str, ...] = ()
     cash_symbol: str = "BIL"
     forecast_source: str = "persistence"  # persistence | gbt (GBT: walk-forward unvalidated)
 
@@ -81,3 +85,9 @@ def load_universe_seed(path: Path | None = None) -> list[dict]:
     path = path or CONFIG_DIR / "universe_seed.yaml"
     raw = yaml.safe_load(path.read_text()) or {}
     return raw.get("assets", [])
+
+
+def never_hold_symbols(cfg: StrategyConfig, universe: list[dict]) -> list[str]:
+    """The universe's symbols in ``cfg.never_hold_categories``, in universe
+    order: what the optimizer gives zero weight, live and in backtests."""
+    return [a["symbol"] for a in universe if a.get("category") in cfg.never_hold_categories]

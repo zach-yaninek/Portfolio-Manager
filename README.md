@@ -169,6 +169,9 @@ scheduled run will hold them).
 - [x] Strategy review 2026-12 (DESIGN.md section 12): live/backtest parity fixes,
       universe/cadence/cap changes, honest long-window results —
       reproduce with `python scripts/strategy_review.py`
+- [x] Autoresearch 2026-12-18 (DESIGN.md section 12.8, `research/autoresearch/`):
+      27 logged walk-forward trials, mostly Mulvey-group ideas. Adopted: the inverse
+      ETFs (SH, PSQ) stay modeled but are no longer held (`never_hold_categories`)
 
 ## Development setup
 

@@ -39,6 +39,14 @@ market_blend_symbol: SPY
 # picked without hindsight they added no edge (12.2). Held stock positions form
 # an "outside the strategy" sleeve that is never auto-sold. [] restores them.
 exclude_categories: [stock]
+# Inverse ETFs (SH, PSQ) stay in the estimates (regimes, correlations) but get
+# zero weight, so the next rebalance sells a held position (exclude_categories
+# would strand it outside the strategy). Production held them on about half of
+# all days, at 7-9%, mostly through rebounds.
+# Without them: Sharpe +0.04 over 2007-2022 (4 of 5 cells) and +0.16 on the
+# 2023-2026 holdout (DESIGN.md 12.8, research/autoresearch/REPORT.md).
+# [] restores them.
+never_hold_categories: [inverse]
 # 2026-12 review (12.7): 0.40 beat 0.30 in every training window and over
 # 2007-2026; the single-name concern behind 0.30 is gone with stocks excluded.
 max_weight: 0.40

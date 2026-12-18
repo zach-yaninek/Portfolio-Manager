@@ -38,6 +38,7 @@ from core.config import (
     StrategyConfig,
     load_strategy_config,
     load_universe_seed,
+    never_hold_symbols,
 )
 from core.data import (
     daily_returns,
@@ -609,22 +610,31 @@ class Services:
             }
         return self._cached("estimates", compute)
 
+    def never_hold(self) -> list[str]:
+        """Modeled symbols the optimizer never holds (cfg.never_hold_categories).
+
+        They stay in the estimates, so a held position counts as part of the
+        strategy and its zero target sells it, rather than leaving it outside
+        the strategy as exclude_categories would."""
+        return never_hold_symbols(self.cfg, self.universe().to_dict("records"))
+
     def optimal(self) -> dict | None:
         def compute():
             est = self.estimates()
             if est is None:
                 return None
+            never = set(self.never_hold())
+            allowed = [s for s in est["mu"].index if s not in never]
+            mu, sigma = est["mu"][allowed], est["sigma"].loc[allowed, allowed]
             if self.cfg.objective == "target_vol":
                 weights = max_return_target_vol(
-                    est["mu"], est["sigma"],
-                    self.cfg.target_vol_annual / np.sqrt(TRADING_DAYS),
+                    mu, sigma, self.cfg.target_vol_annual / np.sqrt(TRADING_DAYS),
                     self.cfg.max_weight)
             else:
-                weights = max_sharpe_long_only(
-                    est["mu"], est["sigma"], self.rf_daily(), self.cfg.max_weight)
+                weights = max_sharpe_long_only(mu, sigma, self.rf_daily(), self.cfg.max_weight)
             if weights is None:
-                weights = pd.Series({self.cfg.cash_symbol: 1.0}).reindex(
-                    est["mu"].index, fill_value=0.0)
+                weights = pd.Series({self.cfg.cash_symbol: 1.0})
+            weights = weights.reindex(est["mu"].index, fill_value=0.0)
             weights = apply_market_blend(
                 weights, self.cfg.market_blend, self.cfg.market_blend_symbol)
             stats = portfolio_stats(weights, est["mu"], est["sigma"], self.rf_daily())
