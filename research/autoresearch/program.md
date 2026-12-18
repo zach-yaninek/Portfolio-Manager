@@ -322,3 +322,22 @@ two sensitivity rows:
     passes the keep rule, if one does.
 
   No other round-2 row gets a holdout read.
+
+**B2 results: none passes.** Every row passed the look-ahead probe.
+
+| # | Score | Cells better than #27 | Worst drawdown | Pooled Sharpe vs #27 (90% CI) |
+|---|---|---|---|---|
+| R4 (#32) | 0.699 | 2 of 5 | −22.6% | −0.029 [−0.066, +0.007] |
+| R5 (#33) | 0.696 | 2 of 5 | −21.7% | −0.020 [−0.123, +0.086] |
+| R6 (#37) | 0.664 | 1 of 5 | −23.7% | |
+| R7 (#34) | 0.624 | 1 of 5 | −20.8% | |
+| S1 (#35) | 0.668 | 0 of 5 | −21.3% | |
+| S2 (#36) | 0.702 | 1 of 5 | −22.9% | |
+| #27 | 0.711 | | −21.5% | |
+
+- R4's four 2014-22 cells average 0.734, against 0.735 for #27's.
+- **Holdout.** R1 was read as named (holdout #4): 0.857 against #27's 0.795, a pooled
+  Sharpe gain of +0.050 [−0.126, +0.210]. On the dev data it lost 0.152 [−0.233, −0.061].
+  No B2 candidate passed, so the second read was not used.
+- **Statistics, both rounds.** 32 candidates. PBO 0.75. Deflated Sharpe of the best dev
+  score (#23) 0.990.

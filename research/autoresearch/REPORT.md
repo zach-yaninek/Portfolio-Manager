@@ -5,6 +5,10 @@ baselines. Each was scored on five walk-forward cells (2007-2022), with a keep r
 before the first run. Rules, sources and the idea backlog are in [program.md](program.md); every
 trial is a row in [results.tsv](results.tsv).
 
+[Round 2](#round-2-ideas-for-a-higher-sharpe-2026-12-18), nine more trials aimed at a higher
+Sharpe ratio, is at the end. Its main finding is that the live app's risk-free hurdle differs
+from the one every backtest used.
+
 ## Bottom line
 
 1. **Drop the two inverse ETFs (SH, PSQ).** This is the best-supported change, and the one
@@ -237,6 +241,168 @@ Also not run: drawdown-controlled risk aversion (it needs a shadow NAV), return-
 with pooled GBT, Black-Litterman with regime views, and multi-period MPC. DESIGN.md 12.7's
 suggestion of a rolling training window remains the most interesting of these.
 
+## Round 2: ideas for a higher Sharpe (2026-12-18)
+
+The question was which strategies might raise the Sharpe ratio. Round 2 started from #27,
+the strategy PR 4 adopts, re-run as reference row #28; it reproduces #27 exactly. The
+yardstick, the keep rule and the look-ahead probe are round 1's. Nine trials were named in
+commits before their runs: seven candidates and two sensitivity rows ([program.md](program.md),
+Round 2). A literature scan chose the batch-B2 ideas.
+
+All nine passed the look-ahead probe.
+
+### Bottom line
+
+1. **No new idea beat the current strategy.** The four literature remedies for estimation
+   error all failed the keep rule:
+   - averaging over training windows;
+   - mixing in the minimum-variance portfolio;
+   - resampled efficiency;
+   - correlation shrinkage.
+
+   The closest came within 0.012 of #27, which is noise.
+2. **The live app does not run the strategy that was validated.** Its max-Sharpe hurdle is
+   today's T-bill yield, while every backtest used a fixed 2.5% a year. With the live hurdle,
+   the dev score falls from 0.711 to 0.580, worse in all five cells. The pooled Sharpe loss
+   is −0.15, with a 90% interval of [−0.23, −0.06]. It is the one clear result of the round.
+3. **On the 2023-2026 holdout the live hurdle did a little better.** It was a more aggressive
+   strategy in a bull market. Pooled Sharpe was 0.884 against 0.833: +0.05, with a 90%
+   interval of [−0.13, +0.21]. Return was 12.9% against 10.6%, volatility 9.3% against 7.1%,
+   and maximum drawdown −9.2% against −7.1%.
+4. **Recommendation: run the fixed 2.5% hurdle live**, so that the app runs what was tested.
+   This rule was named before R1 ran. The dev loss is large and appears in every cell; the
+   holdout gain is inside the noise. It is a production change and has not been made.
+
+| # | Trial | Score | vs #27 | Cells better | Worst drawdown | CAGR | Turnover | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| 28 | #27, re-run (reference) | 0.711 | | | −21.5% | 7.4% | 5.1 | reference |
+| 29 | R1: live hurdle (T-bill yield) | 0.580 | −0.131 | 0/5 | −22.5% | 5.6% | 4.1 | fail |
+| 30 | R2: cash outside the tangency, live hurdle | 0.620 | −0.091 | 0/5 | −25.6% | 6.4% | 4.8 | fail |
+| 31 | R3: cash outside the tangency, fixed hurdle | 0.679 | −0.032 | 1/5 | −28.7% | 7.3% | 5.1 | fail |
+| 32 | R4: average over the four training windows | 0.699 | −0.012 | 2/5 | −22.6% | 7.2% | 4.5 | fail |
+| 33 | R5: half tangency, half minimum variance | 0.696 | −0.015 | 2/5 | −21.7% | 6.0% | 3.2 | fail |
+| 34 | R7: correlation shrinkage 0.50 (EPO) | 0.624 | −0.086 | 1/5 | −20.8% | 6.7% | 4.8 | fail |
+| 35 | S1: fixed hurdle 1.5% | 0.668 | −0.043 | 0/5 | −21.3% | 6.6% | 4.5 | sensitivity |
+| 36 | S2: fixed hurdle 3.5% | 0.702 | −0.009 | 1/5 | −22.9% | 7.5% | 5.3 | sensitivity |
+| 37 | R6: resampled efficiency | 0.664 | −0.047 | 1/5 | −23.7% | 6.5% | 4.5 | fail |
+
+### The hurdle (R1-R3, S1, S2)
+
+The tangency portfolio maximizes Sharpe above a hurdle rate. The live app sets the hurdle to
+the 13-week T-bill yield at the signal close (`Services.rf_daily`). Every backtest used 2.5% a
+year: this harness, `scripts/strategy_review.py` and `scripts/backtest_sweeps.py`. So every
+number used to choose this strategy, including PR 4's change, assumed 2.5%.
+
+**Why it matters so much: the cash ETF sits inside the tangency.** BIL's expected return is a
+trailing estimate, about last year's yield, and its volatility is tiny. Whenever that return
+differs from the hurdle, the optimizer sees a nearly riskless asset with an excess return
+and fills it to the cap. Even at zero excess return, BIL is a cheap filler that loosens the
+40% cap.
+- **Live hurdle.** BIL takes over after rate cuts, when its trailing return exceeds today's
+  yield. Cash averaged 24% in 2009-15 and 32% in 2020-21, against 6% and 2% under #27.
+- **Fixed 2.5%.** BIL is pinned at the cap, about 30% of the portfolio, whenever its trailing
+  return exceeds 2.5%. That happened in 2007-08, where it cushioned the crash, and from 2023
+  to today.
+
+**The level is also a risk dial.** A higher hurdle moves the tangency up the frontier,
+toward riskier assets. Over the four 2014-22 cells, fixed hurdles of 1.5%, 2.5% and 3.5% average
+0.690, 0.735 and 0.732. The 2007-13 cell favors 2.5% (0.580, 0.615, 0.582).
+
+**Taking cash out of the tangency does not help.** R2 is the textbook version: no cash in the
+tangency and the live hurdle. It scores 0.620. R3 keeps the fixed hurdle and loses only in
+2007-13, where #27's cash cushioned 2008. Its 2014-22 cells average 0.736, the same as #27's 0.735.
+
+**The holdout** was read for R1, as named before any read. The comparison is with #27's read in round 1.
+
+| 2023-2026, pooled | #27 (fixed 2.5%) | R1 (live hurdle) |
+|---|---|---|
+| Score (mean of 4 cells) | 0.795 | 0.857 (3 of 4 cells better) |
+| Sharpe | 0.833 | 0.884 |
+| CAGR | 10.6% | 12.9% |
+| Volatility | 7.1% | 9.3% |
+| Max drawdown | −7.1% | −9.2% |
+| Return by year, 2023 / 2024 / 2025 / 2026 | 7.4 / 13.3 / 15.3 / 5.9% | 8.9 / 13.8 / 22.1 / 6.6% |
+
+The paired bootstrap puts R1's Sharpe gain at +0.050, with a 90% interval of [−0.126, +0.210] and
+P(≤ 0) = 0.31. R1 got there by taking more risk. Averaged over 2023-2026, it held about 17%
+cash and 52% equity, against 32% and 42% under #27. In 2023-24 its trailing BIL return lagged
+the T-bill yield, so BIL had a negative excess return and the optimizer held equities
+instead.
+
+**Recommendation.** Set the live hurdle to a fixed 2.5%, so the app runs what every validation
+ran. This was the rule named before R1 ran. On 16 years of dev data the live hurdle is worse
+in every cell, by 0.13 on average. On the 4-year holdout it is better by 0.05, inside the
+noise, and it got there by taking more risk in a bull market.
+
+The cost is that, while T-bills yield more than 2.5%, the strategy keeps about 30% in BIL.
+Over 2023-2026 that meant less return and less risk than the live hurdle gave. DESIGN.md 12.9
+records the gap as open.
+
+**The open question.** The cleaner fix is to value BIL at today's T-bill yield, which takes
+away its artificial edge under either hurdle. It would be the next trial. The holdout has
+now been read for both hurdles, so such a variant can only be judged on the dev data.
+
+### Estimation-error remedies (batch B2)
+
+A tangency portfolio is known to amplify estimation error, mostly error in the means. The
+scan ranked ten remedies by evidence, fit and cost, and four were run. None passed.
+
+- **R4: averaging over training windows** (Pesaran & Pick 2011). This holds the average of
+  #27's targets from the four training windows.
+  - Its 2014-22 cells average 0.734, the same as the single windows' 0.735.
+  - It is worse in 2007-13: 0.559 against 0.615. There, windows with only a few years of
+    training data join from 2009 on.
+  - Averaging removes an arbitrary choice, the training start. It does not add Sharpe.
+- **R5: half tangency, half minimum variance** (Kan & Zhou 2007; Tu & Zhou 2011). It gives up
+  return for lower risk and turnover:
+  - CAGR 6.0% against 7.4%;
+  - mean drawdown −15.4% against −17.0%;
+  - turnover 3.2 against 5.1.
+
+  Like the overlay (#18), it is a risk dial, not a Sharpe gain.
+- **R6: resampled efficiency** (Michaud 1998). It averages 500 tangencies from inputs
+  simulated with the estimator's own sampling error.
+  - It scores 0.664, better in only 1 of 5 cells, with a worst drawdown of −23.7%.
+  - It spreads the weights. For example, in March 2018 QQQ falls from 30% to 22%, and IWM,
+    EEM and DBC get 3-4% each.
+  - The spread costs return (CAGR 6.5%) without cutting drawdowns.
+  - The published evidence is mixed. The 40% cap already supplies the diversification
+    resampling adds.
+- **R7: correlation shrinkage 0.50** (Pedersen, Babu & Levine 2021, "EPO").
+  - It is clearly worse: 0.624, below #27 in 4 of 5 cells.
+  - The regime correlations carry signal; #14, a plain covariance, also lost 0.07.
+  - EPO's published gains are for unconstrained portfolios, and the 40% cap already blocks
+    the bets it guards against.
+
+### Overfitting checks (both rounds)
+
+- **Deflated Sharpe.** Both rounds together have 32 candidates. The expected best null
+  Sharpe is 0.14, and the best dev score (#23, round 1) has a deflated Sharpe of 0.990. As in
+  round 1, this says the strategy family has a positive Sharpe. It does not say any change
+  improves on #27.
+- **Probability of backtest overfitting.** It rose from 0.70 to 0.75. Picking the best dev
+  score is more likely than not to land below the median out of sample.
+- **Paired bootstraps against #27** (pooled 2007-2022 excess returns, 90% intervals):
+
+| Trial | Sharpe gain | 90% interval | P(gain ≤ 0) |
+|---|---|---|---|
+| R4: training-window average | −0.029 | [−0.066, +0.007] | 0.90 |
+| R5: minimum-variance mix | −0.020 | [−0.123, +0.086] | 0.62 |
+| R1: live hurdle | −0.152 | [−0.233, −0.061] | 0.998 |
+
+### Not run
+
+- **Black-Litterman with regime views** (Shu & Mulvey 2025). It has many free parameters, and
+  the only evidence is the authors' own, on equity factors. DESIGN.md 12.3 found that more
+  shrinkage of the means hurt.
+- **An equal-Sharpe prior on the means.** It was dropped before any run, for the same
+  reason. On regime vols it also raises the means of assets in bear regimes.
+- **A larger jump penalty.** The continuous jump model charges λ for a full regime switch and
+  λ/4 for a half one, so production's 35 is mild. DESIGN.md 12.4 found 20-75 flat, and the
+  likelier gain is in turnover. This needs refits, about 15 minutes per value.
+- **Rolling 11-year training windows, a risk-parity anchor, multi-period MPC.** Their evidence is
+  weak or unreplicated, or they need refits.
+
 ## Reproduce
 
 ```bash
@@ -245,6 +411,10 @@ suggestion of a rolling training window remains the most interesting of these.
 .venv/bin/python -m research.autoresearch.extend       # MDY, AGG
 .venv/bin/python -m research.autoresearch.run research/autoresearch/experiments/e22_production_no_inverse.py
 .venv/bin/python -m research.autoresearch.stats --pick 27
+# round 2: the reference, then any trial file; bootstraps against #27
+.venv/bin/python -m research.autoresearch.run --reference research/autoresearch/experiments/e22_production_no_inverse.py
+.venv/bin/python -m research.autoresearch.run research/autoresearch/experiments/e23_live_hurdle.py
+.venv/bin/python -m research.autoresearch.stats --pick 29 --base 27
 ```
 
 Data stays under `data/research/` (gitignored). Price downloads after 2026-12-17 change the
