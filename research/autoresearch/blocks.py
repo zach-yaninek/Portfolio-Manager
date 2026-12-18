@@ -342,3 +342,9 @@ def tbill_hurdle(ctx: Context) -> Callable[[pd.Timestamp], float]:
         y = float(s.iloc[-1]) / 100.0 if len(s) else 0.0
         return (1 + y) ** (1 / 252) - 1
     return f
+
+
+def ex_cash(symbols: Iterable[str]) -> list[str]:
+    """The tangency's universe without the cash sleeves (BIL, SHY) or the
+    inverse ETFs: cash is the risk-free asset, not a risky one."""
+    return [s for s in symbols if s not in INVERSE + CASH_LIKE]

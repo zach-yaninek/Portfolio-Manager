@@ -234,6 +234,34 @@ R1 is a parity question as much as an idea. Production should run the research r
 if R1 is adopted, the backtests should switch to the live hurdle; if not, the live app
 should use the fixed hurdle that every validation used.
 
-### Batch B
+**R1 result (#29): fail, 0.580 against 0.711, worse in all five cells.** The cause is the
+cash ETF inside the tangency, not the hurdle level. BIL's mean is estimated from trailing
+returns, roughly the past year's yield, while the hurdle is today's yield. Whenever they
+differ, the optimizer sees a nearly riskless asset with a non-zero excess return:
+- after rate cuts, BIL's trailing mean exceeds the live hurdle, and BIL goes to the cap. Cash
+  averaged 24% in 2009-15 and 32% in 2020-21 under R1, against 6% and 2% under #27;
+- with a near-zero excess, BIL still serves as filler that loosens the 40% cap, because its
+  variance is tiny.
+
+Under the fixed 2.5% hurdle this was dormant in 2009-2021, when T-bills yielded less than
+2.5%. It is active whenever they yield more: 2007-08, and 2023 to today. #27 targets about
+30% BIL in every year since 2023, and both hurdles give 30% BIL and 30% UUP on 2026-12-17.
+
+### Batch B1: cash outside the tangency (named before its runs)
+
+Sharpe does not change when cash is mixed in, so the cash ETF has no role in a tangency
+portfolio. These keep cash out of it. Cash enters only when no portfolio clears the hurdle,
+through the existing fallback.
+
+| # | Idea | Parameters |
+|---|---|---|
+| R2 | Cash outside the tangency, live hurdle | the tangency excludes BIL and SHY; the hurdle is the T-bill yield at the decision close |
+| R3 | Cash outside the tangency, fixed hurdle | the tangency excludes BIL and SHY; the hurdle stays 2.5% a year |
+
+R2 is the textbook tangency. R3 keeps the risk appetite every validation used. The dev data
+has few years with T-bills above 2.5%, where the two matter most, so either one is a
+candidate for a holdout read.
+
+### Batch B2
 
 Named after a literature scan, before its runs.
