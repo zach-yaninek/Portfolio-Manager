@@ -262,6 +262,27 @@ R2 is the textbook tangency. R3 keeps the risk appetite every validation used. T
 has few years with T-bills above 2.5%, where the two matter most, so either one is a
 candidate for a holdout read.
 
+**B1 results: both fail.**
+
+| # | Score | Cells better than #27 | Worst drawdown |
+|---|---|---|---|
+| R2 (#30) | 0.620 | 0 of 5 | −25.6% |
+| R3 (#31) | 0.679 | 1 of 5 | −28.7% |
+| #27 | 0.711 | | −21.5% |
+
+- **R3 loses only in 2007-13** (0.453 against 0.615). Its four 2014-22 cells average 0.736,
+  the same as #27's 0.735. With a fixed 2.5% hurdle, BIL inside the tangency mattered
+  little while T-bills yielded less than 2.5%. In 2007-08, when they yielded more, its
+  excess return was positive. #27 then held about 21% cash, ballast for the 2008 crash that
+  R3 did not have.
+- **With cash outside the tangency, the fixed hurdle beat the live one in all four
+  2014-22 cells** (R3 against R2). The live one won only 2007-13.
+- **What this means for #27.** Cash inside the tangency at a fixed 2.5% hurdle acts as a
+  rate rule: the strategy holds BIL, up to the cap, whenever BIL's trailing return
+  exceeds 2.5%. That paid in 2007-08. The dev runs (2007-2022) have no other stretch
+  with T-bills above 2.5%, so the rule rests on one episode. The years 2023 to today are
+  the second, and they are in the holdout.
+
 ### Batch B2
 
 Named after a literature scan, before its runs.
