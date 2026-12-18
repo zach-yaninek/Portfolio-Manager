@@ -1,0 +1,207 @@
+# Strategy autoresearch: the program
+
+An autoresearch loop in the style of Karpathy's `autoresearch`, applied to the portfolio
+strategy. The evaluation is fixed, the strategy is code, every trial is logged, and a rule
+stated in advance decides what is kept. The ideas come mostly from John Mulvey's group at
+Princeton (regime models, regime-aware allocation, trading rules) and closely related work.
+
+```
+prepare.py     fixed yardstick: data snapshot, walk-forward regime paths, cells, metrics
+strategy.py    the reference strategy (starts as the production strategy, written out)
+blocks.py      building blocks the experiments compose (append-only, see the rules)
+jmxgb.py       fixed once written: paper-faithful JM-XGB regime forecasts (idea 6)
+extend.py      extra ETFs (MDY, AGG) beside the snapshot, for universe experiments
+experiments/   one file per candidate: DESCRIPTION + build(ctx) -> Plan
+run.py         evaluate, log to results.tsv, apply the keep rule, adopt, causal check, holdout
+stats.py       deflated Sharpe, PBO, paired bootstrap over every logged trial
+results.tsv    every trial, kept or not
+holdout.tsv    the one-time holdout reads
+REPORT.md      what was tried, what held up, and what it means for production
+```
+
+```bash
+.venv/bin/python -m research.autoresearch.prepare                 # once: snapshot + regime paths (~15 min)
+.venv/bin/python -m research.autoresearch.jmxgb                   # once: JM-XGB forecasts (~7 min)
+.venv/bin/python -m research.autoresearch.extend                  # once: MDY, AGG prices + regime paths
+.venv/bin/python -m research.autoresearch.run experiments/a.py experiments/b.py
+.venv/bin/python -m research.autoresearch.run --check-causal experiments/a.py
+.venv/bin/python -m research.autoresearch.run --adopt 7
+.venv/bin/python -m research.autoresearch.stats --pick 18
+.venv/bin/python -m research.autoresearch.run --holdout research/autoresearch/strategy.py   # at the end only
+```
+
+Data lives under `data/research/` (gitignored, like all of `data/`). Daily returns of every
+trial go to `data/research/runs/NNNN.parquet` for the final statistics.
+
+## The yardstick (prepare.py, fixed)
+
+- **Cells:** training window x period. The regime models are refit every year on data
+  strictly before the refit date, with inference online, from four training-window starts
+  (2003, 2005, 2008, 2010). The training start moves the Sharpe by about 0.2 (DESIGN.md 12.6),
+  the largest hidden degree of freedom, so every candidate is scored on all of them:
+
+  | cell | window | period | universe, cash |
+  |---|---|---|---|
+  | 2003:2007-13 | 2003 | 2007-01 .. 2013-12 | 21 ETFs + SHY, cash SHY |
+  | 2003:2014-22 | 2003 | 2014-01 .. 2022-12 | 21 ETFs, cash BIL |
+  | 2005:2014-22 | 2005 | 2014-01 .. 2022-12 | 21 ETFs, cash BIL |
+  | 2008:2014-22 | 2008 | 2014-01 .. 2022-12 | 21 ETFs, cash BIL |
+  | 2010:2014-22 | 2010 | 2014-01 .. 2022-12 | 21 ETFs, cash BIL |
+
+  The first two cells come from one backtest that starts in 2007.
+- **Execution:** fills at the close one session after the signal, 5 bps per unit of turnover.
+- **Timing luck:** each cell is the mean over two decision schedules, shifted 0 and 10
+  sessions.
+- **Metric:** Sharpe in excess of the 13-week T-bill. **Score** = mean cell Sharpe. Shown
+  alongside: min cell Sharpe, mean and worst drawdown, CAGR, turnover.
+- **Dev / holdout:** the search sees data up to 2022-12-30 only. The holdout (2023-01-03
+  onward) is read once, at the end.
+
+The baseline (row 1) reproduces the published production figures exactly. Offset 0 over
+2007-2013 gives Sharpe 0.544, CAGR 5.3%, max drawdown -20.2%, against 0.54 / 5.3% / -20% in
+DESIGN.md.
+
+## The keep rule (fixed before the first experiment ran)
+
+Against the reference row (the last adopted, else the baseline), all three must hold:
+
+1. score at least **+0.02** higher;
+2. a higher Sharpe in at least **4 of the 5** cells;
+3. a worst-cell drawdown no more than **1.5 points** deeper.
+
+`run.py` writes the verdict as `pass` or `fail`. Adopting a passing row is a separate step,
+`--adopt`, taken only after `--check-causal` prints OK.
+
+Passing is necessary, not sufficient. The cells share most of their data: four cover the
+same 2014-2022 period, and a single-backtest Sharpe difference under about 0.1 is noise
+(DESIGN.md 12). What goes to production is decided at the end, by the deflated Sharpe ratio,
+the probability of backtest overfitting and the holdout read, never by the dev score alone.
+
+## Rules
+
+1. **Edit only strategy files.** Experiments go in `experiments/`; `prepare.py` and the
+   metric code in `run.py` stay fixed. `blocks.py` is append-only: never change what an
+   existing block computes. Add a new block, or a keyword whose default keeps the old
+   behavior, so every logged row still reproduces from its file.
+2. **Causality.** A value used at decision date t may use data up to and including t's
+   close, and nothing later. `ctx` holds data to the end of the evaluation, not to t.
+   Nothing that changes a target may be carried between calls. `--check-causal` rebuilds the
+   strategy on data cut at four dates and must match the full-data targets exactly.
+3. **Log everything.** Every evaluation is a row, including failures, guardrails and bug
+   runs; a buggy run is fixed in a new file and gets a new row. The trial count is what the
+   deflated Sharpe corrects for.
+4. **Parameters come from the source** or from a small grid named before the run. No
+   fine-tuning a passing idea on the dev cells.
+5. **The holdout is read once**, at the end, for the final strategy and the baseline. Nothing
+   is changed after it.
+6. **Never commit data**, holdings or credentials. `results.tsv` holds metrics only.
+
+## Guardrail baselines
+
+These run alongside the candidates, are never adopted, and put the scores in context.
+The independent replication of Shu, Yu & Mulvey (2024) found that honest simple baselines
+erased most of the claimed regime-timing edge.
+
+- **SPY buy-and-hold.**
+- **60/40 SPY/IEF**, rebalanced monthly.
+- **Equal weight** across the long-risk ETFs, rebalanced monthly.
+- **200-day moving-average timing:** SPY when ^GSPC closes above its 200-day average,
+  otherwise cash.
+
+## Idea backlog
+
+From a scan of the Mulvey-group literature (sources below). The two papers that set the
+first batch's parameters, DAA and Nystrup et al., were read in full. The DAA §4
+specification was re-checked against the paper before batch 1. "Tested" refers to DESIGN.md
+§12.
+
+| # | Idea | Step | Source | Status |
+|---|---|---|---|---|
+| 1 | Min-variance among regime-bullish assets: mu = 10 bp if bullish else 0, max w'mu - 10 w'Sw, w <= 0.4, 1'w <= 1, EWM cov (halflife 252) | optimizer | DAA §4.2 | row 2: fail |
+| 1b | Equal weight among bullish assets | optimizer | DAA §4.4 | row 3: fail |
+| 2 | Breadth-to-cash: if 25% or fewer of the assets are bullish, move to cash | overlay | DAA §4.2-4.4 | rows 4, 5 (with 1): fail |
+| 3 | Mean-variance utility with partial cash (no full-investment constraint) | optimizer | DAA §4.3 | row 6: fail |
+| 4 | Drawdown-controlled risk aversion (cushion) | overlay | Nystrup et al. 2019 | not run (needs a shadow NAV) |
+| 5 | Progressive consensus de-risk: sleeve exposure falls as the share of bearish assets rises | overlay | Li & Mulvey 2026 (secondary) | rows 7, 17-19: row 18 passed, adopted |
+| 6 | Paper-faithful JM-XGB forecasts (in-sample JM labels, XGBoost, probability smoothing) | forecast | DAA §3 | rows 20-22: fail |
+| 7 | Return-optimal hindsight labels plus pooled GBT | forecast | Li & Mulvey 2026 (secondary) | not run |
+| 8 | Dual-regime universes: defensive set in a market bear, growth set in a bull | constraint | Luo & Mulvey 2026 (abstract) | row 16: fail |
+| 9 | 200-day MA: gate the SPY blend, vote with the regime, or filter assets | overlay | replication of Shu, Yu & Mulvey 2024 | row 8 (gate): fail |
+| 10 | Volatility-target overlay, de-risk only | overlay | Harvey et al. 2018; Moreira & Muir 2017 | row 9: fail |
+| 11 | Black-Litterman posterior with regime views | estimation | Shu & Mulvey 2025 (JPM) | not run |
+| 12 | Probability smoothing per asset class | forecast | DAA fn. 14 | partly tested (hl 5 neutral) |
+| 13 | Fixed jump penalty per asset class | regime model | DAA; Shu, Yu & Mulvey 2024 | not run (refit) |
+| 14 | Excess-return and log-drawdown features | regime model | DAA; Shu, Yu & Mulvey 2024 | not run (refit; JM-XGB uses them) |
+| 15 | Rolling 11-year training window, 6-month refits | regime model | DAA | not run (refit) |
+| 16 | Higher jump penalty grid | regime model | Aydinhan, Kolm, Mulvey & Shu 2024 | not run (refit) |
+| 17 | Covariance ablations: plain EWM, probability-mixed correlation | estimation | DAA; Uysal & Mulvey 2021 | rows 14, 15: fail |
+| 18 | Sparse jump model with macro features (market model) | regime model | Shu & Mulvey 2025; Nie, Bosancic & Mulvey 2024 | not run (refit) |
+| 19 | Multi-period MPC with regime forecasts | optimizer | Nystrup et al. 2019; Li, Uysal & Mulvey 2022 | not run |
+
+"Refit" ideas change the regime models themselves, which means recomputing the
+walk-forward paths (`prepare.py`, about 15 minutes for each variant).
+
+### Universe ideas (added mid-search, at the user's request)
+
+Each changes the universe everywhere: what the optimizer may hold, and what the consensus
+share counts. Thresholds and every other setting stay as they are.
+
+| # | Idea | Source | Status |
+|---|---|---|---|
+| U1 | Drop the inverse ETFs (SH, PSQ) | DESIGN.md 12.2 (one window: 0.80 -> 0.77) | row 23 (on #18): fail; row 27 (on production): attribution |
+| U2 | One ETF per asset class: SPY IWM EFA EEM VNQ TLT IEF LQD HYG GLD DBC + cash | | row 24: fail |
+| U3 | DAA's 12 asset classes: U2 with MDY and AGG for TLT | DAA | row 25: fail |
+| U4 | The 21 ETFs plus MDY and AGG | DAA | row 26: fail |
+
+MDY and AGG are not in the snapshot. `extend.py` adds them on the same calendar and cut, with
+regime paths built by the same walk-forward code. A strategy opts in with
+`EXTRA_ASSETS = ("MDY", "AGG")`.
+
+### Sources
+
+- **DAA:** Shu, Yu & Mulvey (2025), Dynamic asset allocation with asset-specific regime
+  forecasts. *Annals of Operations Research* 346:285-318, doi:10.1007/s10479-024-06266-0,
+  arXiv:2406.09578.
+- Shu, Yu & Mulvey (2024), Downside risk reduction using regime-switching signals: a
+  statistical jump model approach. *Journal of Asset Management* 25(5):493-507,
+  arXiv:2402.05272.
+- Shu & Mulvey (2025), Dynamic factor allocation leveraging regime-switching signals. *Journal
+  of Portfolio Management* 51(3), arXiv:2410.14841.
+- Aydinhan, Kolm, Mulvey & Shu (2024), Identifying patterns in financial markets: extending
+  the statistical jump model for regime identification. *Annals of Operations Research*,
+  doi:10.1007/s10479-024-06035-z.
+- Li, Mulvey & Fabozzi (2026), the smart trading rule (already in production,
+  `core/execution/smart_rule.py`).
+- Li & Mulvey (2026), Return-optimal regime labels and progressive risk overlays, SSRN 7434978.
+  Only secondary sources could be read.
+- Luo & Mulvey (2026), Regime-aware asset allocation with dual-regime signals, *JFDS* 8(3),
+  SSRN 6933278. Abstract only.
+- Nystrup, Boyd, Lindström & Madsen (2019), Multi-period portfolio selection with drawdown
+  control. *Annals of Operations Research* 282:245-271.
+- Harvey et al. (2018), The impact of volatility targeting. *JPM* 45(1):14-33. Moreira & Muir
+  (2017), Volatility-managed portfolios. *JF* 72(4).
+- Uysal & Mulvey (2021), *JFDS* 3(2); Li, Uysal & Mulvey (2022), *EJOR* 299(3).
+- An independent replication of Shu, Yu & Mulvey (2024), Praxis/MarketGraphs (2026), not peer
+  reviewed. It is the source of the guardrail list.
+
+## Final analysis (once the search stops)
+
+1. **Deflated Sharpe ratio** (Bailey & López de Prado 2014) of the chosen strategy, given the
+   number of trials and the spread of their Sharpes.
+2. **Probability of backtest overfitting** by combinatorially symmetric cross-validation
+   (Bailey, Borwein, López de Prado & Zhu 2017), over the matrix of trial returns.
+3. **Paired block bootstrap** of the chosen strategy's Sharpe difference against the baseline.
+4. **One holdout read** (2023-01-03 onward) of the chosen strategy and the baseline.
+
+The 2023+ holdout is not pristine for the production configuration. The 2026-12 review that
+chose it had seen those years, so the baseline's holdout figure is optimistic. It is still
+out of sample for every change made in this search.
+
+**Amendment, recorded before any holdout read.** The user's universe question gets its own
+read, so there are three:
+- the final strategy, #18;
+- the baseline, #1;
+- #27, production without SH and PSQ.
+
+The reads are reported side by side and are not used to choose among them. The #27 read is
+not pristine either: DESIGN.md 12.2 measured the same removal over 2014-2026.
