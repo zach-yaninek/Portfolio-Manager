@@ -39,6 +39,10 @@ class StrategyConfig:
     regime_lag_days: int = 0       # 1 = predictive conditioning (see moments.py)
 
     objective: str = "max_sharpe"  # max_sharpe (tangency) | target_vol (frontier point)
+    # the max-Sharpe optimizer's hurdle, a year: the fixed rate every backtest
+    # used (DESIGN.md 12.9). None = the T-bill yield (risk_free_symbol), the
+    # live hurdle before 2026-12. Displayed Sharpe ratios use the T-bill either way.
+    hurdle_rate_annual: float | None = 0.025
     target_vol_annual: float = 0.12  # risk budget when objective == target_vol
     market_blend: float = 0.0      # static beta sleeve mixed into target weights
     market_blend_symbol: str = "SPY"

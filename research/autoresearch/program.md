@@ -341,3 +341,5 @@ two sensitivity rows:
   No B2 candidate passed, so the second read was not used.
 - **Statistics, both rounds.** 32 candidates. PBO 0.75. Deflated Sharpe of the best dev
   score (#23) 0.990.
+- **Adopted (2026-12-18).** The fixed 2.5% hurdle runs live, the rule named before R1 ran
+  (`hurdle_rate_annual`, DESIGN.md 12.9). Nothing else from round 2 was adopted.

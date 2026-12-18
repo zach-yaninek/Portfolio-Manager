@@ -1,6 +1,8 @@
 """Which closes gate a decision: the market and everything the orders price —
 not positions the strategy never trades (review P1 follow-up)."""
 
+from dataclasses import replace
+
 import pandas as pd
 import pytest
 
@@ -115,18 +117,39 @@ def test_a_refused_symbol_holds_the_decision_even_with_a_cached_close(monkeypatc
     assert s.missing_closes(idx[-1]) == ["TLT"]
 
 
+def _refuse(tmp_path, symbol, session):
+    import json
+    (tmp_path / "prices.coverage.json").write_text(json.dumps({symbol: {
+        "problem": "came back empty", "manual": False, "last": session.date().isoformat()}}))
+
+
 def test_a_disputed_risk_free_rate_holds_the_decision(monkeypatch, tmp_path):
     """Review (P2): the decision gate covered the decision symbols, but the
     risk-free quote sets the optimizer's hurdle; a refused ^IRX correction
-    passed (the target moved from 72% SPY/TLT to 100% BIL)."""
-    import json
+    passed (the target moved from 72% SPY/TLT to 100% BIL). Since 2026-12 the
+    hurdle is a fixed rate (DESIGN.md 12.9): this holds with the T-bill
+    hurdle (hurdle_rate_annual: null), the next test covers the fixed one."""
     idx = pd.bdate_range("2026-11-02", periods=6)
     panel, _ = _panel(["^GSPC", *MODEL, "^IRX"])
     s = _services(monkeypatch, tmp_path, panel)
+    s.cfg = replace(s.cfg, hurdle_rate_annual=None)
     assert s.missing_closes(idx[-1]) == []
-    (tmp_path / "prices.coverage.json").write_text(json.dumps({"^IRX": {
-        "problem": "came back empty", "manual": False, "last": idx[-1].date().isoformat()}}))
+    _refuse(tmp_path, "^IRX", idx[-1])
     assert s.missing_closes(idx[-1]) == ["^IRX"]
+
+
+def test_with_the_fixed_hurdle_a_disputed_tbill_quote_holds_nothing(monkeypatch, tmp_path):
+    """The fixed hurdle (DESIGN.md 12.9) leaves the T-bill quote nothing an
+    order depends on, only the displayed Sharpe, so a refused ^IRX correction
+    mustn't hold back the alert. A disputed decision symbol still does."""
+    idx = pd.bdate_range("2026-11-02", periods=6)
+    panel, _ = _panel(["^GSPC", *MODEL, "^IRX"])
+    s = _services(monkeypatch, tmp_path, panel)
+    assert s.cfg.hurdle_rate_annual == 0.025
+    _refuse(tmp_path, "^IRX", idx[-1])
+    assert s.missing_closes(idx[-1]) == []
+    _refuse(tmp_path, "TLT", idx[-1])
+    assert s.missing_closes(idx[-1]) == ["TLT"]
 
 
 def test_a_stale_proxy_behind_a_live_wrapper_holds_the_decision(monkeypatch, tmp_path):

@@ -331,8 +331,9 @@ def at(series: pd.Series, date: pd.Timestamp, default: float = np.nan) -> float:
 
 
 def tbill_hurdle(ctx: Context) -> Callable[[pd.Timestamp], float]:
-    """date -> the live app's daily max-Sharpe hurdle: the 13-week T-bill
-    yield (^IRX) at the last close on or before date, compounded to a day as
+    """date -> the live app's daily max-Sharpe hurdle until 2026-12-18 (it now
+    runs the fixed 2.5%, DESIGN.md 12.9): the 13-week T-bill yield (^IRX) at
+    the last close on or before date, compounded to a day as
     app.services.Services.rf_daily does (the harness's ctx.hurdle is a fixed
     2.5% a year, like every backtest script)."""
     irx = ctx.close["^IRX"].dropna()

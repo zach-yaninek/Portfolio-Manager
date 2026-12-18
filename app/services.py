@@ -267,6 +267,16 @@ class Services:
     def rf_daily(self) -> float:
         return (1 + self.rf_annual()) ** (1 / TRADING_DAYS) - 1
 
+    def hurdle_daily(self) -> float:
+        """The max-Sharpe optimizer's daily hurdle: cfg.hurdle_rate_annual, the
+        fixed rate every backtest used (DESIGN.md 12.9), or the T-bill yield
+        (rf_daily) when that is None. Orders are ranked against it too;
+        displayed Sharpe ratios use rf_daily."""
+        annual = self.cfg.hurdle_rate_annual
+        if annual is None:
+            return self.rf_daily()
+        return (1 + annual) ** (1 / TRADING_DAYS) - 1
+
     def cash(self) -> float:
         """Cash balance persisted in the ledger (shared by browser and jobs):
         never below $0 — what buys recorded beyond it cost is owed beside it,
@@ -312,9 +322,13 @@ class Services:
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
         symbols = sorted(self.decision_symbols())
+        # the T-bill quote sets the optimizer's hurdle only without a fixed
+        # rate (hurdle_rate_annual: null); otherwise it feeds no order
+        tbill_hurdle = self.cfg.hurdle_rate_annual is None
         # quiet because of us, not halted (disputed_closes): its cached
         # prices, this session's included, aren't taken
-        disputed = set(self.disputed_closes([*symbols, self.cfg.risk_free_symbol], session))
+        asked = [*symbols, self.cfg.risk_free_symbol] if tbill_hurdle else symbols
+        disputed = set(self.disputed_closes(asked, session))
 
         # a model's proxy series (BTC-USD for IBIT), with the wrappers it stands for
         wrappers: dict[str, list[str]] = {}
@@ -338,9 +352,9 @@ class Services:
                                    for w in wrappers.get(sym, []))
                 if col.iloc[:-1].notna().any() or live_wrapper:
                     missing.append(sym)
-        # the risk-free rate sets the optimizer's hurdle: a disputed quote is
-        # unusable (its session close isn't required: bond holidays)
-        if self.cfg.risk_free_symbol in disputed:
+        # with the T-bill hurdle a disputed quote is unusable (its session
+        # close isn't required: bond holidays)
+        if tbill_hurdle and self.cfg.risk_free_symbol in disputed:
             missing.append(self.cfg.risk_free_symbol)
         return missing
 
@@ -631,7 +645,7 @@ class Services:
                     mu, sigma, self.cfg.target_vol_annual / np.sqrt(TRADING_DAYS),
                     self.cfg.max_weight)
             else:
-                weights = max_sharpe_long_only(mu, sigma, self.rf_daily(), self.cfg.max_weight)
+                weights = max_sharpe_long_only(mu, sigma, self.hurdle_daily(), self.cfg.max_weight)
             if weights is None:
                 weights = pd.Series({self.cfg.cash_symbol: 1.0})
             weights = weights.reindex(est["mu"].index, fill_value=0.0)
@@ -837,7 +851,7 @@ class Services:
         }
         band = self.cfg.no_trade_band if "band" in self.cfg.trade_rule else 0.0
         trades = suggest_trades(current, target, capital, est["mu"], est["sigma"],
-                                self.rf_daily(), band)
+                                self.hurdle_daily(), band)
         trades = trades[trades["dollars"].abs() >= self.cfg.min_trade_dollars]
 
         # sells first: on a cash account the proceeds fund the buys

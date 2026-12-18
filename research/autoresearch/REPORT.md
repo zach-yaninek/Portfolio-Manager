@@ -6,8 +6,9 @@ before the first run. Rules, sources and the idea backlog are in [program.md](pr
 trial is a row in [results.tsv](results.tsv).
 
 [Round 2](#round-2-ideas-for-a-higher-sharpe-2026-12-18), nine more trials aimed at a higher
-Sharpe ratio, is at the end. Its main finding is that the live app's risk-free hurdle differs
-from the one every backtest used.
+Sharpe ratio, is at the end. Its main finding is that the live app's risk-free hurdle differed
+from the one every backtest used. The live app has run the backtests' fixed 2.5% since
+2026-12-18 (DESIGN.md 12.9).
 
 ## Bottom line
 
@@ -261,7 +262,7 @@ All nine passed the look-ahead probe.
    - correlation shrinkage.
 
    The closest came within 0.012 of #27, which is noise.
-2. **The live app does not run the strategy that was validated.** Its max-Sharpe hurdle is
+2. **The live app did not run the strategy that was validated.** Its max-Sharpe hurdle was
    today's T-bill yield, while every backtest used a fixed 2.5% a year. With the live hurdle,
    the dev score falls from 0.711 to 0.580, worse in all five cells. The pooled Sharpe loss
    is −0.15, with a 90% interval of [−0.23, −0.06]. It is the one clear result of the round.
@@ -271,7 +272,8 @@ All nine passed the look-ahead probe.
    and maximum drawdown −9.2% against −7.1%.
 4. **Recommendation: run the fixed 2.5% hurdle live**, so that the app runs what was tested.
    This rule was named before R1 ran. The dev loss is large and appears in every cell; the
-   holdout gain is inside the noise. It is a production change and has not been made.
+   holdout gain is inside the noise. Adopted on 2026-12-18: `hurdle_rate_annual: 0.025` in
+   `config/strategy.yaml`.
 
 | # | Trial | Score | vs #27 | Cells better | Worst drawdown | CAGR | Turnover | Verdict |
 |---|---|---|---|---|---|---|---|---|
@@ -335,8 +337,8 @@ in every cell, by 0.13 on average. On the 4-year holdout it is better by 0.05, i
 noise, and it got there by taking more risk in a bull market.
 
 The cost is that, while T-bills yield more than 2.5%, the strategy keeps about 30% in BIL.
-Over 2023-2026 that meant less return and less risk than the live hurdle gave. DESIGN.md 12.9
-records the gap as open.
+Over 2023-2026 that meant less return and less risk than the live hurdle gave. Adopted on
+2026-12-18 (`hurdle_rate_annual: 0.025`, DESIGN.md 12.9).
 
 **The open question.** The cleaner fix is to value BIL at today's T-bill yield, which takes
 away its artificial edge under either hurdle. It would be the next trial. The holdout has

@@ -28,6 +28,12 @@ forecast_source: persistence  # persistence | gbt — GBT forecasts are shown, n
 # Optimization — backtest-validated 2026-06-12 (scripts/backtest_sweeps.py,
 # ETF universe 2014-2026; see data/backtests/sweep_results.csv)
 objective: max_sharpe         # max_sharpe (tangency) | target_vol (max return at a risk budget)
+# The max-Sharpe optimizer's hurdle: a fixed 2.5% a year, the rate every
+# backtest used (DESIGN.md 12.9). Until 2026-12 the live app used the 13-week
+# T-bill yield instead; that version scored 0.58 instead of 0.71 over 2007-2022
+# (worse in 5 of 5 cells). Displayed Sharpe ratios stay in excess of the T-bill
+# yield. null restores the T-bill hurdle.
+hurdle_rate_annual: 0.025
 target_vol_annual: 0.12       # annualized vol budget when objective: target_vol
 # Core-satellite operating point chosen 2026-06-12: 25% static SPY beta + 75%
 # tangency strategy. Backtest 2014-2026: 6.9% ret / 7.1% vol / Sharpe 0.97 /
@@ -60,7 +66,7 @@ no_trade_band: 0.01           # drops sub-1% dust orders; performance-neutral at
 # and tested worse (6.5%/0.78).
 trade_rule: smart_band        # band | smart | smart_band (smart rule, then the band)
 assumed_cost_bps: 5.0
-cash_symbol: "BIL"            # fallback sleeve when no asset clears the risk-free rate
+cash_symbol: "BIL"            # fallback sleeve when no asset clears the hurdle
 
 # Regime-change reoptimization trigger — n=2 smoothing tested worse than n=1;
 # trigger value is within noise of no-trigger (kept as cheap tail insurance)

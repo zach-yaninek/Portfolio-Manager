@@ -183,7 +183,8 @@ between-regime mean-dispersion term, not just the weighted average of Σ_k.
 
 - **Objective** (config-selectable): long-only maximum Sharpe over the universe:
   max (w′μ − r_f) / √(w′Σw), s.t. w ≥ 0, 1′w = 1 — solved via the standard convex
-  reformulation (min y′Σy s.t. y′(μ − r_f) = 1, y ≥ 0; w = y / 1′y). Alternative
+  reformulation (min y′Σy s.t. y′(μ − r_f) = 1, y ≥ 0; w = y / 1′y). The hurdle r_f is a
+  fixed 2.5% a year, as in every backtest (`hurdle_rate_annual`, 12.9). Alternative
   `target_vol` objective: max w′μ s.t. √(w′Σw) ≤ σ_target (frontier point at a chosen
   risk budget; falls back to min-variance when the budget is unattainable). *Sweeps
   showed the realized target-vol frontier bends backwards above ~8% vol — extra risk
@@ -514,6 +515,7 @@ terms the 2026-06 operating point reads 8.4% / Sharpe 0.80 / maxDD −16.3% over
 | Universe | 21 ETFs | 35 incl. 14 single stocks | stocks excluded (12.2) |
 | Whether to trade | trade rule; smart = all deltas | smart verdict advisory, 2% band always | trade rule as configured |
 | Model fitting window | from 2008 | each series' full history (S&P from 1927) | `train_start` shared (12.6) |
+| Max-Sharpe hurdle | fixed 2.5% a year | the T-bill yield (until 2026-12-18) | fixed 2.5%, `hurdle_rate_annual` (12.9) |
 | Bars | daily closes | intraday partial bar during market hours | final closes only (fetch-time stamps, section 13) |
 
 Also fixed: with a weekend-trading symbol cached (BTC-USD, the documented IBIT
@@ -694,13 +696,13 @@ How the inverse ETFs were dropped:
   it reproduces trial 1. `scripts/strategy_review.py` is unchanged and still holds them,
   so it keeps reproducing 12.1–12.7.
 
-### 12.9 The risk-free hurdle: live and backtests differ (open)
+### 12.9 The risk-free hurdle: live and backtests differed — fixed
 
 Round 2 of the autoresearch (`research/autoresearch/REPORT.md`) found one more gap of the
-kind 12.1 fixed. The live app's max-Sharpe hurdle is the 13-week T-bill yield at the signal
-close (`Services.rf_daily`). Every backtest used a fixed 2.5% a year: the research harness,
-`scripts/strategy_review.py` and `scripts/backtest_sweeps.py`. Every validated number in this
-section assumed 2.5%.
+kind 12.1 fixed. Until 2026-12-18 the live app's max-Sharpe hurdle was the 13-week T-bill
+yield at the signal close (`Services.rf_daily`). Every backtest used a fixed 2.5% a year: the
+research harness, `scripts/strategy_review.py` and `scripts/backtest_sweeps.py`. Every
+validated number in this section assumed 2.5%.
 
 - **The size of the gap.** With the live hurdle, the strategy PR 4 adopts scores 0.580
   instead of 0.711 on 2007–2022, worse in all five cells. On the 2023–2026 holdout it does
@@ -715,10 +717,22 @@ section assumed 2.5%.
     today, at about 30% of the portfolio. That cash cushioned 2008.
 - **The hurdle's level is also a risk dial.** A higher hurdle moves the tangency up the
   frontier. Fixed hurdles of 1.5%, 2.5% and 3.5% score 0.668, 0.711 and 0.702.
-- **Decision: open.** The rule named before the test was to run the fixed 2.5% live, so the
-  app runs what was validated. That change needs the owner's go-ahead. The cleaner fix is
-  to value BIL at the current T-bill yield, which removes its artificial edge under either
-  hurdle. That fix is untested.
+- **Decision (2026-12-18): the live app runs the fixed 2.5%,** the rule named before the
+  test, so it runs what was validated.
+  - `hurdle_rate_annual: 0.025` in `config/strategy.yaml` sets it (`Services.hurdle_daily`).
+    Orders are ranked by marginal Sharpe against the same hurdle. `null` restores the
+    T-bill hurdle.
+  - Displayed Sharpe ratios stay in excess of the T-bill yield.
+  - The T-bill quote no longer feeds any order, so a disputed ^IRX close no longer holds
+    the decision. With `null` it still does.
+  - `tests/test_hurdle.py` fails if the live hurdle and the backtests' drift apart.
+- **After hikes the gap reverses.** BIL's trailing return then lags the T-bill yield, so
+  the T-bill hurdle held less cash than 2.5% did: about 10% against 16–30% from 2022 to
+  2024 (2008-window runs).
+- **Still open.** The cleaner fix is to estimate each asset's return in excess of T-bills,
+  or at least to value BIL at today's yield. BIL's edge would then be about zero under any
+  hurdle, and the level of rates would stop steering the cash weight. It is untested, and
+  only 2007–2022 can judge it: the holdout has been read for both hurdles.
 
 ## 13. Unattended operation & email alerts
 
@@ -769,8 +783,10 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   email. Nothing is forward-filled into a decision: orders are priced from the
   session's own closes, so a strategy asset that stopped printing (halted, delisted)
   gets no order and isn't counted in the sizing. The check covers the series the
-  models actually read (an asset's proxy, e.g. BTC-USD for IBIT), and the risk-free
-  hurdle comes from a final T-bill quote on or before the signal session. When to
+  models actually read (an asset's proxy, e.g. BTC-USD for IBIT). The T-bill yield
+  comes from a final quote on or before the signal session. It sets the displayed
+  Sharpe ratios, and holds the decision when disputed only if it is also the
+  optimizer's hurdle (`hurdle_rate_annual: null`; 12.9). When to
   re-fetch is decided in New York time, whatever the Mac's own time zone. What the
   alerts already sent are owed doesn't wait for a close only new orders need: a due
   batch is booked from its own legs' fill-session closes — each checked as a
