@@ -205,3 +205,35 @@ read, so there are three:
 
 The reads are reported side by side and are not used to choose among them. The #27 read is
 not pristine either: DESIGN.md 12.2 measured the same removal over 2014-2026.
+
+## Round 2: Sharpe (2026-12-18, after PR 4)
+
+The user asked for strategies that might raise the Sharpe ratio. The yardstick, the rules
+and the keep rule stay as they are. What changes:
+
+- **Reference.** #27, production without SH and PSQ, is what the live app runs since PR 4.
+  `run.py --reference` re-runs its file and logs it as a `reference` row. That row must
+  reproduce #27 exactly. It is not a new trial: `stats.py` leaves it out of the count.
+  Round-2 rows are judged against it, or against a round-2 row adopted later.
+- **Trial count.** The deflated Sharpe and the PBO count every candidate of both rounds.
+- **Evidence for production.** Passing the keep rule is necessary, not sufficient. A
+  recommendation also needs the paired bootstrap against #27 (`stats.py --base 27`) and a
+  holdout read.
+- **Holdout.** The 2023+ holdout has been read for #1, #18 and #27, and #27 was adopted
+  partly on its read, so it is not clean for anything built on #27. At most two round-2
+  strategies get one read each, named in a commit before any read. Those reads are a
+  second look, reported beside #27's read, not a decision rule.
+
+### Batch A (named before any round-2 run)
+
+| # | Idea | Parameters | Why |
+|---|---|---|---|
+| R1 | Live hurdle | the tangency's risk-free hurdle is the 13-week T-bill yield at the decision close (^IRX), computed as the live app does, instead of a fixed 2.5% a year | parity: `Services.optimal` uses ^IRX, while every backtest (this harness, `strategy_review.py`, `backtest_sweeps.py`) used 2.5% |
+
+R1 is a parity question as much as an idea. Production should run the research reference:
+if R1 is adopted, the backtests should switch to the live hurdle; if not, the live app
+should use the fixed hurdle that every validation used.
+
+### Batch B
+
+Named after a literature scan, before its runs.

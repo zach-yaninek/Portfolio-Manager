@@ -20,7 +20,9 @@ eight runs over 2014-2022. That series feeds:
 - year-by-year returns of the pick and the baseline.
 
 Guardrail rows are benchmarks, not candidates, and are left out of N and of
-the cross-validation.
+the cross-validation, as are reference rows (a re-run of an earlier trial
+that starts a new round: run.py --reference). ``--base`` picks the row the
+bootstrap compares with (default: the first baseline, row 1).
 """
 
 from __future__ import annotations
@@ -122,14 +124,16 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--pick", type=int, help="row id (default: best-scoring candidate)")
     ap.add_argument("--boot", type=int, default=2000, help="bootstrap resamples")
+    ap.add_argument("--base", type=int, help="row to compare with (default: the baseline)")
     args = ap.parse_args()
 
     rf = risk_free(load_close())
-    rows = [r for r in read_log(RESULTS) if not r["description"].startswith("GUARDRAIL")]
+    rows = [r for r in read_log(RESULTS)
+            if not r["description"].startswith("GUARDRAIL") and r["status"] != "reference"]
     ids = [int(r["id"]) for r in rows]
     m = pd.DataFrame({i: pooled(i, rf) for i in ids}).dropna()
     pick = args.pick or int(max(rows, key=lambda r: float(r["score"]))["id"])
-    base = int(next(r for r in rows if r["status"] == "baseline")["id"])
+    base = args.base or int(next(r for r in rows if r["status"] == "baseline")["id"])
     by_id = {int(r["id"]): r for r in rows}
 
     print(f"{len(ids)} candidate trials (guardrails excluded), {len(m)} days "

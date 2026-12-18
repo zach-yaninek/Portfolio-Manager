@@ -326,3 +326,19 @@ def at(series: pd.Series, date: pd.Timestamp, default: float = np.nan) -> float:
     """A daily series' last value at or before date (``default`` if none)."""
     s = series.loc[:date].dropna()
     return float(s.iloc[-1]) if len(s) else default
+
+# ------------------------------------------------------------------ round 2
+
+
+def tbill_hurdle(ctx: Context) -> Callable[[pd.Timestamp], float]:
+    """date -> the live app's daily max-Sharpe hurdle: the 13-week T-bill
+    yield (^IRX) at the last close on or before date, compounded to a day as
+    app.services.Services.rf_daily does (the harness's ctx.hurdle is a fixed
+    2.5% a year, like every backtest script)."""
+    irx = ctx.close["^IRX"].dropna()
+
+    def f(date: pd.Timestamp) -> float:
+        s = irx.loc[:date]
+        y = float(s.iloc[-1]) / 100.0 if len(s) else 0.0
+        return (1 + y) ** (1 / 252) - 1
+    return f

@@ -3,6 +3,7 @@
     python -m research.autoresearch.run                         # strategy.py
     python -m research.autoresearch.run a.py b.py c.py          # several, one process pool
     python -m research.autoresearch.run --adopt 7               # row 7 becomes the reference
+    python -m research.autoresearch.run --reference a.py        # a new round's starting point
     python -m research.autoresearch.run --check-causal a.py     # lookahead probe
     python -m research.autoresearch.run --holdout strategy.py   # ONCE, at the very end
 
@@ -211,8 +212,9 @@ def write_log(rows: list[dict], path: Path = RESULTS, columns=COLUMNS) -> None:
 
 
 def reference(rows: list[dict]) -> dict | None:
-    """The row experiments are measured against: the last adopted, else the baseline."""
-    ref = [r for r in rows if r["status"] in ("baseline", "adopted")]
+    """The row experiments are measured against: the last adopted (or a new
+    round's reference row, --reference), else the baseline."""
+    ref = [r for r in rows if r["status"] in ("baseline", "adopted", "reference")]
     return ref[-1] if ref else None
 
 
@@ -233,13 +235,17 @@ def _fmt(x: float) -> str:
     return f"{x:.4f}"
 
 
-def log_results(results: dict, secs: float) -> None:
+def log_results(results: dict, secs: float, as_reference: bool = False) -> None:
+    """Append one row per strategy. ``as_reference``: the row starts a new
+    round as the reference (a re-run of an existing strategy, not a trial)."""
     with locked():
         rows = read_log()
         ref = reference(rows)
         next_id = max((int(r["id"]) for r in rows), default=0) + 1
         for p, (metrics, sc, daily) in results.items():
             status, why = verdict(sc, metrics, ref)
+            if as_reference:
+                status, why = "reference", f"the reference from here on ({why})"
             mod = load_strategy(p)
             row = {"id": next_id, "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
                    "status": status, **{k: _fmt(sc[k]) for k in METRICS},
@@ -250,8 +256,10 @@ def log_results(results: dict, secs: float) -> None:
             RUNS_DIR.mkdir(parents=True, exist_ok=True)
             daily.to_parquet(RUNS_DIR / f"{next_id:04d}.parquet")
             report(row, metrics, why)
-            if ref is None:       # the baseline is the reference from now on
+            if ref is None or as_reference:   # the reference from now on
                 ref = row
+                if as_reference:
+                    _install(Path(p), rows[:-1])
             next_id += 1
         write_log(rows)
 
@@ -276,20 +284,26 @@ def adopt(rid: int) -> None:
         if row["status"] != "pass":
             sys.exit(f"#{rid} is {row['status']!r}: only a row that passed the keep rule "
                      "is adopted")
-        src = HERE.parent.parent / row["file"]
-        if src.resolve() != STRATEGY:
-            # rows that point at strategy.py keep pointing at the code they ran
-            here = str(STRATEGY.relative_to(HERE.parent.parent))
-            kept = HERE / "experiments" / f"strategy_before_{rid:04d}.py"
-            if any(r["file"] == here for r in rows):
-                shutil.copyfile(STRATEGY, kept)
-                for r in rows:
-                    if r["file"] == here:
-                        r["file"] = str(kept.relative_to(HERE.parent.parent))
-            shutil.copyfile(src, STRATEGY)
+        _install(HERE.parent.parent / row["file"], rows, rid)
         row["status"] = "adopted"
         write_log(rows)
     print(f"#{rid} adopted: {row['file']} is now strategy.py and the reference")
+
+
+def _install(src: Path, rows: list[dict], rid: int | None = None) -> None:
+    """Make ``src`` strategy.py. Rows that point at strategy.py keep pointing
+    at the code they ran (a copy in experiments/); edits ``rows`` in place."""
+    if src.resolve() == STRATEGY:
+        return
+    here = str(STRATEGY.relative_to(HERE.parent.parent))
+    rid = rid if rid is not None else max((int(r["id"]) for r in rows), default=0) + 1
+    kept = HERE / "experiments" / f"strategy_before_{rid:04d}.py"
+    if any(r["file"] == here for r in rows):
+        shutil.copyfile(STRATEGY, kept)
+        for r in rows:
+            if r["file"] == here:
+                r["file"] = str(kept.relative_to(HERE.parent.parent))
+    shutil.copyfile(src, STRATEGY)
 
 # ------------------------------------------------------------------ checks
 
@@ -343,6 +357,9 @@ def main() -> None:
     ap.add_argument("files", nargs="*", type=Path, help="strategy files (default strategy.py)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--adopt", type=int, metavar="ID")
+    ap.add_argument("--reference", action="store_true",
+                    help="log one strategy as the reference for the rows that follow "
+                         "(a new round's starting point, not a new trial)")
     ap.add_argument("--check-causal", action="store_true")
     ap.add_argument("--holdout", action="store_true",
                     help="score the 2023- holdout: once, at the end of the search")
@@ -359,9 +376,11 @@ def main() -> None:
         if len(files) != 1:
             sys.exit("--holdout reads one strategy")
         return holdout(files[0], args.jobs)
+    if args.reference and len(files) != 1:
+        sys.exit("--reference logs one strategy")
     t0 = time.time()
     results = evaluate(files, DEV_CELLS, DEV_END, args.jobs)
-    log_results(results, (time.time() - t0) / len(files))
+    log_results(results, (time.time() - t0) / len(files), as_reference=args.reference)
     return None
 
 
