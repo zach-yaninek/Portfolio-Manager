@@ -94,8 +94,11 @@ After that:
     those trades are booked as that version would have booked them (the Execution page
     says which, beside them).
   - **One click:** Execution shows the latest alert's orders (the same ones as the
-    email); adjust to your actual fills → **Record as executed** (cash updates
-    automatically, in one go or leg by leg in any order, with the same result: cash
+    email); adjust to your actual fills → **Record as executed**, or press **Mark
+    executed** on each order's row as you make it, which records that fill alone and
+    checks the order off (✓ Executed; nothing un-marks one, so a fill marked by
+    mistake is put right by a brokerage sync) — cash updates automatically, in one go
+    or leg by leg in any order, with the same result (cash
     stops at $0, and what a buy costs beyond it is owed until its sale is recorded —
     within rounding in the alert's fill prices it isn't owed, but the alert's sale
     still pays it; the header shows what's owed meanwhile, and the portfolio's value
@@ -166,6 +169,11 @@ scheduled run will hold them).
 - [x] Strategy review 2026-12 (DESIGN.md section 12): live/backtest parity fixes,
       universe/cadence/cap changes, honest long-window results —
       reproduce with `python scripts/strategy_review.py`
+- [x] Autoresearch 2026-12-18 (DESIGN.md section 12.8, `research/autoresearch/`):
+      27 logged walk-forward trials, mostly Mulvey-group ideas. Adopted: the inverse
+      ETFs (SH, PSQ) stay modeled but are no longer held (`never_hold_categories`).
+      Round 2 (DESIGN.md 12.9): the live max-Sharpe hurdle is the backtests' fixed
+      2.5% a year (`hurdle_rate_annual`), no longer the T-bill yield
 
 ## Development setup
 

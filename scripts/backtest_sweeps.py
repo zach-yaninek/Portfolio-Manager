@@ -10,7 +10,8 @@ Conventions (2026-12 review):
   idealization the live workflow can't reach;
 - Sharpe is in excess of the T-bill rate (^IRX); ``sharpe`` (return/vol, no
   risk-free) is kept for comparison with older results;
-- the universe is the seed minus ``exclude_categories``, the cadence is
+- the universe is the seed minus ``exclude_categories``, with
+  ``never_hold_categories`` modeled but never held; the cadence is
   ``rebalance_frequency`` and models train from ``train_start`` — i.e. exactly
   what the live app trades.
 
@@ -33,7 +34,13 @@ from core.backtest import (
     rebalance_dates,
     run_backtest,
 )
-from core.config import DATA_DIR, PRICES_PATH, load_strategy_config, load_universe_seed
+from core.config import (
+    DATA_DIR,
+    PRICES_PATH,
+    load_strategy_config,
+    load_universe_seed,
+    never_hold_symbols,
+)
 from core.data import daily_returns, load_close_prices, update_price_cache
 from core.execution import make_smart_rule_fn
 
@@ -46,8 +53,9 @@ def main() -> None:
     t0 = time.time()
     cfg = load_strategy_config()
     DATA_START = cfg.train_start or "2008-01-01"  # the live models' fitting window
-    symbols = [a["symbol"] for a in load_universe_seed()
-               if a["category"] not in cfg.exclude_categories]
+    seed = load_universe_seed()
+    symbols = [a["symbol"] for a in seed if a["category"] not in cfg.exclude_categories]
+    never_hold = never_hold_symbols(cfg, seed)       # modeled, given zero weight
     update_price_cache(sorted(set(symbols) | {cfg.market_symbol, cfg.risk_free_symbol}),
                        PRICES_PATH)
     close = load_close_prices(PRICES_PATH)
@@ -89,7 +97,8 @@ def main() -> None:
         t = time.time()
         run_cfg = replace(cfg, max_weight=max_weight, market_blend=blend)
         target = make_regime_target_fn(rets, mkt, run_cfg, REFIT, rf_daily=rf_daily,
-                                       paths=paths, estimates_cache=shared)
+                                       paths=paths, estimates_cache=shared,
+                                       never_hold=never_hold)
         trig = make_regime_trigger_fn(market_probs, thr, consec) if use_trigger else None
         filt = (make_smart_rule_fn(shared, cfg.assumed_cost_bps, cfg.forecast_horizon_days)
                 if "smart" in rule else None)
