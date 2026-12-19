@@ -282,16 +282,17 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   alert's trading day opened, saved with the cash your brokerage shows now, asked for
   first — and the row then reads ✓ Executed. Which of the alert's legs were recorded
   is written with the fills, in their transaction (`alert_legs:<session>`: symbol,
-  side, shares, price, the fills' date, and the ledger version the record took the
-  trades to), and `/api/signals/latest` hands the page those recorded after the
+  side, shares, price, the fills' date, and the ledger versions the record took the
+  trades from and to), and `/api/signals/latest` hands the page those recorded after the
   alert was computed (`alert.executed`): orders recomputed for the same session
   after a leg was recorded are another set, none of them executed. An order marked
   executed isn't sent again by its button or ticked; **Add a fill** on its row opens
   it for another fill of its own (the rest of a partly filled order), added to what
   it shows. An older alert's orders stay on the page until every one is marked, and
   your edits to the others stay too. Fills recorded since the alert other than its
-  marks (the Portfolio page, an import, a sync, auto-record: the ledger is past the
-  version its last mark took it to, `alert.recorded_otherwise`) may include the very
+  marks (the Portfolio page, an import, a sync, auto-record: the marks' records don't
+  cover every ledger version from the alert's to now, `alert.recorded_otherwise` — a
+  gap before, between or after them) may include the very
   order a button would book again, so the buttons are disabled then, with the reason;
   ticking the orders still to record and Record as executed remain.
   Marking one says the alert's other orders weren't made, as Record as executed

@@ -1803,7 +1803,8 @@ def legs_key(alert: str) -> str:
     """The ledger setting listing the alert's legs recorded as executed —
     each order the Execution page marks done — written with the fills, in
     their transaction: symbol, side, shares, price, the fills' date, and the
-    ledger version its record took the trades to (``through``). It only
+    ledger versions its record took the trades from and to (``from``,
+    ``through``). It only
     shows which orders were recorded: auto-record reads the marker
     (recorded_key), never this."""
     return f"alert_legs:{alert}"
@@ -1824,20 +1825,28 @@ def recorded_legs(ledger, alert: str, since: int | None = None) -> list[dict]:
     version ``since``, the one the alert's orders were computed at: orders
     recomputed for the same session after a leg was recorded are another
     set, none of them executed yet."""
-    return [{k: v for k, v in leg.items() if k != "through"}
+    return [{k: v for k, v in leg.items() if k not in ("from", "through")}
             for leg in _legs(ledger.get_setting(legs_key(alert)))
             if since is None or leg.get("through", 0) > since]
 
 
-def legs_through(ledger, alert: str, since: int | None = None) -> int | None:
-    """The ledger version the alert's last leg recorded as executed (after
-    version ``since``, as recorded_legs) took the trades to; None: none
-    was. A ledger past it got fills from elsewhere since (the Portfolio
-    page, an import, a sync, auto-record)."""
-    through = [leg.get("through") for leg in _legs(ledger.get_setting(legs_key(alert)))
-               if isinstance(leg.get("through"), int)
-               and (since is None or leg["through"] > since)]
-    return max(through, default=None)
+def recorded_otherwise(ledger, alert: str, since: int, current: int) -> bool:
+    """Whether fills were recorded since the alert's orders were computed (at
+    ledger version ``since``) other than its legs recorded as executed (the
+    Portfolio page, an import, a sync, auto-record): the legs' records,
+    each from the version it started at to the one it left, must cover every
+    version from ``since`` to ``current`` — a gap before, between or after
+    them is something else, as is a leg that didn't note where it started."""
+    spans = sorted({(leg.get("from"), leg["through"])
+                    for leg in _legs(ledger.get_setting(legs_key(alert)))
+                    if isinstance(leg.get("through"), int) and leg["through"] > since},
+                   key=lambda span: span[1])
+    at = since
+    for start, through in spans:
+        if start != at:
+            return True
+        at = through
+    return at != current
 
 
 # what a chain of records for an alert can't vouch for the cash on, the most
@@ -2010,7 +2019,7 @@ def record_as_executed(ledger, rows, *, alert: str | None = None,
         listed = ledger.get_setting(lkey)
         legs = _legs(listed) + [
             {"symbol": symbol, "side": side, "quantity": quantity, "price": price,
-             "at": at, "through": base + len(rows)}
+             "at": at, "from": base, "through": base + len(rows)}
             for symbol, side, quantity, price, at, *_ in rows]
         settings = {key: json.dumps(mark), lkey: json.dumps(legs)}
         expected = {key: prior, lkey: listed}

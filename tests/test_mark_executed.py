@@ -165,3 +165,29 @@ def test_orders_marked_here_leave_the_others_markable(monkeypatch):
                                      "price": 95.0, "executed_at": "2026-11-10"})
     assert _otherwise(client) is True
     svc.ledger.close()
+
+
+def test_a_fill_entered_elsewhere_stays_flagged_after_a_record_here(monkeypatch):
+    """Review: the flag compared only the ledger's version with the last
+    mark's, so a fill entered elsewhere before (or between) the page's own
+    records dropped out once the page recorded another order — and its
+    button was one click from booking it again. The marks must account for
+    every version from the alert's on."""
+    svc, client = _mondays_alert(monkeypatch)
+    client.post("/api/trades", json={"symbol": "SPY", "side": "buy", "quantity": 1.7,
+                                     "price": 700.0, "executed_at": "2026-11-10"})
+    assert _otherwise(client) is True
+    # TLT ticked and recorded with the form: the SPY entry is still outside it
+    assert _record_from_the_page(client, [("TLT", "sell", 15, 80.0)]).status_code == 200
+    assert _otherwise(client) is True
+    svc.ledger.close()
+
+
+def test_a_fill_entered_between_marks_stays_flagged(monkeypatch):
+    svc, client = _mondays_alert(monkeypatch)
+    assert _record_from_the_page(client, [("TLT", "sell", 15, 80.0)]).status_code == 200
+    client.post("/api/trades", json={"symbol": "IEF", "side": "buy", "quantity": 1,
+                                     "price": 95.0, "executed_at": "2026-11-10"})
+    assert _record_from_the_page(client, [("SPY", "buy", 1.7, 700.0)]).status_code == 200
+    assert _otherwise(client) is True
+    svc.ledger.close()

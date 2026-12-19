@@ -39,12 +39,12 @@ from app.jobs import (
     execution_deadline,
     held_back,
     held_for_cash,
-    legs_through,
     make_scheduler,
     open_holds,
     read_older_records,
     record_as_executed,
     recorded_legs,
+    recorded_otherwise,
     recorded_since_computed,
     resolved_key,
     run_daily,
@@ -637,9 +637,9 @@ def latest_signal():
         # fills recorded since, other than its orders marked executed here
         # (the Portfolio page, an import, a sync, auto-record): the page
         # won't mark an order on one click then, since it may be one of them
-        through = legs_through(services.ledger, session, alert.get("ledger_version"))
         report["alert"]["recorded_otherwise"] = (
-            current != through if through is not None else report["alert"]["recorded"])
+            recorded_otherwise(services.ledger, session, alert.get("ledger_version"), current)
+            if alert.get("ledger_version") is not None else report["alert"]["recorded"])
     # what a fill form is filled against (Record as executed sends them back),
     # and the cash it shows beside them
     report["ledger_version"] = current
