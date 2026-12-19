@@ -194,8 +194,11 @@ function executedFill(executed, t) {
 }
 
 // markBlocked: why an order can't be marked executed on its own right now
-// (null: it can) — said on its disabled button
-function FillTable({ trades, fills, setFill, executed, onMark, markBlocked, busy }) {
+// (null: it can) — said on its disabled button. more: orders already
+// recorded as executed that take another fill (Add a fill: the rest of a
+// partly filled order), onMore opens one
+function FillTable({ trades, fills, setFill, executed, onMark, markBlocked, busy,
+                     more, onMore }) {
   return (
     <table>
       <thead>
@@ -207,13 +210,15 @@ function FillTable({ trades, fills, setFill, executed, onMark, markBlocked, busy
       </thead>
       <tbody>
         {trades.map((t) => {
-          const done = executedFill(executed, t);
+          const recorded = executedFill(executed, t);
+          // recorded, and not taking another fill: shown as done
+          const done = recorded && !more[t.symbol] ? recorded : null;
           return (
             <tr key={t.symbol} className={done ? "executed" : undefined}
               style={{ opacity: !done && t.pdt?.allowed === false ? 0.5 : 1 }}>
               <td>
-                <input type="checkbox" checked={!done && !!fills[t.symbol]?.on}
-                  disabled={!!done} aria-label={`Select ${t.side} ${t.symbol}`}
+                <input type="checkbox" checked={!recorded && !!fills[t.symbol]?.on}
+                  disabled={!!recorded} aria-label={`Select ${t.side} ${t.symbol}`}
                   onChange={(e) => setFill(t.symbol, { on: e.target.checked })} />
               </td>
               <td><span className={`pill ${t.side}`}>{t.side}</span></td>
@@ -240,13 +245,28 @@ function FillTable({ trades, fills, setFill, executed, onMark, markBlocked, busy
                 {t.pdt?.is_day_trade ? t.pdt.reason : "—"}
               </td>
               <td>
-                {done ? <span className="pill done">✓ Executed</span> : (
-                  <button className="ghost row" disabled={busy || !!markBlocked}
-                    title={markBlocked ?? `Record this ${t.side} as executed, at the shares ` +
-                      "and price shown"}
-                    onClick={() => onMark(t.symbol)}>
-                    Mark executed
-                  </button>
+                {done ? (
+                  <>
+                    <span className="pill done">✓ Executed</span>{" "}
+                    <button className="ghost row" disabled={busy}
+                      title={`Record another ${t.symbol} fill for this order (the rest ` +
+                        "of a partly filled one)"}
+                      onClick={() => onMore(t.symbol)}>
+                      Add a fill
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {recorded && (
+                      <span className="sub">{fmtShares(recorded.shares)} recorded · </span>
+                    )}
+                    <button className="ghost row" disabled={busy || !!markBlocked}
+                      title={markBlocked ?? `Record this ${t.side} as executed, at the ` +
+                        "shares and price shown"}
+                      onClick={() => onMark(t.symbol)}>
+                      Mark executed
+                    </button>
+                  </>
                 )}
               </td>
             </tr>
@@ -303,6 +323,8 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   const [urgent, setUrgent] = useState(false);
   const [tactic, setTactic] = useState(null);
   const [fills, setFills] = useState({});
+  // orders recorded as executed that take another fill (Add a fill)
+  const [more, setMore] = useState({});
   const [execDate, setExecDate] = useState("");
   const [recording, setRecording] = useState(false);
   const [recorded, setRecorded] = useState("");
@@ -348,6 +370,7 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
                              quantity: t.quantity, price: t.price };
         });
         setFills(next);
+        setMore({});
         // fills are dated the session the orders were for (editable): an
         // import of that day's real fills then replaces them, never doubles
         setExecDate(alert?.execution_date ?? "");
@@ -369,12 +392,13 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   // brokerage shows now with them; "shares" leaves your cash as it is.
   // only: one order's symbol — Mark executed on its row records that fill
   // alone, ticked or not; the page then stays, your edits to the others kept.
-  // An order already recorded as executed for the alert is never sent again.
+  // An order already recorded as executed for the alert is sent again only
+  // as another fill of its own (Add a fill, then Mark executed on its row).
   const recordFills = async (how, only = null) => {
     const executed = signal?.alert?.executed;
     const trades = (signal?.alert?.trades ?? [])
       .filter((t) => (only ? t.symbol === only : fills[t.symbol]?.on) &&
-                     !executedFill(executed, t))
+                     (!executedFill(executed, t) || (only && more[only])))
       .map((t) => ({ symbol: t.symbol, side: t.side,
                      quantity: Number(fills[t.symbol]?.quantity),
                      price: Number(fills[t.symbol]?.price) }));
@@ -411,6 +435,7 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
         onCashLoaded?.(res.cash, res.cash_owed);
         if (how === "cash") setBrokerCash("");   // the next one asks afresh
         await load(true);
+        setMore((m) => ({ ...m, [only]: false }));
         setAlertsShown((n) => n + 1);
         const [t] = trades;
         setRecorded(`Recorded: ${t.side === "sell" ? "sold" : "bought"} ${fmtShares(t.quantity)} ` +
@@ -501,10 +526,17 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
   // an order marked executed on its own moves your cash by its fill — or,
   // your cash set since the alert, saves the cash your brokerage shows now
   // with it (asked for below first)
-  const markBlocked = reconciled && !brokerValid
-    ? "Enter the cash your brokerage shows now (below) first: your cash was set after " +
-      "this alert's trading day opened, so it may already include this fill"
-    : null;
+  // ...and fills recorded since other than marked here (the Portfolio page,
+  // an import, a sync, auto-record) may include this one: no one-click mark
+  // then — tick the orders still to record and record them below
+  const markBlocked = alert?.recorded_otherwise
+    ? "Fills were recorded since this alert other than here (the Portfolio page, an " +
+      "import, a sync or auto-record), and this may be one of them: tick the orders " +
+      "still to record and use Record as executed below"
+    : reconciled && !brokerValid
+      ? "Enter the cash your brokerage shows now (below) first: your cash was set after " +
+        "this alert's trading day opened, so it may already include this fill"
+      : null;
 
   return (
     <>
@@ -607,6 +639,10 @@ export default function Execution({ onCashChange, onCashSaved, onCashLoaded }) {
           )}
           <FillTable trades={orders} fills={fills} setFill={setFill}
             executed={alert.executed} busy={recording} markBlocked={markBlocked}
+            more={more} onMore={(symbol) => {
+              setMore((m) => ({ ...m, [symbol]: true }));
+              setFill(symbol, { quantity: "" });   // the new fill's shares
+            }}
             onMark={(symbol) => recordFills(reconciled ? "cash" : "net", symbol)} />
           <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 14,
                         flexWrap: "wrap" }}>

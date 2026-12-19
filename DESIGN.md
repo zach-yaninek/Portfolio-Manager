@@ -286,8 +286,14 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   trades to), and `/api/signals/latest` hands the page those recorded after the
   alert was computed (`alert.executed`): orders recomputed for the same session
   after a leg was recorded are another set, none of them executed. An order marked
-  executed isn't sent again (by its button or ticked), an older alert's orders stay
-  on the page until every one is marked, and your edits to the others stay too.
+  executed isn't sent again by its button or ticked; **Add a fill** on its row opens
+  it for another fill of its own (the rest of a partly filled order), added to what
+  it shows. An older alert's orders stay on the page until every one is marked, and
+  your edits to the others stay too. Fills recorded since the alert other than its
+  marks (the Portfolio page, an import, a sync, auto-record: the ledger is past the
+  version its last mark took it to, `alert.recorded_otherwise`) may include the very
+  order a button would book again, so the buttons are disabled then, with the reason;
+  ticking the orders still to record and Record as executed remain.
   Marking one says the alert's other orders weren't made, as Record as executed
   always has (its marker, not this list, is what auto-record reads), so auto-record
   leaves all of them to you. Nothing un-marks an order: a fill recorded by mistake is
@@ -723,8 +729,10 @@ validated number in this section assumed 2.5%.
     Orders are ranked by marginal Sharpe against the same hurdle. `null` restores the
     T-bill hurdle.
   - Displayed Sharpe ratios stay in excess of the T-bill yield.
-  - The T-bill quote no longer feeds any order, so a disputed ^IRX close no longer holds
-    the decision. With `null` it still does.
+  - Under the default persistence forecast the T-bill quote then feeds no order, so a
+    disputed ^IRX close no longer holds the decision. With `null` it still does, and so
+    it does with `forecast_source: gbt`, whose term spread (^TNX − ^IRX) feeds the
+    estimates.
   - `tests/test_hurdle.py` fails if the live hurdle and the backtests' drift apart.
 - **After hikes the gap reverses.** BIL's trailing return then lags the T-bill yield, so
   the T-bill hurdle held less cash than 2.5% did: about 10% against 16–30% from 2022 to
@@ -785,8 +793,9 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   gets no order and isn't counted in the sizing. The check covers the series the
   models actually read (an asset's proxy, e.g. BTC-USD for IBIT). The T-bill yield
   comes from a final quote on or before the signal session. It sets the displayed
-  Sharpe ratios, and holds the decision when disputed only if it is also the
-  optimizer's hurdle (`hurdle_rate_annual: null`; 12.9). When to
+  Sharpe ratios, and holds the decision when disputed only if orders read it: as the
+  optimizer's hurdle (`hurdle_rate_annual: null`; 12.9) or through the GBT
+  forecaster's term spread (`forecast_source: gbt`). When to
   re-fetch is decided in New York time, whatever the Mac's own time zone. What the
   alerts already sent are owed doesn't wait for a close only new orders need: a due
   batch is booked from its own legs' fill-session closes — each checked as a

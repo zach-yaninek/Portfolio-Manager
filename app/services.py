@@ -322,12 +322,15 @@ class Services:
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
         symbols = sorted(self.decision_symbols())
-        # the T-bill quote sets the optimizer's hurdle only without a fixed
-        # rate (hurdle_rate_annual: null); otherwise it feeds no order
-        tbill_hurdle = self.cfg.hurdle_rate_annual is None
+        # the T-bill quote feeds the orders as the optimizer's hurdle without
+        # a fixed rate (hurdle_rate_annual: null), and through the GBT
+        # forecaster's term spread (forecast_source: gbt); otherwise it sets
+        # only the displayed Sharpe ratios
+        tbill_read = (self.cfg.hurdle_rate_annual is None
+                      or self.cfg.forecast_source == "gbt")
         # quiet because of us, not halted (disputed_closes): its cached
         # prices, this session's included, aren't taken
-        asked = [*symbols, self.cfg.risk_free_symbol] if tbill_hurdle else symbols
+        asked = [*symbols, self.cfg.risk_free_symbol] if tbill_read else symbols
         disputed = set(self.disputed_closes(asked, session))
 
         # a model's proxy series (BTC-USD for IBIT), with the wrappers it stands for
@@ -352,9 +355,9 @@ class Services:
                                    for w in wrappers.get(sym, []))
                 if col.iloc[:-1].notna().any() or live_wrapper:
                     missing.append(sym)
-        # with the T-bill hurdle a disputed quote is unusable (its session
-        # close isn't required: bond holidays)
-        if tbill_hurdle and self.cfg.risk_free_symbol in disputed:
+        # ...where it does, a disputed quote is unusable (its session close
+        # isn't required: bond holidays)
+        if tbill_read and self.cfg.risk_free_symbol in disputed:
             missing.append(self.cfg.risk_free_symbol)
         return missing
 

@@ -152,6 +152,19 @@ def test_with_the_fixed_hurdle_a_disputed_tbill_quote_holds_nothing(monkeypatch,
     assert s.missing_closes(idx[-1]) == ["TLT"]
 
 
+def test_with_gbt_forecasts_a_disputed_tbill_quote_still_holds(monkeypatch, tmp_path):
+    """Review: the GBT forecaster's term spread (^TNX - ^IRX) feeds the
+    estimates (forecast_source: gbt), so with it the T-bill quote feeds the
+    orders even at the fixed hurdle: a refused ^IRX correction holds."""
+    idx = pd.bdate_range("2026-11-02", periods=6)
+    panel, _ = _panel(["^GSPC", *MODEL, "^IRX"])
+    s = _services(monkeypatch, tmp_path, panel)
+    s.cfg = replace(s.cfg, forecast_source="gbt")
+    assert s.cfg.hurdle_rate_annual == 0.025
+    _refuse(tmp_path, "^IRX", idx[-1])
+    assert s.missing_closes(idx[-1]) == ["^IRX"]
+
+
 def test_a_stale_proxy_behind_a_live_wrapper_holds_the_decision(monkeypatch, tmp_path):
     """Review (P2): a proxy quiet for the whole window read as halted, so a
     wrapper still trading (IBIT) was sized on a regime from stale BTC-USD."""

@@ -1829,6 +1829,17 @@ def recorded_legs(ledger, alert: str, since: int | None = None) -> list[dict]:
             if since is None or leg.get("through", 0) > since]
 
 
+def legs_through(ledger, alert: str, since: int | None = None) -> int | None:
+    """The ledger version the alert's last leg recorded as executed (after
+    version ``since``, as recorded_legs) took the trades to; None: none
+    was. A ledger past it got fills from elsewhere since (the Portfolio
+    page, an import, a sync, auto-record)."""
+    through = [leg.get("through") for leg in _legs(ledger.get_setting(legs_key(alert)))
+               if isinstance(leg.get("through"), int)
+               and (since is None or leg["through"] > since)]
+    return max(through, default=None)
+
+
 # what a chain of records for an alert can't vouch for the cash on, the most
 # telling first (_unknown_why says it): the ledger changed otherwise too since
 # the alert; part of it was recorded by older code, whose records say neither

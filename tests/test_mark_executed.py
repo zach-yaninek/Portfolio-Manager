@@ -132,3 +132,36 @@ def test_an_unreadable_list_reads_as_none_executed(monkeypatch):
     svc.ledger.set_setting(jobs.legs_key("2026-11-09"), '{"a": 1}')
     assert _executed(client) == []
     svc.ledger.close()
+
+
+def _otherwise(client):
+    return client.get("/api/signals/latest").json()["alert"]["recorded_otherwise"]
+
+
+def test_fills_recorded_elsewhere_block_marking_orders(monkeypatch):
+    """Review: a fill entered on the Portfolio page (or imported, or booked
+    by auto-record) after the alert left every Mark executed button one click
+    from booking it again. The page is told (recorded_otherwise) and blocks
+    the buttons; ticking orders in the form still records them."""
+    svc, client = _mondays_alert(monkeypatch)
+    assert _otherwise(client) is False
+    client.post("/api/trades", json={"symbol": "TLT", "side": "sell", "quantity": 15,
+                                     "price": 80.0, "executed_at": "2026-11-10"})
+    assert _otherwise(client) is True
+    svc.ledger.close()
+
+
+def test_orders_marked_here_leave_the_others_markable(monkeypatch):
+    """Only fills recorded outside the alert's own marks block them: after
+    one order is marked, the next can be; a fill entered elsewhere after
+    the mark blocks the rest again."""
+    svc, client = _mondays_alert(monkeypatch)
+    assert _record_from_the_page(client, [("TLT", "sell", 15, 80.0)]).status_code == 200
+    assert _otherwise(client) is False
+    assert _record_from_the_page(client, [("SPY", "buy", 1.7, 700.0)],
+                                 cash=510.0).status_code == 200
+    assert _otherwise(client) is False
+    client.post("/api/trades", json={"symbol": "IEF", "side": "buy", "quantity": 1,
+                                     "price": 95.0, "executed_at": "2026-11-10"})
+    assert _otherwise(client) is True
+    svc.ledger.close()
