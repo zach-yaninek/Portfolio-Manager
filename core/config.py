@@ -39,6 +39,10 @@ class StrategyConfig:
     regime_lag_days: int = 0       # 1 = predictive conditioning (see moments.py)
 
     objective: str = "max_sharpe"  # max_sharpe (tangency) | target_vol (frontier point)
+    # the max-Sharpe optimizer's hurdle, a year: the fixed rate every backtest
+    # used (DESIGN.md 12.9). None = the T-bill yield (risk_free_symbol), the
+    # live hurdle before 2026-12. Displayed Sharpe ratios use the T-bill either way.
+    hurdle_rate_annual: float | None = 0.025
     target_vol_annual: float = 0.12  # risk budget when objective == target_vol
     market_blend: float = 0.0      # static beta sleeve mixed into target weights
     market_blend_symbol: str = "SPY"
@@ -50,6 +54,10 @@ class StrategyConfig:
     # universe categories the optimizer ignores (still shown in analytics);
     # held positions in them form an "outside the strategy" sleeve, never auto-sold
     exclude_categories: tuple[str, ...] = ()
+    # categories the strategy models but never holds: they stay in the estimates
+    # (regimes, moments, correlations) and get zero target weight, so a held
+    # position is sold by the strategy (unlike exclude_categories)
+    never_hold_categories: tuple[str, ...] = ()
     cash_symbol: str = "BIL"
     forecast_source: str = "persistence"  # persistence | gbt (GBT: walk-forward unvalidated)
 
@@ -81,3 +89,9 @@ def load_universe_seed(path: Path | None = None) -> list[dict]:
     path = path or CONFIG_DIR / "universe_seed.yaml"
     raw = yaml.safe_load(path.read_text()) or {}
     return raw.get("assets", [])
+
+
+def never_hold_symbols(cfg: StrategyConfig, universe: list[dict]) -> list[str]:
+    """The universe's symbols in ``cfg.never_hold_categories``, in universe
+    order: what the optimizer gives zero weight, live and in backtests."""
+    return [a["symbol"] for a in universe if a.get("category") in cfg.never_hold_categories]

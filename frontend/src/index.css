@@ -90,6 +90,10 @@ td.num, th.num { text-align: right; }
 .pill.retired, .pill.insufficient-history { background: #f1f2f4; color: var(--muted); }
 .pill.buy { background: rgba(0,200,5,.1); color: #038a06; }
 .pill.sell { background: rgba(255,80,0,.1); color: #c34000; }
+.pill.done { background: rgba(0,200,5,.1); color: #038a06; white-space: nowrap; }
+/* an order recorded as executed: done, kept in view */
+tr.executed td { color: var(--muted); }
+tr.executed td strong { text-decoration: line-through; }
 
 form.inline { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
 form.inline label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
@@ -107,6 +111,9 @@ button.ghost {
   background: none; border: 1px solid var(--line); padding: 8px 16px;
   border-radius: 20px; font-weight: 500; font-size: 13px; cursor: pointer; color: var(--ink);
 }
+button.ghost:disabled { opacity: 0.5; cursor: default; }
+/* an order's own button in the fills table (Mark executed) */
+button.ghost.row { padding: 4px 12px; font-size: 12px; white-space: nowrap; }
 
 .error { color: var(--red); font-size: 13px; margin-top: 8px; }
 .notice { color: var(--muted); font-size: 13px; padding: 24px 0; }

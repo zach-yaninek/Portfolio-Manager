@@ -90,7 +90,9 @@ Seeded from current holdings + watchlist, plus diversifiers:
   inverse (SDS/SQQQ): daily-rebalanced leverage decay makes them poison for multi-day
   holds. Even SH/PSQ carry negative long-run drift — they should only ever be selected
   by the optimizer in high-probability bear regimes, which is exactly what the
-  regime-conditional estimates encode.*
+  regime-conditional estimates encode.* Since 2026-12-18 they stay modeled but are never
+  held (`never_hold_categories: [inverse]`). In backtests the optimizer held them mostly
+  through rebounds, not bear markets (section 12.8).
 - **Individual stocks (current holdings):** NVDA, AAPL, COST, PLTR, GS, MS
 - **Individual stocks (watchlist):** V, AXP, XOM, BAC
 - **Individual stocks (balance the tech/financials tilt):** MSFT, WMT, JNJ, BRK-B
@@ -181,7 +183,8 @@ between-regime mean-dispersion term, not just the weighted average of Σ_k.
 
 - **Objective** (config-selectable): long-only maximum Sharpe over the universe:
   max (w′μ − r_f) / √(w′Σw), s.t. w ≥ 0, 1′w = 1 — solved via the standard convex
-  reformulation (min y′Σy s.t. y′(μ − r_f) = 1, y ≥ 0; w = y / 1′y). Alternative
+  reformulation (min y′Σy s.t. y′(μ − r_f) = 1, y ≥ 0; w = y / 1′y). The hurdle r_f is a
+  fixed 2.5% a year, as in every backtest (`hurdle_rate_annual`, 12.9). Alternative
   `target_vol` objective: max w′μ s.t. √(w′Σw) ≤ σ_target (frontier point at a chosen
   risk budget; falls back to min-variance when the budget is unattainable). *Sweeps
   showed the realized target-vol frontier bends backwards above ~8% vol — extra risk
@@ -273,6 +276,29 @@ on the trigger so one noisy close doesn't churn the whole portfolio.
   with the date each one ages out; queued trades that *would* create a 4th day trade
   are blocked with an explanation (Section 10).
 - Fill logging → implementation-shortfall tracking vs arrival price.
+- **Mark executed:** each of the alert's orders has a button of its own. It records
+  that fill alone — Record as executed for one leg (section 13), at the shares and
+  price on its row, moving the cash by it; or, once your cash was set after the
+  alert's trading day opened, saved with the cash your brokerage shows now, asked for
+  first — and the row then reads ✓ Executed. Which of the alert's legs were recorded
+  is written with the fills, in their transaction (`alert_legs:<session>`: symbol,
+  side, shares, price, the fills' date, and the ledger versions the record took the
+  trades from and to), and `/api/signals/latest` hands the page those recorded after the
+  alert was computed (`alert.executed`): orders recomputed for the same session
+  after a leg was recorded are another set, none of them executed. An order marked
+  executed isn't sent again by its button or ticked; **Add a fill** on its row opens
+  it for another fill of its own (the rest of a partly filled order), added to what
+  it shows. An older alert's orders stay on the page until every one is marked, and
+  your edits to the others stay too. Fills recorded since the alert other than its
+  marks (the Portfolio page, an import, a sync, auto-record: the marks' records don't
+  cover every ledger version from the alert's to now, `alert.recorded_otherwise` — a
+  gap before, between or after them) may include the very
+  order a button would book again, so the buttons are disabled then, with the reason;
+  ticking the orders still to record and Record as executed remain.
+  Marking one says the alert's other orders weren't made, as Record as executed
+  always has (its marker, not this list, is what auto-record reads), so auto-record
+  leaves all of them to you. Nothing un-marks an order: a fill recorded by mistake is
+  put right like any other, by a brokerage sync.
 
 ### Whether to trade: the smart trading rule
 
@@ -466,6 +492,7 @@ subtle full-width banner tint rather than alarm-red UI.
 | Operating point v2 | **Monthly decisions, smart-rule horizon 21d, smart_band 1%, cap 0.40** — beats the 2026-06 configuration in all four training windows (excess Sharpe 0.56→0.74, 0.60→0.69, 0.76→0.81, 0.58→0.65) and over 2007–2026 (0.50→0.62, maxDD −23%→−20% vs 60/40 0.62 / −31%); ~6 trade days/yr (section 12.7) | 2026-12-01 |
 | Expectations | Value = drawdown control, not beating 60/40 on return; single-backtest Sharpe gaps <0.1 are noise (section 12.6) | 2026-12-01 |
 | Operations | Unattended: login service, after-close email alerts, sleep catch-up, Robinhood CSV import / auto-record for the ledger (section 13) | 2026-12-01 |
+| Inverse ETFs | Modeled but never held (`never_hold_categories: [inverse]`): pooled excess Sharpe +0.04 over 2007–2022 (4 of 5 cells) and +0.16 on the 2023–2026 holdout (4 of 4). A 2008-style bear market is untested. The consensus de-risk overlay was not adopted; it is a drawdown dial (section 12.8) | 2026-12-18 |
 
 ## 12. Strategy review (2026-12-01)
 
@@ -495,6 +522,7 @@ terms the 2026-06 operating point reads 8.4% / Sharpe 0.80 / maxDD −16.3% over
 | Universe | 21 ETFs | 35 incl. 14 single stocks | stocks excluded (12.2) |
 | Whether to trade | trade rule; smart = all deltas | smart verdict advisory, 2% band always | trade rule as configured |
 | Model fitting window | from 2008 | each series' full history (S&P from 1927) | `train_start` shared (12.6) |
+| Max-Sharpe hurdle | fixed 2.5% a year | the T-bill yield (until 2026-12-18) | fixed 2.5%, `hurdle_rate_annual` (12.9) |
 | Bars | daily closes | intraday partial bar during market hours | final closes only (fetch-time stamps, section 13) |
 
 Also fixed: with a weekend-trading symbol cached (BTC-USD, the documented IBIT
@@ -522,7 +550,8 @@ add nothing (0.80 → 0.80 at a 25% average stock weight); the hindsight list's
 1.00 is selection bias — equal-weighting today's 14 names returned 23.2%/yr over
 2014–2026 vs 14.5% for 2013's actual top 15. Decision: `exclude_categories:
 [stock]`; held stock positions stay as an outside sleeve that is never auto-sold
-(tax lots are yours to time).
+(tax lots are yours to time). The "− inverse" row reverses under the December
+configuration, and the inverse ETFs are no longer held (12.8).
 
 ### 12.3 Estimation & mid/long-term allocation
 
@@ -642,6 +671,78 @@ intraday/pre-close alerts (next-session fills cost ~0.1%/yr, 12.5). Worth trying
 next: paper-faithful GBT labels (12.4); a rolling rather than anchored training
 window, to see whether the 2008 advantage is about *recency* rather than luck.
 
+### 12.8 Autoresearch follow-up (2026-12-18)
+
+A logged search of 27 trials, mostly Mulvey-group ideas, is in
+`research/autoresearch/REPORT.md`. Each trial was scored on all four training windows
+plus 2007–2013. One change was adopted: the inverse ETFs are no longer held. The
+findings:
+
+- **Paper-faithful JM-XGB forecasts** (DAA §3, the "worth trying next" above) lost
+  to persistence again.
+- **Inverse ETFs: adopted.** Under the current configuration, dropping SH and PSQ
+  *improves* pooled Sharpe: +0.04 on 2007–2022 and +0.16 on the 2023–2026 holdout. This
+  reverses 12.2's 0.80 → 0.77, which was measured on the 2026-06 operating point. The
+  hedge's value in a 2008-style bear market is untested, since SH and PSQ enter the
+  backtests in 2010.
+- **Consensus de-risk overlay: not adopted.** It cuts the worst drawdown from −21.5% to
+  −12.0%, at about 1.4 points a year of return and twice the trading. It is an option,
+  not a default.
+
+How the inverse ETFs were dropped:
+
+- **`never_hold_categories: [inverse]`.** SH and PSQ stay in the estimates: their
+  regimes, moments and correlations. The optimizer gives them zero weight, so a held
+  position gets a sell order at the next rebalance. This is the change trial 27 tested.
+- **Not `exclude_categories`.** That setting removes a category from the model
+  universe. A held SH or PSQ would then join the "outside the strategy" sleeve and never
+  be sold, and the estimates would differ from what was tested.
+- **Backtests.** `make_regime_target_fn(..., never_hold=...)` applies the same rule, and
+  `scripts/backtest_sweeps.py` passes the config's list. With it, the production target
+  function reproduces trial 27 exactly in all eight dev runs; with the setting cleared,
+  it reproduces trial 1. `scripts/strategy_review.py` is unchanged and still holds them,
+  so it keeps reproducing 12.1–12.7.
+
+### 12.9 The risk-free hurdle: live and backtests differed — fixed
+
+Round 2 of the autoresearch (`research/autoresearch/REPORT.md`) found one more gap of the
+kind 12.1 fixed. Until 2026-12-18 the live app's max-Sharpe hurdle was the 13-week T-bill
+yield at the signal close (`Services.rf_daily`). Every backtest used a fixed 2.5% a year: the
+research harness, `scripts/strategy_review.py` and `scripts/backtest_sweeps.py`. Every
+validated number in this section assumed 2.5%.
+
+- **The size of the gap.** With the live hurdle, the strategy PR 4 adopts scores 0.580
+  instead of 0.711 on 2007–2022, worse in all five cells. On the 2023–2026 holdout it does
+  better, 0.857 against 0.795. That gain is a pooled Sharpe of +0.05, with a 90% interval
+  of −0.13 to +0.21, and comes with more volatility: 9.3% against 7.1%.
+- **The cause: BIL inside the tangency.** Its expected return is a trailing estimate, about
+  last year's yield. Whenever that differs from the hurdle, the optimizer sees a nearly
+  riskless asset with a non-zero excess return and fills it to the 40% cap.
+  - With the live hurdle this happens after rate cuts. Cash averaged 24% in 2009–15 and
+    32% in 2020–21.
+  - With 2.5% it happens whenever BIL's trailing return exceeds 2.5%: 2007–08, and 2023 to
+    today, at about 30% of the portfolio. That cash cushioned 2008.
+- **The hurdle's level is also a risk dial.** A higher hurdle moves the tangency up the
+  frontier. Fixed hurdles of 1.5%, 2.5% and 3.5% score 0.668, 0.711 and 0.702.
+- **Decision (2026-12-18): the live app runs the fixed 2.5%,** the rule named before the
+  test, so it runs what was validated.
+  - `hurdle_rate_annual: 0.025` in `config/strategy.yaml` sets it (`Services.hurdle_daily`).
+    Orders are ranked by marginal Sharpe against the same hurdle. `null` restores the
+    T-bill hurdle.
+  - Displayed Sharpe ratios stay in excess of the T-bill yield.
+  - Under the default persistence forecast the T-bill quote then feeds no order, so a
+    disputed ^IRX close no longer holds the decision. With `null` it still does, and so
+    it does with `forecast_source: gbt`, whose term spread (^TNX − ^IRX) feeds the
+    estimates.
+  - `tests/test_hurdle.py` fails if the live hurdle and the backtests' drift apart.
+- **After hikes the gap reverses.** BIL's trailing return then lags the T-bill yield, so
+  the T-bill hurdle held less cash than 2.5% did: about 10% against 16–30% from 2022 to
+  2024 (2008-window runs).
+- **Still open.** The cleaner fix is to estimate each asset's return in excess of T-bills,
+  or at least to value BIL at today's yield. BIL's edge would then be about zero under any
+  hurdle, and the level of rates would stop steering the cash weight. It is untested, and
+  only 2007–2022 can judge it: the holdout has been read for both hurdles.
+
 ## 13. Unattended operation & email alerts
 
 *Added 2026-12-01.* The app was only useful while someone remembered to start two
@@ -691,8 +792,11 @@ processes (uvicorn + Vite) and opened a browser. It now runs itself:
   email. Nothing is forward-filled into a decision: orders are priced from the
   session's own closes, so a strategy asset that stopped printing (halted, delisted)
   gets no order and isn't counted in the sizing. The check covers the series the
-  models actually read (an asset's proxy, e.g. BTC-USD for IBIT), and the risk-free
-  hurdle comes from a final T-bill quote on or before the signal session. When to
+  models actually read (an asset's proxy, e.g. BTC-USD for IBIT). The T-bill yield
+  comes from a final quote on or before the signal session. It sets the displayed
+  Sharpe ratios, and holds the decision when disputed only if orders read it: as the
+  optimizer's hurdle (`hurdle_rate_annual: null`; 12.9) or through the GBT
+  forecaster's term spread (`forecast_source: gbt`). When to
   re-fetch is decided in New York time, whatever the Mac's own time zone. What the
   alerts already sent are owed doesn't wait for a close only new orders need: a due
   batch is booked from its own legs' fill-session closes — each checked as a

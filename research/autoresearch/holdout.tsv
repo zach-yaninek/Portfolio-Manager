@@ -1,0 +1,5 @@
+n	time	score	min_sharpe	mean_dd	worst_dd	mean_cagr	turnover	sharpe[2003:2023-]	sharpe[2005:2023-]	sharpe[2008:2023-]	sharpe[2010:2023-]	file	description
+1	2026-12-18 19:40	0.7440	0.6665	-0.0621	-0.0645	0.0821	6.2610	0.6665	0.7642	0.7931	0.7520	research/autoresearch/strategy.py	production + consensus de-risk (0.3 -> 0.6 bearish share), robustness neighbor of #7
+2	2026-12-18 19:41	0.6476	0.5791	-0.0612	-0.0626	0.0821	2.7650	0.5965	0.7124	0.7023	0.5791	research/autoresearch/experiments/e00_production_baseline.py	production baseline (config/strategy.yaml)
+3	2026-12-18 19:42	0.7953	0.6389	-0.0783	-0.0856	0.1056	2.8464	0.6389	0.8909	0.9102	0.7414	research/autoresearch/experiments/e22_production_no_inverse.py	production without the inverse ETFs (SH, PSQ), attribution vs #1
+4	2026-12-18 21:07	0.8572	0.7996	-0.0937	-0.1071	0.1291	4.0298	0.7996	0.8039	0.9192	0.9062	research/autoresearch/experiments/e23_live_hurdle.py	#27 with the live hurdle: the T-bill yield at the decision close, not 2.5%

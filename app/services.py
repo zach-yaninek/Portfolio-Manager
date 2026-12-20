@@ -38,6 +38,7 @@ from core.config import (
     StrategyConfig,
     load_strategy_config,
     load_universe_seed,
+    never_hold_symbols,
 )
 from core.data import (
     daily_returns,
@@ -266,6 +267,16 @@ class Services:
     def rf_daily(self) -> float:
         return (1 + self.rf_annual()) ** (1 / TRADING_DAYS) - 1
 
+    def hurdle_daily(self) -> float:
+        """The max-Sharpe optimizer's daily hurdle: cfg.hurdle_rate_annual, the
+        fixed rate every backtest used (DESIGN.md 12.9), or the T-bill yield
+        (rf_daily) when that is None. Orders are ranked against it too;
+        displayed Sharpe ratios use rf_daily."""
+        annual = self.cfg.hurdle_rate_annual
+        if annual is None:
+            return self.rf_daily()
+        return (1 + annual) ** (1 / TRADING_DAYS) - 1
+
     def cash(self) -> float:
         """Cash balance persisted in the ledger (shared by browser and jobs):
         never below $0 — what buys recorded beyond it cost is owed beside it,
@@ -311,9 +322,16 @@ class Services:
         close = self.close_prices()
         recent = close.loc[:session].tail(6)
         symbols = sorted(self.decision_symbols())
+        # the T-bill quote feeds the orders as the optimizer's hurdle without
+        # a fixed rate (hurdle_rate_annual: null), and through the GBT
+        # forecaster's term spread (forecast_source: gbt); otherwise it sets
+        # only the displayed Sharpe ratios
+        tbill_read = (self.cfg.hurdle_rate_annual is None
+                      or self.cfg.forecast_source == "gbt")
         # quiet because of us, not halted (disputed_closes): its cached
         # prices, this session's included, aren't taken
-        disputed = set(self.disputed_closes([*symbols, self.cfg.risk_free_symbol], session))
+        asked = [*symbols, self.cfg.risk_free_symbol] if tbill_read else symbols
+        disputed = set(self.disputed_closes(asked, session))
 
         # a model's proxy series (BTC-USD for IBIT), with the wrappers it stands for
         wrappers: dict[str, list[str]] = {}
@@ -337,9 +355,9 @@ class Services:
                                    for w in wrappers.get(sym, []))
                 if col.iloc[:-1].notna().any() or live_wrapper:
                     missing.append(sym)
-        # the risk-free rate sets the optimizer's hurdle: a disputed quote is
-        # unusable (its session close isn't required: bond holidays)
-        if self.cfg.risk_free_symbol in disputed:
+        # ...where it does, a disputed quote is unusable (its session close
+        # isn't required: bond holidays)
+        if tbill_read and self.cfg.risk_free_symbol in disputed:
             missing.append(self.cfg.risk_free_symbol)
         return missing
 
@@ -609,22 +627,31 @@ class Services:
             }
         return self._cached("estimates", compute)
 
+    def never_hold(self) -> list[str]:
+        """Modeled symbols the optimizer never holds (cfg.never_hold_categories).
+
+        They stay in the estimates, so a held position counts as part of the
+        strategy and its zero target sells it, rather than leaving it outside
+        the strategy as exclude_categories would."""
+        return never_hold_symbols(self.cfg, self.universe().to_dict("records"))
+
     def optimal(self) -> dict | None:
         def compute():
             est = self.estimates()
             if est is None:
                 return None
+            never = set(self.never_hold())
+            allowed = [s for s in est["mu"].index if s not in never]
+            mu, sigma = est["mu"][allowed], est["sigma"].loc[allowed, allowed]
             if self.cfg.objective == "target_vol":
                 weights = max_return_target_vol(
-                    est["mu"], est["sigma"],
-                    self.cfg.target_vol_annual / np.sqrt(TRADING_DAYS),
+                    mu, sigma, self.cfg.target_vol_annual / np.sqrt(TRADING_DAYS),
                     self.cfg.max_weight)
             else:
-                weights = max_sharpe_long_only(
-                    est["mu"], est["sigma"], self.rf_daily(), self.cfg.max_weight)
+                weights = max_sharpe_long_only(mu, sigma, self.hurdle_daily(), self.cfg.max_weight)
             if weights is None:
-                weights = pd.Series({self.cfg.cash_symbol: 1.0}).reindex(
-                    est["mu"].index, fill_value=0.0)
+                weights = pd.Series({self.cfg.cash_symbol: 1.0})
+            weights = weights.reindex(est["mu"].index, fill_value=0.0)
             weights = apply_market_blend(
                 weights, self.cfg.market_blend, self.cfg.market_blend_symbol)
             stats = portfolio_stats(weights, est["mu"], est["sigma"], self.rf_daily())
@@ -827,7 +854,7 @@ class Services:
         }
         band = self.cfg.no_trade_band if "band" in self.cfg.trade_rule else 0.0
         trades = suggest_trades(current, target, capital, est["mu"], est["sigma"],
-                                self.rf_daily(), band)
+                                self.hurdle_daily(), band)
         trades = trades[trades["dollars"].abs() >= self.cfg.min_trade_dollars]
 
         # sells first: on a cash account the proceeds fund the buys
